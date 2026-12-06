@@ -105,6 +105,14 @@ struct OllamaGenerateResponse {
     done: Option<bool>,
 }
 
+fn default_shot_type() -> String {
+    "MEDIUM".to_string()
+}
+
+fn default_focus_x_pct() -> f64 {
+    50.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionAnalysisResult {
@@ -116,6 +124,12 @@ pub struct VisionAnalysisResult {
     pub suggested_role: String,
     pub short_tag: String,
     pub is_usable: bool,
+    #[serde(default = "default_shot_type")]
+    pub shot_type: String,
+    #[serde(default = "default_focus_x_pct")]
+    pub focus_x_pct: f64,
+    #[serde(default)]
+    pub visual_keywords: Vec<String>,
 }
 
 fn default_candidate_clip_score() -> f64 {
@@ -140,6 +154,10 @@ pub struct SceneCandidateForDirector {
     pub clip_score: f64,
     #[serde(default)]
     pub signal_tags: Vec<String>,
+    #[serde(default = "default_shot_type")]
+    pub shot_type: String,
+    #[serde(default)]
+    pub visual_keywords: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -753,6 +771,9 @@ fn parse_vision_fallback(raw: &str) -> VisionAnalysisResult {
         suggested_role,
         short_tag,
         is_usable,
+        shot_type: default_shot_type(),
+        focus_x_pct: default_focus_x_pct(),
+        visual_keywords: Vec::new(),
     }
 }
 
@@ -966,7 +987,7 @@ fn extract_openai_message_text(val: &serde_json::Value) -> String {
     String::new()
 }
 
-pub async fn call_openai_chat_completion(
+pub async fn call_openai_chat_completion_with_schema(
     client: &reqwest::Client,
     cfg: &OpenAiProviderConfig,
     model: &str,
@@ -976,6 +997,7 @@ pub async fn call_openai_chat_completion(
     temperature: f64,
     max_tokens: u32,
     want_json: bool,
+    json_schema: Option<(&str, serde_json::Value)>,
     cancel: Option<&CancelToken>,
 ) -> Result<String, String> {
     if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
@@ -1008,10 +1030,27 @@ pub async fn call_openai_chat_completion(
         }));
     }
 
-    let json_modes: &[bool] = if want_json { &[true, false] } else { &[false] };
+    let mut formats: Vec<Option<serde_json::Value>> = Vec::new();
+    if want_json {
+        if let Some((schema_name, schema_body)) = json_schema {
+            formats.push(Some(serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": true,
+                    "schema": schema_body
+                }
+            })));
+        }
+        formats.push(Some(serde_json::json!({ "type": "json_object" })));
+        formats.push(None);
+    } else {
+        formats.push(None);
+    }
+
     let mut last_err = String::new();
 
-    for &use_json in json_modes {
+    for fmt_opt in formats {
         if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
             return Err("Proses dibatalkan oleh pengguna.".to_string());
         }
@@ -1022,12 +1061,10 @@ pub async fn call_openai_chat_completion(
             "max_tokens": max_tokens,
             "stream": false
         });
-        if use_json {
+        let has_format = fmt_opt.is_some();
+        if let Some(fmt_val) = fmt_opt {
             if let Some(obj) = payload.as_object_mut() {
-                obj.insert(
-                    "response_format".to_string(),
-                    serde_json::json!({ "type": "json_object" }),
-                );
+                obj.insert("response_format".to_string(), fmt_val);
             }
         }
 
@@ -1054,7 +1091,7 @@ pub async fn call_openai_chat_completion(
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
             let short_err: String = err_body.chars().take(240).collect();
-            if use_json && (status.as_u16() == 400 || status.as_u16() == 422) {
+            if has_format && (status.as_u16() == 400 || status.as_u16() == 422) {
                 last_err = format!("HTTP {status}: {short_err}");
                 continue;
             }
@@ -1084,6 +1121,34 @@ pub async fn call_openai_chat_completion(
     } else {
         last_err
     })
+}
+
+pub async fn call_openai_chat_completion(
+    client: &reqwest::Client,
+    cfg: &OpenAiProviderConfig,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    image_data_url: Option<&str>,
+    temperature: f64,
+    max_tokens: u32,
+    want_json: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<String, String> {
+    call_openai_chat_completion_with_schema(
+        client,
+        cfg,
+        model,
+        system_prompt,
+        user_prompt,
+        image_data_url,
+        temperature,
+        max_tokens,
+        want_json,
+        None,
+        cancel,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1162,13 +1227,45 @@ pub async fn analyze_frame_vision(
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
 ) -> Result<VisionAnalysisResult, String> {
-    let system_prompt = "You analyze video frames for 9:16 vertical short videos. ONLY set is_usable=false for completely pitch-black screens, blank screens, or static text-only outro/end cards with no real scene. Keep is_usable=true and has_large_text=false for normal action, people, objects, food, gaming, travel, small subtitles, corner watermarks, UI/HUD, or signs. Only set has_large_text=true if a massive center banner covers most of the image. Reply strictly in JSON: {\"is_usable\":bool,\"has_large_text\":bool,\"visual_score\":1-10,\"hook_potential\":1-10,\"energy_score\":1-10,\"vibe_tag\":\"1-2 words\",\"action_description\":\"short 1 sentence\",\"suggested_role\":\"HOOK|BODY|OUTRO\",\"short_tag\":\"2 words\"}";
-    let prompt = format!("Evaluate this frame under user rule: {director_rules}");
+    let system_prompt = "You analyze video clips for 9:16 vertical short videos. The image may be a 3-panel sequence (Left=Start, Center=Mid, Right=End) of one video clip or a single frame. Evaluate motion stability, subject position, and shot framing. ONLY set is_usable=false for completely pitch-black screens, blank screens, or static text-only outro/end cards with no real scene. Keep is_usable=true and has_large_text=false for normal action, people, objects, food, gaming, travel, small subtitles, corner watermarks, UI/HUD, or signs. Set shot_type to CLOSEUP|MEDIUM|WIDE|ACTION, focus_x_pct (0=far left, 50=center, 100=far right) to keep the main subject centered in 9:16 crop, and visual_keywords as 3-5 short bilingual English+Indonesian keywords describing the scene. Reply strictly in JSON: {\"is_usable\":bool,\"has_large_text\":bool,\"visual_score\":1-10,\"hook_potential\":1-10,\"energy_score\":1-10,\"shot_type\":\"CLOSEUP|MEDIUM|WIDE|ACTION\",\"focus_x_pct\":0-100,\"visual_keywords\":[\"word1\",\"kata2\"],\"vibe_tag\":\"1-2 words\",\"action_description\":\"short 1 sentence\",\"suggested_role\":\"HOOK|BODY|OUTRO\",\"short_tag\":\"2 words\"}";
+    let prompt = format!("Evaluate this clip under user rule: {director_rules}");
 
     let raw_text = if is_openai_provider(ai_config) {
         let cfg = ai_config.unwrap();
         let data_url = encode_image_data_url(frame_path)?;
-        call_openai_chat_completion(
+        let vision_schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "is_usable",
+                "has_large_text",
+                "visual_score",
+                "hook_potential",
+                "energy_score",
+                "shot_type",
+                "focus_x_pct",
+                "visual_keywords",
+                "vibe_tag",
+                "action_description",
+                "suggested_role",
+                "short_tag"
+            ],
+            "properties": {
+                "is_usable": { "type": "boolean" },
+                "has_large_text": { "type": "boolean" },
+                "visual_score": { "type": "number" },
+                "hook_potential": { "type": "number" },
+                "energy_score": { "type": "number" },
+                "shot_type": { "type": "string" },
+                "focus_x_pct": { "type": "number" },
+                "visual_keywords": { "type": "array", "items": { "type": "string" } },
+                "vibe_tag": { "type": "string" },
+                "action_description": { "type": "string" },
+                "suggested_role": { "type": "string" },
+                "short_tag": { "type": "string" }
+            }
+        });
+        call_openai_chat_completion_with_schema(
             client,
             cfg,
             model,
@@ -1176,8 +1273,9 @@ pub async fn analyze_frame_vision(
             &prompt,
             Some(&data_url),
             0.15,
-            700,
+            800,
             true,
+            Some(("vision_analysis", vision_schema)),
             cancel,
         )
         .await?
@@ -1206,7 +1304,7 @@ pub async fn analyze_frame_vision(
             "options": {
                 "temperature": 0.15,
                 "num_ctx": 768,
-                "num_predict": if is_thinking_vision { 260 } else { 115 }
+                "num_predict": if is_thinking_vision { 290 } else { 160 }
             }
         });
 
@@ -1280,6 +1378,33 @@ pub async fn analyze_frame_vision(
                 .unwrap_or(false);
             let is_usable = (flagged_usable && !has_large_text)
                 && (!is_logo_or_dark_text(&action_description) && !is_logo_or_dark_text(&short_tag));
+            let shot_raw = v
+                .get("shot_type")
+                .and_then(|x| x.as_str())
+                .unwrap_or("MEDIUM")
+                .trim()
+                .to_uppercase();
+            let shot_type = match shot_raw.as_str() {
+                "CLOSEUP" | "MEDIUM" | "WIDE" | "ACTION" => shot_raw,
+                _ => "MEDIUM".to_string(),
+            };
+            let focus_x_pct = v
+                .get("focus_x_pct")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(50.0)
+                .clamp(10.0, 90.0);
+            let visual_keywords: Vec<String> = v
+                .get("visual_keywords")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|it| it.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .take(6)
+                        .collect()
+                })
+                .unwrap_or_default();
 
             return Ok(VisionAnalysisResult {
                 visual_score,
@@ -1290,6 +1415,9 @@ pub async fn analyze_frame_vision(
                 suggested_role,
                 short_tag,
                 is_usable,
+                shot_type,
+                focus_x_pct,
+                visual_keywords,
             });
         }
     }
@@ -1308,6 +1436,7 @@ fn score_candidate_for_slot(
     cand: &SceneCandidateForDirector,
     slot: &AudioVibeSlot,
     prev_video_key: Option<&str>,
+    prev_shot_type: Option<&str>,
     prev_start: Option<f64>,
     picked_ranges: &[(&str, f64, f64)],
     picked_tokens: &[HashSet<String>],
@@ -1354,12 +1483,25 @@ fn score_candidate_for_slot(
     if !slot.voiceover_hint.trim().is_empty() {
         let vo_terms = extract_focus_terms(&slot.voiceover_hint);
         let cand_text = format!(
-            "{} {} {}",
-            cand.action_description, cand.short_tag, cand.vibe_tag
+            "{} {} {} {}",
+            cand.action_description,
+            cand.short_tag,
+            cand.vibe_tag,
+            cand.visual_keywords.join(" ")
         );
         let vo_hits = count_focus_hits(&cand_text, &vo_terms, "");
         if vo_hits > 0 {
-            score += 2.2 * (1.0 + vo_hits as f64).ln();
+            score += 2.6 * (1.0 + vo_hits as f64).ln();
+        }
+    }
+
+    if let Some(prev_st) = prev_shot_type {
+        if !prev_st.is_empty() && !cand.shot_type.is_empty() {
+            if prev_st == cand.shot_type {
+                score -= 2.2;
+            } else {
+                score += 1.2;
+            }
         }
     }
 
@@ -1431,6 +1573,7 @@ fn build_fallback_storyline(
     let mut picked_ranges: Vec<(&str, f64, f64)> = Vec::with_capacity(desired_count);
     let mut picked_tokens: Vec<HashSet<String>> = Vec::with_capacity(desired_count);
     let mut prev_video_key: Option<String> = None;
+    let mut prev_shot_type: Option<String> = None;
     let mut prev_start: Option<f64> = None;
 
     for (idx, slot) in slots.iter().take(desired_count).enumerate() {
@@ -1450,6 +1593,7 @@ fn build_fallback_storyline(
                     c,
                     slot,
                     prev_video_key.as_deref(),
+                    prev_shot_type.as_deref(),
                     prev_start,
                     &picked_ranges,
                     &picked_tokens,
@@ -1480,6 +1624,7 @@ fn build_fallback_storyline(
                 cand.short_tag, cand.action_description
             )));
             prev_video_key = Some(vk);
+            prev_shot_type = Some(cand.shot_type.clone());
             prev_start = Some(cand.source_start);
             let role = if is_first {
                 "HOOK"
@@ -1581,6 +1726,7 @@ fn refine_picks_with_vibe(
                     cand,
                     slot,
                     prev_cand.map(candidate_video_key),
+                    prev_cand.map(|p| p.shot_type.as_str()),
                     prev_cand.map(|p| p.source_start),
                     &picked_ranges,
                     &picked_tokens,
@@ -1806,6 +1952,8 @@ pub async fn generate_storyline_json(
                 "vis": (c.visual_score * 10.0).round() / 10.0,
                 "hook": (c.hook_potential * 10.0).round() / 10.0,
                 "eng": (c.energy_score * 10.0).round() / 10.0,
+                "shot": c.shot_type,
+                "kw": c.visual_keywords,
                 "vibe": c.vibe_tag,
                 "role": c.suggested_role,
                 "desc": short_desc
@@ -1842,7 +1990,7 @@ pub async fn generate_storyline_json(
     let recommended_clips = vibe_profile.recommended_clips.clamp(3, candidates.len().min(36));
     let audio_duration = vibe_profile.audio_duration;
 
-    let system_prompt = "You are a senior Head Editor AI for 9:16 vertical shorts. Return ONLY valid JSON with key \"storyline_summary\" (concise Indonesian summary) and array \"clips\" containing objects {\"segment_id\",\"role\":\"HOOK|BODY|OUTRO\",\"label\":\"2-3 words\",\"target_duration\":number}. Rules: include at least ONE clip from EVERY distinct source \"vid\" so no source video is wasted, NEVER place two consecutive clips from the same \"vid\", keep each clip a clean standalone cut (never merge sources), prioritize high \"score\" (0-100) and \"signals\", Slot 1 MUST be HOOK, final slot OUTRO, middle slots BODY.";
+    let system_prompt = "You are a senior Head Editor AI for 9:16 vertical shorts. Return ONLY valid JSON with key \"storyline_summary\" (concise Indonesian summary) and array \"clips\" containing objects {\"segment_id\",\"role\":\"HOOK|BODY|OUTRO\",\"label\":\"2-3 words\",\"target_duration\":number}. Rules: include at least ONE clip from EVERY distinct source \"vid\" so no source video is wasted, NEVER place two consecutive clips from the same \"vid\", vary consecutive \"shot\" framing (CLOSEUP/MEDIUM/WIDE/ACTION) for visual rhythm, match each slot \"VO\" narration topic to candidate \"kw\"/\"desc\", prioritize high \"score\" (0-100) and \"signals\", Slot 1 MUST be HOOK, final slot OUTRO, middle slots BODY.";
 
     let prompt = format!(
         "Target duration: {audio_duration:.2}s. Overall Audio Vibe: {} (~{:.0} BPM, {}).\n\
@@ -1856,7 +2004,29 @@ pub async fn generate_storyline_json(
 
     let raw_text = if is_openai_provider(ai_config) {
         let cfg = ai_config.unwrap();
-        match call_openai_chat_completion(
+        let storyline_schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["storyline_summary", "clips"],
+            "properties": {
+                "storyline_summary": { "type": "string" },
+                "clips": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["segment_id", "role", "label", "target_duration"],
+                        "properties": {
+                            "segment_id": { "type": "string" },
+                            "role": { "type": "string" },
+                            "label": { "type": "string" },
+                            "target_duration": { "type": "number" }
+                        }
+                    }
+                }
+            }
+        });
+        match call_openai_chat_completion_with_schema(
             client,
             cfg,
             model,
@@ -1866,6 +2036,7 @@ pub async fn generate_storyline_json(
             0.45,
             1600,
             true,
+            Some(("storyline_plan", storyline_schema)),
             cancel,
         )
         .await
@@ -2004,4 +2175,160 @@ pub async fn generate_storyline_json(
         storyline_summary: summary,
         clips: refined,
     })
+}
+
+pub async fn proofread_subtitle_cues_with_ai(
+    cues: &[(usize, String)],
+    director_model: &str,
+    director_rules: &str,
+    ai_config: Option<&OpenAiProviderConfig>,
+    cancel: Option<&CancelToken>,
+) -> HashMap<usize, String> {
+    let mut updates = HashMap::new();
+    if cues.is_empty() || director_model.trim().is_empty() {
+        return updates;
+    }
+
+    let use_openai = is_openai_provider(ai_config);
+    if !use_openai && !is_ollama_api_online().await {
+        return updates;
+    }
+
+    let client = if use_openai {
+        let base = normalize_openai_base_url(&ai_config.unwrap().base_url);
+        match build_openai_http_client(&base, 45) {
+            Ok(c) => c,
+            Err(_) => return updates,
+        }
+    } else {
+        match reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(45))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return updates,
+        }
+    };
+
+    let rules_ctx = if director_rules.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\nTopic/Context terms: {}", director_rules.trim())
+    };
+    let system_prompt = "You are a bilingual Indonesian+English Whisper transcript proofreader. Fix ONLY obvious speech-to-text spelling mistakes, proper nouns (places, people, brands, foods), and natural capitalization/punctuation. Do NOT translate, paraphrase, add, or remove phrases. Keep the exact same cue idx. Reply ONLY valid JSON: {\"items\":[{\"idx\":0,\"text\":\"corrected line\"}]}";
+
+    for chunk in cues.chunks(28) {
+        if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+            break;
+        }
+        let chunk_items: Vec<serde_json::Value> = chunk
+            .iter()
+            .map(|(idx, text)| serde_json::json!({ "idx": idx, "text": text }))
+            .collect();
+        let prompt = format!(
+            "Proofread these speech cues in context:{rules_ctx}\n{}",
+            serde_json::to_string(&chunk_items).unwrap_or_default()
+        );
+
+        let raw_opt = if use_openai {
+            let cfg = ai_config.unwrap();
+            let schema = serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["items"],
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["idx", "text"],
+                            "properties": {
+                                "idx": { "type": "integer" },
+                                "text": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            });
+            call_openai_chat_completion_with_schema(
+                &client,
+                cfg,
+                director_model,
+                system_prompt,
+                &prompt,
+                None,
+                0.1,
+                1200,
+                true,
+                Some(("subtitle_proofread", schema)),
+                cancel,
+            )
+            .await
+            .ok()
+        } else {
+            let payload = serde_json::json!({
+                "model": director_model,
+                "system": system_prompt,
+                "prompt": prompt,
+                "format": "json",
+                "stream": false,
+                "keep_alive": "2m",
+                "options": {
+                    "temperature": 0.1,
+                    "num_ctx": 2048,
+                    "num_predict": 900
+                }
+            });
+            let req_fut = client
+                .post(format!("{OLLAMA_BASE_URL}/api/generate"))
+                .json(&payload)
+                .send();
+            let resp_opt = if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => return updates,
+                    r = req_fut => r.ok(),
+                }
+            } else {
+                req_fut.await.ok()
+            };
+            if let Some(resp) = resp_opt {
+                if resp.status().is_success() {
+                    resp.json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("response").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(raw) = raw_opt {
+            if let Some(block) = extract_json_block(&raw) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(block) {
+                    if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let Some(idx) = item.get("idx").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+                                continue;
+                            };
+                            let Some(fixed) = item.get("text").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let cleaned = fixed.trim();
+                            if !cleaned.is_empty() {
+                                updates.insert(idx, cleaned.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    updates
 }

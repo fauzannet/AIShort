@@ -19,7 +19,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "../store/useEditorStore";
 import { formatShortDuration } from "../lib/formatters";
-import type { MasterAudioAsset, RawVideoAsset } from "../types/editor";
+import type { MasterAudioAsset, RawVideoAsset, VisualStylePreset } from "../types/editor";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "webm", "m4v"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "aac", "m4a", "ogg", "flac"]);
@@ -78,6 +78,10 @@ export const LeftMediaPanel: React.FC = () => {
     runAutoGenerateCut,
     autoIncludeVisualSfx,
     setAutoIncludeVisualSfx,
+    visualStylePreset,
+    setVisualStylePreset,
+    aiImageGenFallback,
+    setAiImageGenFallback,
   } = useEditorStore(
     useShallow((s) => ({
       leftTab: s.leftTab,
@@ -105,6 +109,10 @@ export const LeftMediaPanel: React.FC = () => {
       runAutoGenerateCut: s.runAutoGenerateCut,
       autoIncludeVisualSfx: s.autoIncludeVisualSfx,
       setAutoIncludeVisualSfx: s.setAutoIncludeVisualSfx,
+      visualStylePreset: s.visualStylePreset,
+      setVisualStylePreset: s.setVisualStylePreset,
+      aiImageGenFallback: s.aiImageGenFallback,
+      setAiImageGenFallback: s.setAiImageGenFallback,
     }))
   );
 
@@ -711,7 +719,7 @@ export const LeftMediaPanel: React.FC = () => {
                   Auto Caption + Gambar &amp; SFX
                 </div>
                 <p className="text-[11px] text-zinc-400">
-                  Otomatis cari gambar referensi (Wikimedia &amp; Web) dan SFX ringan saat Auto-Cut.
+                  Otomatis cari gambar referensi (Wikimedia, Stock HD &amp; Web) dan SFX ringan saat Auto-Cut.
                 </p>
               </div>
               <button
@@ -725,6 +733,47 @@ export const LeftMediaPanel: React.FC = () => {
               >
                 {autoIncludeVisualSfx ? "Aktif" : "Mati"}
               </button>
+            </div>
+
+            <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-zinc-200">
+                  Gaya Visual Gambar
+                </span>
+                <select
+                  value={visualStylePreset}
+                  onChange={(e) => setVisualStylePreset(e.target.value as VisualStylePreset)}
+                  className="rounded border border-[#2c2c32] bg-[#1b1b20] px-2 py-1 text-[11px] text-zinc-200 focus:border-[#74a8b3] focus:outline-none cursor-pointer"
+                >
+                  <option value="auto">Otomatis</option>
+                  <option value="editorial">Editorial / Fakta</option>
+                  <option value="food">Kuliner / Foto Sajian</option>
+                  <option value="history">Sejarah / Arsip</option>
+                  <option value="cinematic">Sinematik / Dramatis</option>
+                </select>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-1 border-t border-[#242429]">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-medium text-zinc-200">
+                    Fallback AI Image Generator
+                  </div>
+                  <p className="text-[11px] text-zinc-400">
+                    Pakai OpenAI / 9router (/images/generations) bila web tidak menemukan gambar cocok.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAiImageGenFallback(!aiImageGenFallback)}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-medium shrink-0 transition ${
+                    aiImageGenFallback
+                      ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-300"
+                      : "border-[#2c2c32] bg-[#242429] text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {aiImageGenFallback ? "Aktif" : "Mati"}
+                </button>
+              </div>
             </div>
 
             {storylineSummary && (

@@ -19,6 +19,7 @@ import type {
   TimelineClip,
   VisualCandidate,
   VisualOverlayCue,
+  VisualStylePreset,
   WhisperModelStatus,
 } from "../types/editor";
 
@@ -176,6 +177,9 @@ export async function generateAutoSubtitles(payload: {
   audioClips: Omit<AudioTimelineClip, "waveformPeaks">[];
   modelId: string;
   language: string;
+  directorRules?: string;
+  directorModel?: string;
+  aiConfig?: OpenAiProviderConfig;
 }): Promise<GenerateSubtitlesResponse> {
   return invoke<GenerateSubtitlesResponse>("generate_auto_subtitles", { request: payload });
 }
@@ -207,6 +211,10 @@ export async function generateVisualSfxOverlays(payload: {
     actionDescription?: string;
   }>;
   aiConfig?: OpenAiProviderConfig;
+  pexelsApiKey?: string;
+  unsplashAccessKey?: string;
+  visualStylePreset?: VisualStylePreset;
+  aiImageGenFallback?: boolean;
 }): Promise<GenerateVisualSfxResponse> {
   return invoke<GenerateVisualSfxResponse>("generate_visual_sfx_overlays", {
     request: payload,

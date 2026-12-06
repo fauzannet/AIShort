@@ -43,6 +43,8 @@ export interface SetupProgressEvent {
 
 export type AiProviderMode = "ollama" | "openai";
 
+export type VisualStylePreset = "auto" | "editorial" | "food" | "history" | "cinematic";
+
 export interface OpenAiProviderConfig {
   provider: AiProviderMode;
   baseUrl: string;

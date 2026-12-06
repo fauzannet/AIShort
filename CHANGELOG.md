@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.2.2] - 2026-12-06
+### Pembaruan Utama
+- **Auto-Cut & Framing 9:16 Lebih Cerdas**: Analisis Vision multi-frame (3 panel), auto-framing posisi subjek `9:16`, variasi shot, jeda cut mengikuti jeda kalimat subtitle, pencocokan konteks ID↔EN, dan skema JSON AI lebih stabil.
+- **Auto Caption Whisper Lebih Akurat**: Penyaringan audio sebelum transkripsi, konteks topik `--prompt`, serta koreksi ejaan AI otomatis dengan sinkronisasi waktu kata tetap terjaga.
+- **Auto Gambar & SFX Lebih Cepat & Relevan**: Pencarian paralel, verifikasi Vision 2×2 grid anti-watermark, dukungan API Stock HD (Pexels & Unsplash), pilihan gaya visual, fallback AI Image Generator, dan SFX transisi otomatis.
+
 ## [v1.2.1] - 2026-12-06
 ### Pembaruan
 - -

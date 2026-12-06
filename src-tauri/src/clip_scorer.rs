@@ -407,6 +407,49 @@ fn is_content_stopword(tok: &str) -> bool {
         )
 }
 
+fn expand_bilingual_synonym(tok: &str) -> &'static [&'static str] {
+    match tok {
+        "makan" | "makanan" | "kuliner" | "masak" | "memasak" | "masakan" | "hidangan" | "sajian" => {
+            &["food", "cooking", "dish", "meal", "kitchen", "plate"]
+        }
+        "food" | "cooking" | "dish" | "meal" | "kitchen" | "plating" => {
+            &["makan", "makanan", "kuliner", "masak", "hidangan"]
+        }
+        "malam" | "gelap" | "kelam" => &["night", "dark", "evening", "neon"],
+        "night" | "dark" | "evening" => &["malam", "gelap"],
+        "kota" | "jalan" | "gedung" => &["city", "street", "urban", "building"],
+        "city" | "street" | "urban" => &["kota", "jalan", "gedung"],
+        "pantai" | "laut" | "ombak" | "samudra" => &["beach", "ocean", "sea", "coast", "wave"],
+        "beach" | "ocean" | "sea" | "coast" => &["pantai", "laut"],
+        "gunung" | "hutan" | "alam" | "pohon" => &["mountain", "forest", "nature", "tree", "jungle"],
+        "mountain" | "forest" | "nature" | "jungle" => &["gunung", "hutan", "alam"],
+        "api" | "bakar" | "panas" | "asap" | "ledakan" => &["fire", "flame", "smoke", "explosion", "grill"],
+        "fire" | "flame" | "smoke" | "explosion" => &["api", "bakar", "asap", "ledakan"],
+        "air" | "hujan" | "sungai" | "banjir" => &["water", "rain", "river", "splash"],
+        "water" | "rain" | "river" => &["air", "hujan", "sungai"],
+        "sejarah" | "kuno" | "perang" | "kolonial" | "kerajaan" => {
+            &["history", "ancient", "war", "historic", "monument"]
+        }
+        "history" | "ancient" | "war" | "historic" => &["sejarah", "kuno", "perang", "kerajaan"],
+        "uang" | "bisnis" | "kaya" | "mahal" | "ekonomi" => &["money", "cash", "business", "luxury", "gold"],
+        "money" | "cash" | "business" | "gold" => &["uang", "bisnis", "kaya"],
+        "mobil" | "motor" | "kendaraan" | "balap" => &["car", "vehicle", "motorcycle", "racing", "drive"],
+        "car" | "vehicle" | "motorcycle" | "racing" => &["mobil", "motor", "kendaraan"],
+        "orang" | "manusia" | "wajah" | "ramai" | "kerumunan" => &["person", "people", "face", "crowd", "portrait"],
+        "person" | "people" | "crowd" | "portrait" => &["orang", "wajah", "ramai"],
+        "senang" | "tawa" | "seru" | "bahagia" => &["happy", "laugh", "smile", "celebrate"],
+        "happy" | "laugh" | "smile" => &["senang", "tawa", "bahagia"],
+        "kaget" | "panik" | "seram" | "takut" | "tegang" => {
+            &["shock", "surprise", "horror", "fear", "dramatic"]
+        }
+        "shock" | "surprise" | "horror" | "dramatic" => &["kaget", "seram", "tegang"],
+        "peta" | "negara" | "wilayah" | "lokasi" | "dunia" => &["map", "country", "location", "world"],
+        "map" | "country" | "location" => &["peta", "negara", "lokasi"],
+        "game" | "main" | "layar" | "komputer" => &["gaming", "play", "screen", "computer"],
+        _ => &[],
+    }
+}
+
 pub fn extract_focus_terms(prompt: &str) -> Vec<String> {
     let mut base = Vec::new();
     for part in prompt.split(|c: char| !c.is_alphanumeric()) {
@@ -421,12 +464,24 @@ pub fn extract_focus_terms(prompt: &str) -> Vec<String> {
         if !expanded.contains(&tok) {
             expanded.push(tok.clone());
         }
+        for &syn in expand_bilingual_synonym(&tok) {
+            let s = syn.to_string();
+            if !expanded.contains(&s) {
+                expanded.push(s);
+            }
+        }
         for suf in suffixes {
             if let Some(stem) = tok.strip_suffix(suf) {
                 if stem.chars().count() >= 4 && !is_focus_stopword(stem) {
                     let s = stem.to_string();
                     if !expanded.contains(&s) {
-                        expanded.push(s);
+                        expanded.push(s.clone());
+                    }
+                    for &syn in expand_bilingual_synonym(stem) {
+                        let ss = syn.to_string();
+                        if !expanded.contains(&ss) {
+                            expanded.push(ss);
+                        }
                     }
                 }
                 break;

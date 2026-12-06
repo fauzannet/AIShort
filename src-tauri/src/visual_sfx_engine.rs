@@ -4,14 +4,15 @@ use crate::env_manager::{
     OLLAMA_BASE_URL,
 };
 use crate::ollama_manager::{
-    build_openai_http_client, call_openai_chat_completion, encode_image_data_url,
-    is_openai_provider, list_installed_models, normalize_openai_base_url, unload_model,
-    OpenAiProviderConfig,
+    build_openai_http_client, call_openai_chat_completion, call_openai_chat_completion_with_schema,
+    encode_image_data_url, is_openai_provider, list_installed_models, normalize_openai_base_url,
+    unload_model, OpenAiProviderConfig,
 };
 use crate::subtitle_engine::SubtitleCue;
 use crate::video_engine::extract_audio_waveform_and_beats;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -98,6 +99,14 @@ pub struct GenerateVisualSfxRequest {
     pub video_clips: Option<Vec<VisualSceneContextInput>>,
     #[serde(default)]
     pub ai_config: Option<OpenAiProviderConfig>,
+    #[serde(default)]
+    pub pexels_api_key: Option<String>,
+    #[serde(default)]
+    pub unsplash_access_key: Option<String>,
+    #[serde(default)]
+    pub visual_style_preset: Option<String>,
+    #[serde(default)]
+    pub ai_image_gen_fallback: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,6 +833,7 @@ async fn extract_keywords_with_ollama(
     model_name: &str,
     director_rules: &str,
     video_clips: &[VisualSceneContextInput],
+    visual_style_preset: &str,
     min_start_sec: f64,
     max_tl_end: f64,
     ai_config: Option<&OpenAiProviderConfig>,
@@ -837,6 +847,13 @@ async fn extract_keywords_with_ollama(
         String::new()
     } else {
         format!("\nArahan/Topik dari user: {}", director_rules.trim())
+    };
+    let style_hint = match visual_style_preset.trim().to_lowercase().as_str() {
+        "editorial" => "\nGaya Visual Utama (Style Lock): Foto dokumenter/editorial jurnalisme nyata, utamakan foto peristiwa, lokasi asli, atau peta faktual.",
+        "food" => "\nGaya Visual Utama (Style Lock): Foto kuliner close-up tajam, bahan masakan segar, hidangan tersaji, hindari diagram atau teks.",
+        "history" => "\nGaya Visual Utama (Style Lock): Arsip sejarah, lukisan klasik, tokoh bersejarah, monumen kuno, dan peta wilayah.",
+        "cinematic" => "\nGaya Visual Utama (Style Lock): Foto sinematik atmosferik, pencahayaan dramatis, tanpa teks atau banner.",
+        _ => "",
     };
     let scene_block = build_scene_context_block(video_clips);
     let active_span = (max_tl_end - min_start_sec).max(6.0);
@@ -864,11 +881,12 @@ async fn extract_keywords_with_ollama(
            - Tambahkan \"fallbackQuery\" (1-3 kata Bahasa Inggris paling inti untuk pencarian Wikipedia/Wikimedia).\n\
         3. KAPAN PAKAI \"map\": HANYA jika voiceover menyebut lokasi negara/kota secara geografis (contoh: \"di Filipina\", \"berasal dari Jepang\"), category: \"map\", searchQuery: \"Philippines location map\".\n\
         4. SELEKTIF PADA KATA VISUAL: Beri nilai \"importance\" 1-10. Abaikan kata filler/waktu/abstrak (\"dahulu\", \"kini\", \"proses\", \"fakta\", \"sejarah\", \"tradisi\", \"unik\", \"populer\", \"menarik\"). Jangan ulang konsep yang persis sama.\n\
-        5. \"keyword\" HARUS potongan kata persis (1-3 kata berurutan) di sekitar [cueIndex] pada bagian transkrip (>= {min_start_sec:.1}s) agar sinkron waktu suaranya tepat.\n\
-        6. Sertakan \"contextSentence\" berupa ringkasan singkat kalimat lengkap tempat kata tersebut diucapkan.\n\n\
+        5. \"keyword\" HARUS potongan kata persis (1-3 kata berurutan) di sekitar [cueIndex] pada transkrip (>= {min_start_sec:.1}s) agar sinkron waktu suaranya tepat.\n\
+        6. Sertakan \"contextSentence\" berupa ringkasan singkat kalimat lengkap tempat kata tersebut diucapkan.\n\
+        7. ANTI-REDUNDANSI VIDEO UTAMA: Jika daftar ACTIVE MAIN VIDEO SCENES pada waktu tersebut sudah persis menampilkan adegannya, arahkan \"searchQuery\" ke detail pelengkap (foto tokoh, peta, bahan spesifik, atau arsip pendukung) agar gambar overlay memberi nilai tambah!\n\n\
         Format output HARUS JSON valid:\n\
         {{\"topic\":\"topik utama video 3-8 kata\",\"items\":[{{\"cueIndex\":18,\"keyword\":\"Telur Bebek\",\"contextSentence\":\"Makanan ini dibuat dari telur bebek yang dierami\",\"searchQuery\":\"balut duck egg\",\"fallbackQuery\":\"balut egg\",\"category\":\"food\",\"sfx\":\"pop\",\"importance\":9}}]}}\n\
-        Nilai category: \"map\", \"food\", \"place\", \"history\", \"object\". Nilai sfx: \"pop\", \"ding\", \"whoosh\", \"swing\".{rules_hint}{scene_block}\n\n\
+        Nilai category: \"map\", \"food\", \"place\", \"history\", \"object\". Nilai sfx: \"pop\", \"ding\", \"whoosh\", \"swing\".{rules_hint}{style_hint}{scene_block}\n\n\
         Transkrip Kalimat Lengkap (dengan anchor [cueIndex]):\n{transcript_block}"
     );
 
@@ -876,7 +894,33 @@ async fn extract_keywords_with_ollama(
 
     if is_openai_provider(ai_config) {
         let cfg = ai_config.unwrap();
-        if let Ok(content) = call_openai_chat_completion(
+        let extraction_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["topic", "items"],
+            "properties": {
+                "topic": { "type": "string" },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["cueIndex", "keyword", "contextSentence", "searchQuery", "fallbackQuery", "category", "sfx", "importance"],
+                        "properties": {
+                            "cueIndex": { "type": "integer" },
+                            "keyword": { "type": "string" },
+                            "contextSentence": { "type": "string" },
+                            "searchQuery": { "type": "string" },
+                            "fallbackQuery": { "type": "string" },
+                            "category": { "type": "string" },
+                            "sfx": { "type": "string" },
+                            "importance": { "type": "number" }
+                        }
+                    }
+                }
+            }
+        });
+        if let Ok(content) = call_openai_chat_completion_with_schema(
             client,
             cfg,
             model_name,
@@ -886,6 +930,7 @@ async fn extract_keywords_with_ollama(
             0.15,
             1600,
             true,
+            Some(("visual_keyword_plan", extraction_schema)),
             cancel,
         )
         .await
@@ -1746,6 +1791,122 @@ async fn download_and_normalize_image(
     })
 }
 
+async fn search_pexels_images(
+    client: &reqwest::Client,
+    query: &str,
+    api_key: &str,
+    category: &str,
+) -> Vec<RemoteImageHit> {
+    let key = api_key.trim();
+    if key.is_empty() || category == "map" || category == "history" {
+        return Vec::new();
+    }
+    let encoded = encode_uri_component(query);
+    let url = format!("https://api.pexels.com/v1/search?query={encoded}&per_page=8");
+    let Ok(resp) = client.get(&url).header("Authorization", key).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    if let Some(photos) = val.get("photos").and_then(|p| p.as_array()) {
+        for p in photos {
+            let img_url = p
+                .get("src")
+                .and_then(|s| s.get("large").or_else(|| s.get("medium")))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string();
+            let title = p
+                .get("alt")
+                .and_then(|t| t.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(query)
+                .to_string();
+            let w = p.get("width").and_then(|n| n.as_u64()).unwrap_or(800) as u32;
+            let h = p.get("height").and_then(|n| n.as_u64()).unwrap_or(600) as u32;
+            if is_supported_image_url(&img_url) {
+                let sc = score_image_hit(&title, &img_url, "Pexels HD", w, h, query, category) + 45;
+                hits.push(RemoteImageHit {
+                    title,
+                    url: img_url,
+                    source_name: "Pexels HD".to_string(),
+                    width: w,
+                    height: h,
+                    score: sc,
+                });
+            }
+        }
+    }
+    hits
+}
+
+async fn search_unsplash_images(
+    client: &reqwest::Client,
+    query: &str,
+    access_key: &str,
+    category: &str,
+) -> Vec<RemoteImageHit> {
+    let key = access_key.trim();
+    if key.is_empty() || category == "map" || category == "history" {
+        return Vec::new();
+    }
+    let encoded = encode_uri_component(query);
+    let url = format!("https://api.unsplash.com/search/photos?query={encoded}&per_page=8&content_filter=high");
+    let Ok(resp) = client
+        .get(&url)
+        .header("Authorization", format!("Client-ID {key}"))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    if let Some(results) = val.get("results").and_then(|r| r.as_array()) {
+        for p in results {
+            let img_url = p
+                .get("urls")
+                .and_then(|u| u.get("regular").or_else(|| u.get("small")))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string();
+            let title = p
+                .get("alt_description")
+                .or_else(|| p.get("description"))
+                .and_then(|t| t.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(query)
+                .to_string();
+            let w = p.get("width").and_then(|n| n.as_u64()).unwrap_or(800) as u32;
+            let h = p.get("height").and_then(|n| n.as_u64()).unwrap_or(600) as u32;
+            if is_supported_image_url(&img_url) {
+                let sc = score_image_hit(&title, &img_url, "Unsplash HD", w, h, query, category) + 45;
+                hits.push(RemoteImageHit {
+                    title,
+                    url: img_url,
+                    source_name: "Unsplash HD".to_string(),
+                    width: w,
+                    height: h,
+                    score: sc,
+                });
+            }
+        }
+    }
+    hits
+}
+
 async fn search_candidates_for_query(
     client: &reqwest::Client,
     ffmpeg_bin: &Path,
@@ -1754,8 +1915,14 @@ async fn search_candidates_for_query(
     category: &str,
     limit: usize,
     exclude_urls: Option<&HashSet<String>>,
+    pexels_key: Option<&str>,
+    unsplash_key: Option<&str>,
 ) -> Vec<VisualCandidate> {
-    let (bing, ddg, wp_en, wp_id, commons) = tokio::join!(
+    let p_key = pexels_key.unwrap_or("");
+    let u_key = unsplash_key.unwrap_or("");
+    let (pexels, unsplash, bing, ddg, wp_en, wp_id, commons) = tokio::join!(
+        search_pexels_images(client, query, p_key, category),
+        search_unsplash_images(client, query, u_key, category),
         search_bing_images(client, query, category),
         search_duckduckgo_images(client, query, category),
         search_wikipedia_images(client, "en", query, category),
@@ -1765,8 +1932,10 @@ async fn search_candidates_for_query(
 
     let mut merged: Vec<RemoteImageHit> = Vec::new();
     let mut seen_urls = HashSet::new();
-    for hit in bing
+    for hit in pexels
         .into_iter()
+        .chain(unsplash.into_iter())
+        .chain(bing.into_iter())
         .chain(wp_en.into_iter())
         .chain(wp_id.into_iter())
         .chain(commons.into_iter())
@@ -1824,7 +1993,7 @@ async fn score_candidate_with_vision(
     } else {
         format!(" Video topic: \"{}\".", topic.trim())
     };
-    let system_prompt = "You rank candidate reference images for short videos. Score 8-10 if photo/map/artwork clearly matches keyword and context, 5-7 if acceptable illustrative visual, 1-3 if completely unrelated, pure text meme, or noisy clickbait banner. Reply JSON only: {\"match_score\":1-10,\"is_relevant\":bool,\"has_heavy_text\":bool}";
+    let system_prompt = "You rank candidate reference images for short videos. Score 8-10 ONLY if clean photo/map/artwork clearly matches keyword and context without watermarks. Score 1-2 for ANY stock watermark (Shutterstock/Alamy/Getty/iStock/Dreamstime), multi-panel messy collages, pure text memes, blurry thumbnails, or unrelated clicks. Reply JSON only: {\"match_score\":1-10,\"is_relevant\":bool,\"has_heavy_text\":bool}";
     let prompt = format!(
         "Rate how well this image matches \"{keyword}\" for context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\"."
     );
@@ -1926,8 +2095,192 @@ async fn score_candidate_with_vision(
     Some((match_score, is_relevant, has_heavy_text))
 }
 
+async fn compose_vision_comparison_grid(
+    ffmpeg_bin: &Path,
+    visual_cache_dir: &Path,
+    candidates: &[VisualCandidate],
+) -> Option<std::path::PathBuf> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    let count = candidates.len().min(4);
+    let grid_path = visual_cache_dir.join(format!("grid_{}.jpg", Uuid::new_v4()));
+    let mut cmd = create_tokio_command(ffmpeg_bin);
+    cmd.args(["-y", "-v", "error"]);
+    for c in candidates.iter().take(count) {
+        cmd.arg("-i").arg(&c.local_path);
+    }
+    for _ in count..4 {
+        cmd.args(["-f", "lavfi", "-i", "color=c=black:s=420x420:d=1"]);
+    }
+    let filter = "[0:v]scale=420:420:force_original_aspect_ratio=decrease,pad=420:420:(ow-iw)/2:(oh-ih)/2:color=#101014[a];\
+                  [1:v]scale=420:420:force_original_aspect_ratio=decrease,pad=420:420:(ow-iw)/2:(oh-ih)/2:color=#101014[b];\
+                  [2:v]scale=420:420:force_original_aspect_ratio=decrease,pad=420:420:(ow-iw)/2:(oh-ih)/2:color=#101014[c];\
+                  [3:v]scale=420:420:force_original_aspect_ratio=decrease,pad=420:420:(ow-iw)/2:(oh-ih)/2:color=#101014[d];\
+                  [a][b]hstack=inputs=2[top];[c][d]hstack=inputs=2[bot];[top][bot]vstack=inputs=2[v]";
+    cmd.args(["-filter_complex", filter, "-map", "[v]", "-frames:v", "1", "-q:v", "4"])
+        .arg(&grid_path);
+
+    let status = cmd.status().await.ok()?;
+    if status.success() && grid_path.exists() {
+        Some(grid_path)
+    } else {
+        let _ = fs::remove_file(&grid_path);
+        None
+    }
+}
+
+async fn rerank_grid_with_vision(
+    client: &reqwest::Client,
+    vision_model: &str,
+    grid_path: &Path,
+    panel_count: usize,
+    keyword: &str,
+    context_sentence: &str,
+    topic: &str,
+    category: &str,
+    ai_config: Option<&OpenAiProviderConfig>,
+    cancel: Option<&CancelToken>,
+) -> Option<(usize, Vec<f64>, Vec<usize>, bool)> {
+    let topic_hint = if topic.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" Video topic: \"{}\".", topic.trim())
+    };
+    let system_prompt = "You compare candidate photos side-by-side in a 2x2 grid: Panel 1=TOP-LEFT, Panel 2=TOP-RIGHT, Panel 3=BOTTOM-LEFT, Panel 4=BOTTOM-RIGHT. Score each active panel 1-10 for clean relevance. STRICTLY penalize (score 1-2 and include in text_heavy_indices) any panel with stock watermark text (Shutterstock/Alamy/Getty/iStock/Dreamstime), messy collages, or clickbait text banners. Pick best_index (1..N). Reply JSON only: {\"best_index\":1,\"scores\":[8,6,4,2],\"text_heavy_indices\":[],\"is_any_relevant\":true}";
+    let prompt = format!(
+        "Compare panels 1..{panel_count} for \"{keyword}\" in spoken context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\"."
+    );
+
+    let raw_text = if is_openai_provider(ai_config) {
+        let cfg = ai_config.unwrap();
+        let data_url = encode_image_data_url(grid_path).ok()?;
+        let grid_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["best_index", "scores", "text_heavy_indices", "is_any_relevant"],
+            "properties": {
+                "best_index": { "type": "integer" },
+                "scores": { "type": "array", "items": { "type": "number" } },
+                "text_heavy_indices": { "type": "array", "items": { "type": "integer" } },
+                "is_any_relevant": { "type": "boolean" }
+            }
+        });
+        call_openai_chat_completion_with_schema(
+            client,
+            cfg,
+            vision_model,
+            system_prompt,
+            &prompt,
+            Some(&data_url),
+            0.1,
+            320,
+            true,
+            Some(("vision_grid_rerank", grid_schema)),
+            cancel,
+        )
+        .await
+        .ok()?
+    } else {
+        let bytes = fs::read(grid_path).ok()?;
+        let encoded = BASE64_STANDARD.encode(&bytes);
+        let low_m = vision_model.to_lowercase();
+        let is_moondream = low_m.contains("moondream");
+        let is_thinking = low_m.contains("qwen3");
+
+        let mut payload = json!({
+            "model": vision_model,
+            "system": system_prompt,
+            "prompt": prompt,
+            "images": [encoded],
+            "stream": false,
+            "keep_alive": "3m",
+            "options": {
+                "temperature": 0.1,
+                "num_ctx": 768,
+                "num_predict": if is_thinking { 260 } else { 140 }
+            }
+        });
+        if !is_moondream {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("format".to_string(), json!("json"));
+            }
+        }
+        let req_fut = client
+            .post(format!("{OLLAMA_BASE_URL}/api/generate"))
+            .json(&payload)
+            .timeout(Duration::from_secs(35))
+            .send();
+        let resp = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => return None,
+                r = req_fut => r.ok()?,
+            }
+        } else {
+            req_fut.await.ok()?
+        };
+        if !resp.status().is_success() {
+            return None;
+        }
+        let json_fut = resp.json::<Value>();
+        let payload_val = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => return None,
+                j = json_fut => j.ok()?,
+            }
+        } else {
+            json_fut.await.ok()?
+        };
+        payload_val
+            .get("response")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let parsed = extract_json_object_or_array(&raw_text)?;
+    let best_index = parsed
+        .get("best_index")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .clamp(1, panel_count as u64) as usize;
+    let mut scores = Vec::with_capacity(panel_count);
+    if let Some(arr) = parsed.get("scores").and_then(|v| v.as_array()) {
+        for i in 0..panel_count {
+            let val = arr
+                .get(i)
+                .and_then(|x| x.as_f64())
+                .unwrap_or(if i + 1 == best_index { 7.5 } else { 5.0 })
+                .clamp(1.0, 10.0);
+            scores.push(val);
+        }
+    } else {
+        for i in 0..panel_count {
+            scores.push(if i + 1 == best_index { 7.5 } else { 5.0 });
+        }
+    }
+    let text_heavy: Vec<usize> = parsed
+        .get("text_heavy_indices")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64())
+                .map(|n| n as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_any_rel = parsed
+        .get("is_any_relevant")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(scores.iter().copied().fold(0.0_f64, f64::max) >= 4.5);
+
+    Some((best_index, scores, text_heavy, is_any_rel))
+}
+
 async fn rerank_candidates_with_vision(
     client: &reqwest::Client,
+    ffmpeg_bin: &Path,
+    visual_cache_dir: &Path,
     vision_model: &str,
     candidates: Vec<VisualCandidate>,
     keyword: &str,
@@ -1939,6 +2292,51 @@ async fn rerank_candidates_with_vision(
 ) -> (Vec<VisualCandidate>, f64, bool, bool) {
     if candidates.is_empty() {
         return (candidates, 0.0, false, false);
+    }
+
+    let panel_count = candidates.len().min(4);
+    if panel_count >= 2 {
+        if let Some(grid_path) =
+            compose_vision_comparison_grid(ffmpeg_bin, visual_cache_dir, &candidates).await
+        {
+            let grid_res = rerank_grid_with_vision(
+                client,
+                vision_model,
+                &grid_path,
+                panel_count,
+                keyword,
+                context_sentence,
+                topic,
+                category,
+                ai_config,
+                cancel,
+            )
+            .await;
+            let _ = fs::remove_file(&grid_path);
+
+            if let Some((best_idx_1, scores, text_heavy, any_rel)) = grid_res {
+                let mut ranked: Vec<(VisualCandidate, f64, f64)> =
+                    Vec::with_capacity(candidates.len());
+                for (i, cand) in candidates.into_iter().enumerate() {
+                    if i < panel_count {
+                        let base_s = scores.get(i).copied().unwrap_or(5.0);
+                        let is_best = i + 1 == best_idx_1;
+                        let is_heavy = text_heavy.contains(&(i + 1));
+                        let combined = (base_s * 100.0)
+                            + if is_best { 120.0 } else { 0.0 }
+                            - if is_heavy { 220.0 } else { 0.0 }
+                            - (i as f64 * 2.0);
+                        ranked.push((cand, combined, base_s));
+                    } else {
+                        ranked.push((cand, 400.0 - (i as f64 * 5.0), 4.5));
+                    }
+                }
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let best_sc = ranked.first().map(|r| r.2).unwrap_or(6.0);
+                let sorted = ranked.into_iter().map(|r| r.0).collect();
+                return (sorted, best_sc, any_rel, true);
+            }
+        }
     }
 
     let mut scored: Vec<(VisualCandidate, f64, f64, bool)> = Vec::with_capacity(candidates.len());
@@ -1996,6 +2394,87 @@ async fn rerank_candidates_with_vision(
     }
 }
 
+async fn generate_ai_fallback_image(
+    ai_client: &reqwest::Client,
+    img_client: &reqwest::Client,
+    ffmpeg_bin: &Path,
+    visual_cache_dir: &Path,
+    cfg: &OpenAiProviderConfig,
+    search_query: &str,
+    context_sentence: &str,
+    style_preset: &str,
+) -> Option<VisualCandidate> {
+    let base = normalize_openai_base_url(&cfg.base_url);
+    let endpoint = format!("{base}/images/generations");
+    let style_desc = match style_preset.trim().to_lowercase().as_str() {
+        "history" => "historical archival illustration painting style",
+        "food" => "appetizing studio food photography",
+        "cinematic" => "cinematic atmospheric photography",
+        _ => "clean realistic editorial photography",
+    };
+    let prompt = format!(
+        "{style_desc} depicting {search_query}. Context: {context_sentence}. Clean frame, no text, no watermark, no border."
+    );
+    let body = json!({
+        "prompt": prompt,
+        "n": 1,
+        "size": "1024x1024",
+        "response_format": "b64_json"
+    });
+    let mut req = ai_client.post(&endpoint).json(&body).timeout(Duration::from_secs(45));
+    if !cfg.api_key.trim().is_empty() {
+        req = req.bearer_auth(cfg.api_key.trim());
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let item = val.get("data").and_then(|d| d.as_array()).and_then(|a| a.first())?;
+
+    let id = Uuid::new_v4().to_string();
+    let raw_path = visual_cache_dir.join(format!("gen_raw_{id}.png"));
+    if let Some(b64) = item.get("b64_json").and_then(|v| v.as_str()) {
+        let bytes = BASE64_STANDARD.decode(b64.trim()).ok()?;
+        fs::write(&raw_path, &bytes).ok()?;
+    } else if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
+        let r = img_client.get(url).send().await.ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
+        let bytes = r.bytes().await.ok()?;
+        fs::write(&raw_path, &bytes).ok()?;
+    } else {
+        return None;
+    }
+
+    let out_path = visual_cache_dir.join(format!("vis_{id}.jpg"));
+    let vf = "scale='min(900,iw)':'min(900,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
+    let status = create_tokio_command(ffmpeg_bin)
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&raw_path)
+        .args(["-frames:v", "1", "-vf", vf, "-q:v", "3"])
+        .arg(&out_path)
+        .status()
+        .await
+        .ok();
+    let _ = fs::remove_file(&raw_path);
+    if !status.map(|s| s.success()).unwrap_or(false) || !out_path.exists() {
+        let _ = fs::remove_file(&out_path);
+        return None;
+    }
+
+    Some(VisualCandidate {
+        id,
+        title: format!("AI Generated: {search_query}"),
+        image_url: format!("ai-gen://{search_query}"),
+        local_path: out_path.to_string_lossy().to_string(),
+        source_name: "AI Image Gen".to_string(),
+        width: 900,
+        height: 900,
+    })
+}
+
 #[tauri::command]
 pub async fn search_visual_candidates(
     app: AppHandle,
@@ -2016,8 +2495,18 @@ pub async fn search_visual_candidates(
     let max_items = limit.unwrap_or(4).clamp(1, 6);
     let cat = infer_category_from_query(trimmed);
     Ok(
-        search_candidates_for_query(&client, &ffmpeg_bin, &visual_cache_dir, trimmed, cat, max_items, None)
-            .await,
+        search_candidates_for_query(
+            &client,
+            &ffmpeg_bin,
+            &visual_cache_dir,
+            trimmed,
+            cat,
+            max_items,
+            None,
+            None,
+            None,
+        )
+        .await,
     )
 }
 
@@ -2109,6 +2598,16 @@ pub async fn generate_visual_sfx_overlays(
         .max(1.0);
     let min_start_sec = if max_tl_end > 10.5 { 10.0 } else { 0.0 };
 
+    let style_preset = request
+        .visual_style_preset
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_string();
+    let pexels_key = request.pexels_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let unsplash_key = request.unsplash_access_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let allow_ai_img_fallback = request.ai_image_gen_fallback.unwrap_or(false) && use_openai;
+
     let mut model_used_label = "Smart Keyword Analyzer".to_string();
     let mut topic_summary = request.director_rules.as_deref().unwrap_or("").trim().to_string();
     let mut plans = if let Some(ref model_name) = chosen_model {
@@ -2118,6 +2617,7 @@ pub async fn generate_visual_sfx_overlays(
             model_name,
             request.director_rules.as_deref().unwrap_or(""),
             request.video_clips.as_deref().unwrap_or(&[]),
+            &style_preset,
             min_start_sec,
             max_tl_end,
             request.ai_config.as_ref(),
@@ -2275,14 +2775,71 @@ pub async fn generate_visual_sfx_overlays(
         }
     }
 
+    let total_plans = resolved_windows.len().max(1);
+    let cand_limit = if chosen_vision_model.is_some() { 4 } else { 3 };
+
+    emit_visual_progress(
+        &app,
+        24,
+        &format!("Mencari kandidat gambar secara paralel untuk {} momen...", total_plans),
+        false,
+        None,
+    );
+
+    let search_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let search_tasks = resolved_windows.into_iter().enumerate().map(|(idx, (plan, start, end))| {
+        let sem_c = search_sem.clone();
+        let client_c = client.clone();
+        let ff_c = ffmpeg_bin.clone();
+        let cache_c = visual_cache_dir.clone();
+        let cancel_c = cancel_tok.clone();
+        let px_c = pexels_key.map(|s| s.to_string());
+        let un_c = unsplash_key.map(|s| s.to_string());
+        async move {
+            if cancel_c.is_cancelled() {
+                return (idx, plan, start, end, Vec::new());
+            }
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (idx, plan, start, end, Vec::new());
+            };
+            if cancel_c.is_cancelled() {
+                return (idx, plan, start, end, Vec::new());
+            }
+            let cands = search_candidates_for_query(
+                &client_c,
+                &ff_c,
+                &cache_c,
+                &plan.search_query,
+                &plan.category,
+                cand_limit,
+                None,
+                px_c.as_deref(),
+                un_c.as_deref(),
+            )
+            .await;
+            (idx, plan, start, end, cands)
+        }
+    });
+
+    let mut prefetched_windows = tokio::select! {
+        _ = cancel_tok.cancelled() => {
+            if !use_openai {
+                if let Some(ref vm) = chosen_vision_model {
+                    unload_model(&client, vm).await;
+                }
+            }
+            return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+        }
+        res = join_all(search_tasks) => res,
+    };
+    prefetched_windows.sort_by_key(|(idx, _, _, _, _)| *idx);
+
     let mut visual_cues = Vec::new();
     let mut sfx_clips = Vec::new();
     let mut used_urls = HashSet::new();
-    let total_plans = resolved_windows.len().max(1);
-    let cand_limit = if chosen_vision_model.is_some() { 4 } else { 3 };
     let mut vision_verified_any = false;
 
-    for (idx, (plan, start, end)) in resolved_windows.into_iter().enumerate() {
+    for (idx, plan, start, end, initial_cands) in prefetched_windows.into_iter() {
         if cancel_tok.is_cancelled() {
             if !use_openai {
                 if let Some(ref vm) = chosen_vision_model {
@@ -2291,29 +2848,19 @@ pub async fn generate_visual_sfx_overlays(
             }
             return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
         }
-        let pct = 28 + ((idx as u32 * 68) / total_plans as u32);
+        let pct = 30 + ((idx as u32 * 64) / total_plans as u32);
         emit_visual_progress(
             &app,
             pct,
-            &format!("Mencari gambar \"{}\" ({}/{})...", plan.keyword, idx + 1, total_plans),
+            &format!("Menyaring kandidat \"{}\" ({}/{})...", plan.keyword, idx + 1, total_plans),
             false,
             None,
         );
 
-        let mut cands = tokio::select! {
-            _ = cancel_tok.cancelled() => {
-                return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
-            }
-            c = search_candidates_for_query(
-                &client,
-                &ffmpeg_bin,
-                &visual_cache_dir,
-                &plan.search_query,
-                &plan.category,
-                cand_limit,
-                Some(&used_urls),
-            ) => c,
-        };
+        let mut cands: Vec<VisualCandidate> = initial_cands
+            .into_iter()
+            .filter(|c| !used_urls.contains(&c.image_url))
+            .collect();
         let mut tried_fallback = false;
         if cands.is_empty() {
             if let Some(ref fq) = plan.fallback_query {
@@ -2330,6 +2877,8 @@ pub async fn generate_visual_sfx_overlays(
                         &plan.category,
                         cand_limit,
                         Some(&used_urls),
+                        pexels_key,
+                        unsplash_key,
                     ) => c,
                 };
             }
@@ -2347,23 +2896,47 @@ pub async fn generate_visual_sfx_overlays(
                     &plan.category,
                     cand_limit,
                     Some(&used_urls),
+                    pexels_key,
+                    unsplash_key,
                 ) => c,
             };
         }
         if cands.is_empty() {
-            continue;
+            if allow_ai_img_fallback {
+                if let Some(ref cfg) = request.ai_config {
+                    if let Some(gen_cand) = generate_ai_fallback_image(
+                        &ai_client,
+                        &client,
+                        &ffmpeg_bin,
+                        &visual_cache_dir,
+                        cfg,
+                        &plan.search_query,
+                        &plan.context_sentence,
+                        &style_preset,
+                    )
+                    .await
+                    {
+                        cands.push(gen_cand);
+                    }
+                }
+            }
+            if cands.is_empty() {
+                continue;
+            }
         }
 
         if let Some(ref vm) = chosen_vision_model {
             emit_visual_progress(
                 &app,
                 (pct + 2).min(97),
-                &format!("Verifikasi visual \"{}\" dengan Vision AI ({}/{})...", plan.keyword, idx + 1, total_plans),
+                &format!("Verifikasi 2x2 grid \"{}\" dengan Vision AI ({}/{})...", plan.keyword, idx + 1, total_plans),
                 false,
                 None,
             );
             let (reranked, best_score, best_rel, eval_ok) = rerank_candidates_with_vision(
                 &ai_client,
+                &ffmpeg_bin,
+                &visual_cache_dir,
                 vm,
                 cands,
                 &plan.keyword,
@@ -2384,6 +2957,7 @@ pub async fn generate_visual_sfx_overlays(
                 vision_verified_any = true;
             }
             cands = reranked;
+            let mut final_best_score = best_score;
 
             if eval_ok && best_score < 4.5 && !tried_fallback {
                 let retry_q = plan
@@ -2404,11 +2978,15 @@ pub async fn generate_visual_sfx_overlays(
                             &plan.category,
                             cand_limit,
                             Some(&used_urls),
+                            pexels_key,
+                            unsplash_key,
                         ) => c,
                     };
                     if !fb_cands.is_empty() {
                         let (fb_reranked, fb_score, fb_rel, fb_eval) = rerank_candidates_with_vision(
                             &ai_client,
+                            &ffmpeg_bin,
+                            &visual_cache_dir,
                             vm,
                             fb_cands,
                             &plan.keyword,
@@ -2427,7 +3005,27 @@ pub async fn generate_visual_sfx_overlays(
                         }
                         if fb_eval && (fb_score > best_score || (fb_rel && !best_rel)) {
                             cands = fb_reranked;
+                            final_best_score = fb_score;
                         }
+                    }
+                }
+            }
+
+            if allow_ai_img_fallback && eval_ok && final_best_score < 4.5 {
+                if let Some(ref cfg) = request.ai_config {
+                    if let Some(gen_cand) = generate_ai_fallback_image(
+                        &ai_client,
+                        &client,
+                        &ffmpeg_bin,
+                        &visual_cache_dir,
+                        cfg,
+                        &plan.search_query,
+                        &plan.context_sentence,
+                        &style_preset,
+                    )
+                    .await
+                    {
+                        cands.insert(0, gen_cand);
                     }
                 }
             }
@@ -2462,6 +3060,28 @@ pub async fn generate_visual_sfx_overlays(
             linked_sfx_id = Some(sfx_id);
         }
 
+        let top_w = cands[0].width.max(1) as f64;
+        let top_h = cands[0].height.max(1) as f64;
+        let top_aspect = top_w / top_h;
+        let (adaptive_width, adaptive_y) = if top_aspect < 0.85 {
+            (58.0, 36.0)
+        } else if top_aspect <= 1.25 {
+            (68.0, 36.0)
+        } else {
+            (84.0, 34.0)
+        };
+        let adaptive_anim = match plan.sfx_type.as_str() {
+            "swing" | "whoosh" => "slide",
+            "ding" => "fade",
+            _ => {
+                if idx % 2 == 0 {
+                    "pop"
+                } else {
+                    "slide"
+                }
+            }
+        };
+
         visual_cues.push(VisualOverlayCue {
             id: visual_id,
             keyword: plan.keyword.clone(),
@@ -2469,14 +3089,47 @@ pub async fn generate_visual_sfx_overlays(
             timeline_start: (start * 1000.0).round() / 1000.0,
             timeline_end: (end * 1000.0).round() / 1000.0,
             x_pct: 50.0,
-            y_pct: 37.0,
-            width_pct: 76.0,
-            anim_mode: "pop".to_string(),
+            y_pct: adaptive_y,
+            width_pct: adaptive_width,
+            anim_mode: adaptive_anim.to_string(),
             sfx_type: plan.sfx_type.clone(),
             sfx_clip_id: linked_sfx_id,
             active_path,
             candidates: cands,
         });
+    }
+
+    if let Some(whoosh_item) = sfx_pack.iter().find(|s| s.sfx_type == "whoosh") {
+        let transition_t = request
+            .video_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| c.timeline_start)
+            .find(|&t| t >= 2.4 && t <= 6.5)
+            .filter(|&t| t + whoosh_item.duration <= max_tl_end);
+        if let Some(t) = transition_t {
+            let near_existing = sfx_clips
+                .iter()
+                .any(|s| (s.timeline_start - t).abs() < 1.35);
+            if !near_existing {
+                let sfx_end = (t + whoosh_item.duration).min(max_tl_end);
+                sfx_clips.push(GeneratedSfxClip {
+                    id: Uuid::new_v4().to_string(),
+                    track: "sfx".to_string(),
+                    name: format!("{} • Transisi Hook", whoosh_item.label),
+                    path: whoosh_item.path.clone(),
+                    source_start: 0.0,
+                    duration: (sfx_end - t).max(0.12),
+                    max_duration: whoosh_item.duration,
+                    timeline_start: (t * 1000.0).round() / 1000.0,
+                    timeline_end: (sfx_end * 1000.0).round() / 1000.0,
+                    volume: 0.42,
+                    muted: false,
+                    waveform_peaks: whoosh_item.waveform_peaks.clone(),
+                });
+            }
+        }
     }
 
     if let Some(ref vm) = chosen_vision_model {

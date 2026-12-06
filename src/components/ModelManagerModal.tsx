@@ -90,6 +90,10 @@ export const ModelManagerModal: React.FC = () => {
     setAiProvider,
     setOpenaiBaseUrl,
     setOpenaiApiKey,
+    pexelsApiKey,
+    unsplashAccessKey,
+    setPexelsApiKey,
+    setUnsplashAccessKey,
     fetchOpenAiModels,
     autoSelectBestModels,
     whisperModels,
@@ -131,6 +135,10 @@ export const ModelManagerModal: React.FC = () => {
       setAiProvider: s.setAiProvider,
       setOpenaiBaseUrl: s.setOpenaiBaseUrl,
       setOpenaiApiKey: s.setOpenaiApiKey,
+      pexelsApiKey: s.pexelsApiKey,
+      unsplashAccessKey: s.unsplashAccessKey,
+      setPexelsApiKey: s.setPexelsApiKey,
+      setUnsplashAccessKey: s.setUnsplashAccessKey,
       fetchOpenAiModels: s.fetchOpenAiModels,
       autoSelectBestModels: s.autoSelectBestModels,
       whisperModels: s.whisperModels,
@@ -147,6 +155,7 @@ export const ModelManagerModal: React.FC = () => {
 
   const [customModel, setCustomModel] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
+  const [showStockKeys, setShowStockKeys] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
 
   useEffect(() => {
@@ -232,6 +241,53 @@ export const ModelManagerModal: React.FC = () => {
   const activeWhisper =
     whisperCatalog.find((m) => m.id === subtitleModelId) ?? whisperCatalog[2];
   const whisperBusy = isDownloadingWhisperModel || isGeneratingSubtitles;
+
+  const renderStockImageKeysCard = () => (
+    <div className="rounded-lg border border-[#2c2c32] bg-[#141416] p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+            <KeyRound className="h-3.5 w-3.5 text-[#74a8b3]" />
+            <span>Stock Gambar HD Opsional (Pexels &amp; Unsplash)</span>
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            Opsional untuk memperkaya sumber gambar Auto Gambar &amp; SFX selain Wikimedia/Bing.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowStockKeys((v) => !v)}
+          className="inline-flex items-center gap-1 rounded border border-[#2f2f38] bg-[#1b1b20] px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-500 transition"
+        >
+          {showStockKeys ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+          {showStockKeys ? "Sembunyikan" : "Tampilkan"}
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <label className="text-[11px] font-medium text-zinc-400">Pexels API Key</label>
+          <input
+            type={showStockKeys ? "text" : "password"}
+            value={pexelsApiKey}
+            onChange={(e) => setPexelsApiKey(e.target.value)}
+            placeholder="Kosongkan jika tidak memakai Pexels"
+            className="w-full rounded-md border border-[#2c2c32] bg-[#101013] px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-[#74a8b3] focus:outline-none"
+          />
+        </div>
+        <div className="space-y-1.5">
+          <label className="text-[11px] font-medium text-zinc-400">Unsplash Access Key</label>
+          <input
+            type={showStockKeys ? "text" : "password"}
+            value={unsplashAccessKey}
+            onChange={(e) => setUnsplashAccessKey(e.target.value)}
+            placeholder="Kosongkan jika tidak memakai Unsplash"
+            className="w-full rounded-md border border-[#2c2c32] bg-[#101013] px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-[#74a8b3] focus:outline-none"
+          />
+        </div>
+      </div>
+    </div>
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
@@ -599,6 +655,8 @@ export const ModelManagerModal: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {renderStockImageKeysCard()}
             </>
           ) : modelManagerTab === "openai" ? (
             <>
@@ -829,6 +887,8 @@ export const ModelManagerModal: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {renderStockImageKeysCard()}
             </>
           ) : (
             <>

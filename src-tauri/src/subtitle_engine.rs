@@ -2,6 +2,7 @@ use crate::env_manager::{
     create_cancel_token, create_std_command, create_tokio_command, get_ffmpeg_and_ffprobe,
     get_storage_root, kill_pid_tree, AppState, CancelToken,
 };
+use crate::ollama_manager::{proofread_subtitle_cues_with_ai, OpenAiProviderConfig};
 use crate::video_engine::AudioTimelineClip;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,12 @@ pub struct GenerateSubtitlesRequest {
     pub audio_clips: Option<Vec<AudioTimelineClip>>,
     pub model_id: String,
     pub language: String,
+    #[serde(default)]
+    pub director_rules: Option<String>,
+    #[serde(default)]
+    pub director_model: Option<String>,
+    #[serde(default)]
+    pub ai_config: Option<OpenAiProviderConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +415,25 @@ fn parse_whisper_progress_pct(line: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
+fn build_whisper_initial_prompt(language: &str, director_rules: Option<&str>) -> String {
+    let base_prompt = match language {
+        "en" => "Short vertical narration with clear English spelling, proper nouns, and natural punctuation.",
+        "auto" => "Narasi video pendek Bahasa Indonesia dan Inggris dengan ejaan baku, nama tempat, dan tanda baca jelas.",
+        _ => "Narasi video pendek Bahasa Indonesia yang jelas, ejaan baku, nama tempat, tokoh, makanan, dan istilah populer.",
+    };
+    let extra = director_rules
+        .unwrap_or("")
+        .split_whitespace()
+        .take(28)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if extra.is_empty() {
+        base_prompt.to_string()
+    } else {
+        format!("{base_prompt} Topik: {extra}")
+    }
+}
+
 async fn run_whisper_cli(
     app: &AppHandle,
     whisper_cli: &Path,
@@ -415,6 +441,7 @@ async fn run_whisper_cli(
     wav_path: &Path,
     out_prefix: &Path,
     language: &str,
+    initial_prompt: &str,
     use_gpu: bool,
     total_duration: f64,
     cancel: &CancelToken,
@@ -466,6 +493,11 @@ async fn run_whisper_cli(
         "-of".into(),
         out_prefix.to_string_lossy().into_owned(),
     ];
+
+    if !initial_prompt.trim().is_empty() {
+        args.push("--prompt".into());
+        args.push(initial_prompt.trim().to_string());
+    }
 
     if total_duration > 0.5 && total_duration < 28.0 {
         let raw_frames = ((total_duration / 30.0) * 1500.0).ceil() as u32 + 64;
@@ -640,9 +672,9 @@ pub async fn generate_auto_subtitles(
             labels.push_str(&format!("[sa{idx}]"));
         }
         if speech_clips.len() == 1 {
-            parts.push(format!("[sa0]apad,atrim=duration={dur:.4},aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]"));
+            parts.push(format!("[sa0]apad,atrim=duration={dur:.4},highpass=f=80,dynaudnorm=f=150:g=11,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]"));
         } else {
-            parts.push(format!("{labels}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,apad,atrim=duration={dur:.4},aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]", speech_clips.len()));
+            parts.push(format!("{labels}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,apad,atrim=duration={dur:.4},highpass=f=80,dynaudnorm=f=150:g=11,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]", speech_clips.len()));
         }
         cmd.arg("-filter_complex")
             .arg(parts.join(";"))
@@ -661,7 +693,17 @@ pub async fn generate_auto_subtitles(
         let mut cmd = create_std_command(&ffmpeg_bin);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
             .arg(&request.audio_path)
-            .args(["-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1"])
+            .args([
+                "-vn",
+                "-af",
+                "highpass=f=80,dynaudnorm=f=150:g=11",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+            ])
             .arg(&wav_path);
         let out = cancel_tok.run_std_cmd(cmd).map_err(|e| {
             let _ = fs::remove_dir_all(&work_dir);
@@ -682,6 +724,7 @@ pub async fn generate_auto_subtitles(
         .map(|d| d.join("ggml-vulkan.dll").is_file())
         .unwrap_or(false);
 
+    let whisper_prompt = build_whisper_initial_prompt(&request.language, request.director_rules.as_deref());
     let mut device_used = if use_vulkan { "GPU Vulkan" } else { "CPU" };
     let res = run_whisper_cli(
         &app,
@@ -690,6 +733,7 @@ pub async fn generate_auto_subtitles(
         &wav_path,
         &out_prefix,
         &request.language,
+        &whisper_prompt,
         use_vulkan,
         dur,
         &cancel_tok,
@@ -719,6 +763,7 @@ pub async fn generate_auto_subtitles(
             &wav_path,
             &out_prefix,
             &request.language,
+            &whisper_prompt,
             false,
             dur,
             &cancel_tok,
@@ -815,6 +860,64 @@ pub async fn generate_auto_subtitles(
                 timeline_end: t_end.max(t_start + 0.25),
                 words: std::mem::take(&mut curr_chunk),
             });
+        }
+    }
+
+    if let Some(dir_model) = request.director_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !cues.is_empty() && !cancel_tok.is_cancelled() {
+            let _ = app.emit(
+                "subtitle-progress",
+                SubtitleProgressEvent {
+                    pct: 92,
+                    message: "Menyempurnakan ejaan caption dengan AI...".to_string(),
+                    done: false,
+                    error: None,
+                },
+            );
+            let pairs: Vec<(usize, String)> = cues
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, c.text.clone()))
+                .collect();
+            let fixed_map = proofread_subtitle_cues_with_ai(
+                &pairs,
+                dir_model,
+                request.director_rules.as_deref().unwrap_or(""),
+                request.ai_config.as_ref(),
+                Some(&cancel_tok),
+            )
+            .await;
+            for (idx, fixed_text) in fixed_map {
+                if let Some(cue) = cues.get_mut(idx) {
+                    let old_len = cue.text.split_whitespace().count();
+                    let tokens: Vec<String> = fixed_text
+                        .split_whitespace()
+                        .map(|w| w.to_string())
+                        .collect();
+                    if !tokens.is_empty()
+                        && tokens.len() <= old_len + 2
+                        && tokens.len() + 2 >= old_len
+                    {
+                        if tokens.len() == cue.words.len() {
+                            for (w, new_tok) in cue.words.iter_mut().zip(tokens.iter()) {
+                                w.word = new_tok.clone();
+                            }
+                        } else {
+                            let step = (cue.timeline_end - cue.timeline_start) / tokens.len().max(1) as f64;
+                            cue.words = tokens
+                                .iter()
+                                .enumerate()
+                                .map(|(wi, wt)| SubtitleWord {
+                                    word: wt.clone(),
+                                    start: ((cue.timeline_start + wi as f64 * step) * 1000.0).round() / 1000.0,
+                                    end: ((cue.timeline_start + (wi + 1) as f64 * step) * 1000.0).round() / 1000.0,
+                                })
+                                .collect();
+                        }
+                        cue.text = tokens.join(" ");
+                    }
+                }
+            }
         }
     }
 

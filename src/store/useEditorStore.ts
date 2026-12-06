@@ -31,6 +31,7 @@ import type {
   TimelineTrackKey,
   VisualOverlayCue,
   VisualSfxProgressEvent,
+  VisualStylePreset,
   WhisperModelStatus,
 } from "../types/editor";
 import {
@@ -131,6 +132,10 @@ interface EditorState {
   aiProvider: AiProviderMode;
   openaiBaseUrl: string;
   openaiApiKey: string;
+  pexelsApiKey: string;
+  unsplashAccessKey: string;
+  visualStylePreset: VisualStylePreset;
+  aiImageGenFallback: boolean;
   openaiModels: OpenAiModelInfo[];
   openaiVisionModel: string;
   openaiDirectorModel: string;
@@ -241,6 +246,10 @@ interface EditorState {
   setAiProvider: (provider: AiProviderMode) => void;
   setOpenaiBaseUrl: (url: string) => void;
   setOpenaiApiKey: (key: string) => void;
+  setPexelsApiKey: (key: string) => void;
+  setUnsplashAccessKey: (key: string) => void;
+  setVisualStylePreset: (preset: VisualStylePreset) => void;
+  setAiImageGenFallback: (enabled: boolean) => void;
   fetchOpenAiModels: (silent?: boolean) => Promise<void>;
   setDirectorRules: (rules: string) => void;
   setScaleMode: (mode: ScaleMode) => void;
@@ -525,6 +534,10 @@ interface SavedAiProviderSettings {
   openaiVisionModel: string;
   openaiDirectorModel: string;
   openaiModels: OpenAiModelInfo[];
+  pexelsApiKey: string;
+  unsplashAccessKey: string;
+  visualStylePreset: VisualStylePreset;
+  aiImageGenFallback: boolean;
 }
 
 const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
@@ -534,6 +547,10 @@ const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
   openaiVisionModel: "",
   openaiDirectorModel: "",
   openaiModels: [],
+  pexelsApiKey: "",
+  unsplashAccessKey: "",
+  visualStylePreset: "auto",
+  aiImageGenFallback: false,
 };
 
 function loadSavedAiProviderSettings(): SavedAiProviderSettings {
@@ -541,6 +558,13 @@ function loadSavedAiProviderSettings(): SavedAiProviderSettings {
     const raw = localStorage.getItem(AI_PROVIDER_STORAGE_KEY);
     if (!raw) return DEFAULT_AI_PROVIDER_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<SavedAiProviderSettings>;
+    const validStyle =
+      parsed.visualStylePreset === "editorial" ||
+      parsed.visualStylePreset === "food" ||
+      parsed.visualStylePreset === "history" ||
+      parsed.visualStylePreset === "cinematic"
+        ? parsed.visualStylePreset
+        : "auto";
     return {
       aiProvider: parsed.aiProvider === "openai" ? "openai" : "ollama",
       openaiBaseUrl:
@@ -553,15 +577,23 @@ function loadSavedAiProviderSettings(): SavedAiProviderSettings {
       openaiModels: Array.isArray(parsed.openaiModels)
         ? parsed.openaiModels.filter((m) => m && typeof m.id === "string")
         : [],
+      pexelsApiKey: typeof parsed.pexelsApiKey === "string" ? parsed.pexelsApiKey : "",
+      unsplashAccessKey: typeof parsed.unsplashAccessKey === "string" ? parsed.unsplashAccessKey : "",
+      visualStylePreset: validStyle,
+      aiImageGenFallback: parsed.aiImageGenFallback === true,
     };
   } catch {
     return DEFAULT_AI_PROVIDER_SETTINGS;
   }
 }
 
-function persistAiProviderSettings(settings: SavedAiProviderSettings): void {
+function persistAiProviderSettings(settings: Partial<SavedAiProviderSettings>): void {
   try {
-    localStorage.setItem(AI_PROVIDER_STORAGE_KEY, JSON.stringify(settings));
+    const merged: SavedAiProviderSettings = {
+      ...loadSavedAiProviderSettings(),
+      ...settings,
+    };
+    localStorage.setItem(AI_PROVIDER_STORAGE_KEY, JSON.stringify(merged));
   } catch {
   }
 }
@@ -808,6 +840,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   aiProvider: initialAiSettings.aiProvider,
   openaiBaseUrl: initialAiSettings.openaiBaseUrl,
   openaiApiKey: initialAiSettings.openaiApiKey,
+  pexelsApiKey: initialAiSettings.pexelsApiKey,
+  unsplashAccessKey: initialAiSettings.unsplashAccessKey,
+  visualStylePreset: initialAiSettings.visualStylePreset,
+  aiImageGenFallback: initialAiSettings.aiImageGenFallback,
   openaiModels: initialAiSettings.openaiModels,
   openaiVisionModel: initialAiSettings.openaiVisionModel,
   openaiDirectorModel: initialAiSettings.openaiDirectorModel,
@@ -1096,6 +1132,26 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         openaiModels: state.openaiModels,
       });
       return { openaiApiKey: key, openaiError: null };
+    }),
+  setPexelsApiKey: (key) =>
+    set(() => {
+      persistAiProviderSettings({ pexelsApiKey: key });
+      return { pexelsApiKey: key };
+    }),
+  setUnsplashAccessKey: (key) =>
+    set(() => {
+      persistAiProviderSettings({ unsplashAccessKey: key });
+      return { unsplashAccessKey: key };
+    }),
+  setVisualStylePreset: (preset) =>
+    set(() => {
+      persistAiProviderSettings({ visualStylePreset: preset });
+      return { visualStylePreset: preset };
+    }),
+  setAiImageGenFallback: (enabled) =>
+    set(() => {
+      persistAiProviderSettings({ aiImageGenFallback: enabled });
+      return { aiImageGenFallback: enabled };
     }),
   fetchOpenAiModels: async (silent = false) => {
     const baseUrl = get().openaiBaseUrl.trim();
@@ -2507,6 +2563,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       },
     }));
 
+    const aiConfig = buildActiveAiConfig(get());
+    const { directorRules, selectedDirectorModel } = get();
     try {
       const res = await generateAutoSubtitles({
         audioPath: masterAudio?.path ?? audioClips[0]?.path ?? "",
@@ -2514,6 +2572,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         audioClips: audioClips.map(({ waveformPeaks: _wp, ...rest }) => rest),
         modelId: subtitleModelId,
         language: subtitleLanguage,
+        directorRules: directorRules || undefined,
+        directorModel: selectedDirectorModel || undefined,
+        aiConfig,
       });
       if (get().processEpoch !== runEpoch) return false;
       const elapsedText = formatProcessDurationId((Date.now() - stepStartedAt) / 1000);
@@ -2736,7 +2797,19 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const subOk = await get().runAutoGenerateSubtitles();
       if (!subOk || get().processEpoch !== runEpoch) return false;
     }
-    const { subtitleCues, selectedDirectorModel, selectedVisionModel, directorRules, masterAudio, audioClips, timelineClips } = get();
+    const {
+      subtitleCues,
+      selectedDirectorModel,
+      selectedVisionModel,
+      directorRules,
+      masterAudio,
+      audioClips,
+      timelineClips,
+      pexelsApiKey,
+      unsplashAccessKey,
+      visualStylePreset,
+      aiImageGenFallback,
+    } = get();
     if (subtitleCues.length === 0) {
       return false;
     }
@@ -2775,6 +2848,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             actionDescription: c.actionDescription,
           })),
           aiConfig,
+          pexelsApiKey: pexelsApiKey.trim() || undefined,
+          unsplashAccessKey: unsplashAccessKey.trim() || undefined,
+          visualStylePreset,
+          aiImageGenFallback,
         }),
         get().sfxPack.length > 0 ? Promise.resolve(get().sfxPack) : getSfxPack().catch(() => []),
       ]);

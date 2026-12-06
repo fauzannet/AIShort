@@ -290,6 +290,7 @@ struct DetectedScene {
     video_name: String,
     source_path: String,
     frame_path: PathBuf,
+    vision_strip_path: PathBuf,
     source_start: f64,
     max_duration: f64,
     source_duration: f64,
@@ -312,6 +313,9 @@ struct AnalyzedScene {
     action_description: String,
     suggested_role: String,
     short_tag: String,
+    shot_type: String,
+    focus_x_pct: f64,
+    visual_keywords: Vec<String>,
 }
 
 fn parse_fps(rate_str: Option<&str>) -> f64 {
@@ -450,6 +454,52 @@ fn generate_vision_frame(
         "scale=320:320:force_original_aspect_ratio=decrease",
         7,
     )
+}
+
+fn generate_vision_filmstrip(
+    ffmpeg_bin: &Path,
+    video_path: &Path,
+    start_t: f64,
+    dur: f64,
+    out_path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat cache dir: {e}"))?;
+    }
+    let span = dur.max(0.9);
+    let t0 = (start_t + span * 0.12).max(0.0);
+    let t1 = (start_t + span * 0.50).max(t0 + 0.1);
+    let t2 = (start_t + span * 0.86).max(t1 + 0.1);
+
+    let status = create_std_command(ffmpeg_bin)
+        .args(["-y", "-hide_banner", "-loglevel", "error"])
+        .args(["-ss", &format!("{t0:.3}"), "-i"])
+        .arg(video_path)
+        .args(["-ss", &format!("{t1:.3}"), "-i"])
+        .arg(video_path)
+        .args(["-ss", &format!("{t2:.3}"), "-i"])
+        .arg(video_path)
+        .args([
+            "-filter_complex",
+            "[0:v]scale=300:300:force_original_aspect_ratio=decrease,pad=300:300:(ow-iw)/2:(oh-ih)/2:color=black[a];[1:v]scale=300:300:force_original_aspect_ratio=decrease,pad=300:300:(ow-iw)/2:(oh-ih)/2:color=black[b];[2:v]scale=300:300:force_original_aspect_ratio=decrease,pad=300:300:(ow-iw)/2:(oh-ih)/2:color=black[c];[a][b][c]hstack=inputs=3[v]",
+            "-map",
+            "[v]",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "6",
+        ])
+        .arg(out_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("Gagal membuat filmstrip 3x1: {e}"))?;
+
+    if !status.success() || !out_path.exists() {
+        return Err("FFmpeg filmstrip gagal".to_string());
+    }
+    Ok(())
 }
 
 fn is_frame_visually_usable(ffmpeg_bin: &Path, frame_path: &Path) -> bool {
@@ -810,7 +860,36 @@ fn analyze_audio_vibe(
         format!("Balanced Rhythm ({tempo_class}, ~{estimated_bpm:.0} BPM)")
     };
 
-    let mut sync_beats: Vec<f64> = beat_times.to_vec();
+    let mut speech_boundaries: Vec<f64> = Vec::new();
+    for (ci, cue) in subtitle_cues.iter().enumerate() {
+        let end_t = cue.timeline_end;
+        if end_t < 0.7 || end_t > dur - 0.5 {
+            continue;
+        }
+        let txt = cue.text.trim();
+        let has_punct = txt.ends_with('.') || txt.ends_with('!') || txt.ends_with('?') || txt.ends_with(',');
+        let gap_next = subtitle_cues
+            .get(ci + 1)
+            .map(|n| n.timeline_start - end_t)
+            .unwrap_or(0.0);
+        if has_punct || gap_next >= 0.34 {
+            let snapped_t = if gap_next >= 0.14 {
+                end_t + (gap_next.min(0.4) * 0.45)
+            } else {
+                end_t
+            };
+            if !speech_boundaries.iter().any(|&b| (b - snapped_t).abs() < 0.35) {
+                speech_boundaries.push((snapped_t * 100.0).round() / 100.0);
+            }
+        }
+    }
+
+    let mut sync_beats: Vec<f64> = speech_boundaries.clone();
+    for &bt in beat_times {
+        if bt >= 0.65 && bt <= dur - 0.5 && !sync_beats.iter().any(|&b| (b - bt).abs() < 0.28) {
+            sync_beats.push(bt);
+        }
+    }
     for &ot in &onset_times {
         if ot >= 0.65 && ot <= dur - 0.5 && !sync_beats.iter().any(|&b| (b - ot).abs() < 0.35) {
             sync_beats.push((ot * 100.0).round() / 100.0);
@@ -841,8 +920,15 @@ fn analyze_audio_vibe(
             if b >= min_b && b <= max_b {
                 let d = (b - nominal_b).abs();
                 if d <= 0.75 {
+                    let is_speech_pause = speech_boundaries.iter().any(|&sb| (sb - b).abs() < 0.08);
                     let is_primary = beat_times.iter().any(|&bt| (bt - b).abs() < 0.08);
-                    let weighted = if is_primary { d - 0.12 } else { d };
+                    let weighted = if is_speech_pause {
+                        d - 0.24
+                    } else if is_primary {
+                        d - 0.12
+                    } else {
+                        d
+                    };
                     if weighted < best_score {
                         best_score = weighted;
                         chosen = b;
@@ -1199,12 +1285,21 @@ fn detect_video_scenes(
         let frame_path = scene_dir.join(format!("seg_{idx:02}.jpg"));
         let _ = generate_vision_frame(ffmpeg_bin, &video_path, start_t, &frame_path);
         if is_frame_visually_usable(ffmpeg_bin, &frame_path) {
+            let strip_path = scene_dir.join(format!("seg_{idx:02}_strip.jpg"));
+            let vision_strip_path = if max_duration >= 1.15
+                && generate_vision_filmstrip(ffmpeg_bin, &video_path, start_t, max_duration, &strip_path).is_ok()
+            {
+                strip_path
+            } else {
+                frame_path.clone()
+            };
             scenes.push(DetectedScene {
                 segment_id: format!("{}__seg_{idx}", video.id),
                 video_id: video.id.clone(),
                 video_name: video.name.clone(),
                 source_path: video.path.clone(),
                 frame_path,
+                vision_strip_path,
                 source_start: (start_t * 1000.0).round() / 1000.0,
                 max_duration: (max_duration * 1000.0).round() / 1000.0,
                 source_duration: video.duration,
@@ -1238,12 +1333,14 @@ fn detect_video_scenes(
         if generate_vision_frame(ffmpeg_bin, &video_path, start_t, &frame_path).is_ok()
             && frame_path.exists()
         {
+            let vision_strip_path = frame_path.clone();
             scenes.push(DetectedScene {
                 segment_id: format!("{}__seg_0", video.id),
                 video_id: video.id.clone(),
                 video_name: video.name.clone(),
                 source_path: video.path.clone(),
                 frame_path,
+                vision_strip_path,
                 source_start: (start_t * 1000.0).round() / 1000.0,
                 max_duration: (max_duration * 1000.0).round() / 1000.0,
                 source_duration: video.duration,
@@ -1297,6 +1394,7 @@ fn sync_clips_to_audio_duration(
         if let Some(a) = analyzed_map.get(&pick.segment_id) {
             used_ids.insert(pick.segment_id.clone());
             let max_dur = a.scene.max_duration.max(0.8);
+            let auto_pan_x = ((((a.focus_x_pct - 50.0) / 50.0).clamp(-0.75, 0.75)) * 100.0).round() / 100.0;
             selected.push(TimelineClip {
                 id: Uuid::new_v4().to_string(),
                 video_id: a.scene.video_id.clone(),
@@ -1323,7 +1421,7 @@ fn sync_clips_to_audio_duration(
                 flip_h: Some(false),
                 rotation: Some(0),
                 zoom: Some(1.0),
-                pan_x: Some(0.0),
+                pan_x: Some(auto_pan_x),
                 pan_y: Some(0.0),
                 color_preset: Some("none".to_string()),
             });
@@ -1379,6 +1477,7 @@ fn sync_clips_to_audio_duration(
                 .map(|s| s.duration)
                 .unwrap_or(2.8);
             let insert_pos = if selected.len() >= 2 { selected.len() - 1 } else { selected.len() };
+            let auto_pan_x = ((((extra.focus_x_pct - 50.0) / 50.0).clamp(-0.75, 0.75)) * 100.0).round() / 100.0;
             selected.insert(
                 insert_pos,
                 TimelineClip {
@@ -1407,7 +1506,7 @@ fn sync_clips_to_audio_duration(
                     flip_h: Some(false),
                     rotation: Some(0),
                     zoom: Some(1.0),
-                    pan_x: Some(0.0),
+                    pan_x: Some(auto_pan_x),
                     pan_y: Some(0.0),
                     color_preset: Some("none".to_string()),
                 },
@@ -1608,7 +1707,7 @@ fn vision_cache_hash(
         })
         .unwrap_or((0, 0));
     let key_str = format!(
-        "{source_path}|{file_len}|{mod_ms}|{:.1}|{provider_scope}|{vision_model}|{director_rules}|v2",
+        "{source_path}|{file_len}|{mod_ms}|{:.1}|{provider_scope}|{vision_model}|{director_rules}|v3",
         source_start
     );
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -1770,6 +1869,7 @@ pub async fn auto_generate_cut(
     let mut success_count: usize = 0;
     let mut last_error: Option<String> = None;
     let mut used_vision_api = false;
+    let mut pending_scenes: Vec<(usize, DetectedScene, String)> = Vec::new();
 
     for (idx, scene) in all_detected.into_iter().enumerate() {
         if cancel_tok.is_cancelled() {
@@ -1817,117 +1917,167 @@ pub async fn auto_generate_cut(
                 action_description: cached_vision.action_description,
                 suggested_role: cached_vision.suggested_role,
                 short_tag: cached_vision.short_tag,
+                shot_type: cached_vision.shot_type,
+                focus_x_pct: cached_vision.focus_x_pct,
+                visual_keywords: cached_vision.visual_keywords,
             });
-            continue;
-        }
-
-        used_vision_api = true;
-        let pct = 25.0 + ((idx as f64 / total_scenes as f64) * 58.0);
-        let status_msg = if idx == 0 {
-            format!(
-                "Memuat model {} ke GPU/RAM & menganalisis frame 1/{} ({})...",
-                request.vision_model, total_scenes, scene.video_name
-            )
         } else {
-            format!(
-                "Vision AI menganalisis frame {}/{} ({})...",
-                idx + 1,
-                total_scenes,
-                scene.video_name
-            )
-        };
-        let _ = app.emit(
-            "auto-cut-progress",
-            AutoCutProgressEvent {
-                stage: "vision".to_string(),
-                video_id: Some(scene.video_id.clone()),
-                message: status_msg,
-                percent: pct.round(),
-                done: false,
-            },
-        );
-
-        let unload_after =
-            !use_openai && (idx + 1 == total_scenes) && (request.vision_model != request.director_model);
-
-        let mut vision_res = analyze_frame_vision(
-            &client,
-            &request.vision_model,
-            &scene.frame_path,
-            &request.director_rules,
-            unload_after,
-            request.ai_config.as_ref(),
-            Some(&cancel_tok),
-        )
-        .await;
-
-        if vision_res.is_err() && !cancel_tok.is_cancelled() {
-            tokio::select! {
-                _ = cancel_tok.cancelled() => {
-                    return Err("Proses Auto-Generate dibatalkan.".to_string());
-                }
-                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
-            }
-            vision_res = analyze_frame_vision(
-                &client,
-                &request.vision_model,
-                &scene.frame_path,
-                &request.director_rules,
-                unload_after,
-                request.ai_config.as_ref(),
-                Some(&cancel_tok),
-            )
-            .await;
+            pending_scenes.push((idx, scene, cache_key));
         }
+    }
+
+    if !pending_scenes.is_empty() {
+        used_vision_api = true;
+        let vision_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(if use_openai { 4 } else { 1 }));
+        let done_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(success_count));
+
+        let vision_tasks = pending_scenes.into_iter().map(|(orig_idx, scene, cache_key)| {
+            let sem_c = vision_sem.clone();
+            let done_c = done_counter.clone();
+            let app_c = app.clone();
+            let client_c = client.clone();
+            let model_c = request.vision_model.clone();
+            let rules_c = request.director_rules.clone();
+            let cfg_c = request.ai_config.clone();
+            let cancel_c = cancel_tok.clone();
+
+            async move {
+                if cancel_c.is_cancelled() {
+                    return (orig_idx, scene, cache_key, Err("Proses Auto-Generate dibatalkan.".to_string()));
+                }
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return (orig_idx, scene, cache_key, Err("Semaphore error".to_string()));
+                };
+                if cancel_c.is_cancelled() {
+                    return (orig_idx, scene, cache_key, Err("Proses Auto-Generate dibatalkan.".to_string()));
+                }
+
+                let cur_step = done_c.load(std::sync::atomic::Ordering::Relaxed) + 1;
+                let pct = 25.0 + (((cur_step.min(total_scenes)) as f64 / total_scenes.max(1) as f64) * 58.0);
+                let status_msg = if cur_step == 1 {
+                    format!(
+                        "Memuat model {} & menganalisis urutan klip 1/{} ({})...",
+                        model_c, total_scenes, scene.video_name
+                    )
+                } else {
+                    format!(
+                        "Vision AI menganalisis klip {}/{} ({})...",
+                        cur_step.min(total_scenes),
+                        total_scenes,
+                        scene.video_name
+                    )
+                };
+                let _ = app_c.emit(
+                    "auto-cut-progress",
+                    AutoCutProgressEvent {
+                        stage: "vision".to_string(),
+                        video_id: Some(scene.video_id.clone()),
+                        message: status_msg,
+                        percent: pct.round(),
+                        done: false,
+                    },
+                );
+
+                let mut vision_res = analyze_frame_vision(
+                    &client_c,
+                    &model_c,
+                    &scene.vision_strip_path,
+                    &rules_c,
+                    false,
+                    cfg_c.as_ref(),
+                    Some(&cancel_c),
+                )
+                .await;
+
+                if vision_res.is_err() && !cancel_c.is_cancelled() {
+                    tokio::select! {
+                        _ = cancel_c.cancelled() => {
+                            return (orig_idx, scene, cache_key, Err("Proses Auto-Generate dibatalkan.".to_string()));
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                    }
+                    vision_res = analyze_frame_vision(
+                        &client_c,
+                        &model_c,
+                        &scene.vision_strip_path,
+                        &rules_c,
+                        false,
+                        cfg_c.as_ref(),
+                        Some(&cancel_c),
+                    )
+                    .await;
+                }
+
+                done_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (orig_idx, scene, cache_key, vision_res)
+            }
+        });
+
+        let mut task_results = tokio::select! {
+            _ = cancel_tok.cancelled() => {
+                return Err("Proses Auto-Generate dibatalkan.".to_string());
+            }
+            res = join_all(vision_tasks) => res,
+        };
 
         if cancel_tok.is_cancelled() {
             return Err("Proses Auto-Generate dibatalkan.".to_string());
         }
 
-        let vision = match vision_res {
-            Ok(v) => {
-                success_count += 1;
-                save_cached_vision_result(&vision_cache_root, &cache_key, &v);
-                v
-            }
-            Err(err) => {
-                last_error = Some(err.clone());
-                if success_count == 0 && !use_openai && !is_ollama_api_online().await {
-                    return Err(err);
-                }
-                if success_count == 0 && idx >= 1 {
-                    return Err(err);
-                }
-                VisionAnalysisResult {
-                    visual_score: 5.8,
-                    hook_potential: 5.2,
-                    energy_score: 5.5,
-                    vibe_tag: "dynamic".to_string(),
-                    action_description: format!("Segmen visual dari {}", scene.video_name),
-                    suggested_role: "BODY".to_string(),
-                    short_tag: "Visual Clip".to_string(),
-                    is_usable: true,
-                }
-            }
-        };
+        task_results.sort_by_key(|(orig_idx, _, _, _)| *orig_idx);
 
-        let target_vec = if vision.is_usable {
-            &mut analyzed
-        } else {
-            &mut fallback_scenes
-        };
-        target_vec.push(AnalyzedScene {
-            scene,
-            visual_score: vision.visual_score,
-            hook_potential: vision.hook_potential,
-            energy_score: vision.energy_score,
-            clip_score: 68.0,
-            signal_tags: Vec::new(),
-            vibe_tag: vision.vibe_tag,
-            action_description: vision.action_description,
-            suggested_role: vision.suggested_role,
-            short_tag: vision.short_tag,
-        });
+        for (proc_i, (_orig_idx, scene, cache_key, vision_res)) in task_results.into_iter().enumerate() {
+            let vision = match vision_res {
+                Ok(v) => {
+                    success_count += 1;
+                    save_cached_vision_result(&vision_cache_root, &cache_key, &v);
+                    v
+                }
+                Err(err) => {
+                    last_error = Some(err.clone());
+                    if success_count == 0 && !use_openai && !is_ollama_api_online().await {
+                        return Err(err);
+                    }
+                    if success_count == 0 && proc_i >= 1 {
+                        return Err(err);
+                    }
+                    VisionAnalysisResult {
+                        visual_score: 5.8,
+                        hook_potential: 5.2,
+                        energy_score: 5.5,
+                        vibe_tag: "dynamic".to_string(),
+                        action_description: format!("Segmen visual dari {}", scene.video_name),
+                        suggested_role: "BODY".to_string(),
+                        short_tag: "Visual Clip".to_string(),
+                        is_usable: true,
+                        shot_type: "MEDIUM".to_string(),
+                        focus_x_pct: 50.0,
+                        visual_keywords: Vec::new(),
+                    }
+                }
+            };
+
+            let target_vec = if vision.is_usable {
+                &mut analyzed
+            } else {
+                &mut fallback_scenes
+            };
+            target_vec.push(AnalyzedScene {
+                scene,
+                visual_score: vision.visual_score,
+                hook_potential: vision.hook_potential,
+                energy_score: vision.energy_score,
+                clip_score: 68.0,
+                signal_tags: Vec::new(),
+                vibe_tag: vision.vibe_tag,
+                action_description: vision.action_description,
+                suggested_role: vision.suggested_role,
+                short_tag: vision.short_tag,
+                shot_type: vision.shot_type,
+                focus_x_pct: vision.focus_x_pct,
+                visual_keywords: vision.visual_keywords,
+            });
+        }
     }
 
     if cancel_tok.is_cancelled() {
@@ -2055,6 +2205,8 @@ pub async fn auto_generate_cut(
             action_description: a.action_description.clone(),
             clip_score: a.clip_score,
             signal_tags: a.signal_tags.clone(),
+            shot_type: a.shot_type.clone(),
+            visual_keywords: a.visual_keywords.clone(),
         })
         .collect();
 
