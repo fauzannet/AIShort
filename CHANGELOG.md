@@ -2,6 +2,10 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.2.5] - 2026-12-06
+### Pembaruan
+- **Perbaikan Badge Versi Header**: Label versi di pojok kiri atas kini membaca versi aplikasi terpasang secara dinamis agar selalu sinkron setelah update.
+
 ## [v1.2.4] - 2026-12-06
 ### Pembaruan
 - **Cancel & Progress Speed Unduhan**: Menambahkan tombol batal (*Cancel*), progress bar, serta kecepatan unduh (`MB/s` / `KB/s`) untuk download model Ollama, Whisper Float16, dan engine setup.

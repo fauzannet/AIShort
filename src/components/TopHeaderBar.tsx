@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   AlertCircle,
@@ -144,6 +145,13 @@ export const TopHeaderBar: React.FC = () => {
   const [aiMenuOpen, setAiMenuOpen] = useState(false);
   const [autoMenuOpen, setAutoMenuOpen] = useState(false);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState("");
+
+  useEffect(() => {
+    void getVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
+  }, []);
 
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const aiMenuRef = useRef<HTMLDivElement | null>(null);
@@ -252,7 +260,11 @@ export const TopHeaderBar: React.FC = () => {
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
               ) : null}
               <span>
-                {updateInfo?.hasUpdate ? `Update v${updateInfo.latestVersion}` : "v1.2.1"}
+                {updateInfo?.hasUpdate
+                  ? `Update v${updateInfo.latestVersion}`
+                  : updateInfo?.currentVersion || appVersion
+                  ? `v${updateInfo?.currentVersion || appVersion}`
+                  : "v..."}
               </span>
             </button>
           </div>
