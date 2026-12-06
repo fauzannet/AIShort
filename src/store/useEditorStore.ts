@@ -41,6 +41,9 @@ import {
   autoGenerateCut,
   cancelAllProcesses as cancelAllProcessesApi,
   cancelExport,
+  cancelModelPull,
+  cancelSetupInstall,
+  cancelWhisperDownload,
   checkAppUpdate,
   checkEnvironment,
   clearAutosaveDraft,
@@ -167,6 +170,7 @@ interface EditorState {
   whisperModels: WhisperModelStatus[];
   isGeneratingSubtitles: boolean;
   isDownloadingWhisperModel: boolean;
+  downloadingWhisperModelId: string | null;
   subtitleProgress: SubtitleProgressEvent | null;
   sfxPack: SfxPackItem[];
   sfxTrackVolume: number;
@@ -315,6 +319,7 @@ interface EditorState {
   setSubtitleProgress: (evt: SubtitleProgressEvent | null) => void;
   refreshWhisperModels: () => Promise<void>;
   runDownloadWhisperModel: (modelId: string) => Promise<void>;
+  cancelDownloadWhisperModel: () => Promise<void>;
   runDeleteWhisperModel: (modelId: string) => Promise<void>;
   runAutoGenerateSubtitles: () => Promise<boolean>;
   updateSubtitleStyle: (patch: Partial<SubtitleStyleSettings>) => void;
@@ -344,9 +349,11 @@ interface EditorState {
   refreshEnvironment: () => Promise<void>;
   changeStorageDirectory: (path: string) => Promise<void>;
   runAutoInstallEngines: () => Promise<void>;
+  cancelAutoInstallEngines: () => Promise<void>;
   refreshModels: () => Promise<void>;
   autoSelectBestModels: () => void;
   downloadModel: (modelName: string) => Promise<void>;
+  cancelDownloadModel: (modelName: string) => Promise<void>;
   removeModel: (modelName: string) => Promise<void>;
   refreshCacheSize: () => Promise<void>;
   clearAppCache: () => Promise<void>;
@@ -887,6 +894,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   whisperModels: [],
   isGeneratingSubtitles: false,
   isDownloadingWhisperModel: false,
+  downloadingWhisperModelId: null,
   subtitleProgress: null,
   sfxPack: [],
   sfxTrackVolume: 0.80,
@@ -1583,10 +1591,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         set({ installingEngines: false });
       }
     } catch (err) {
+      const isCancelled = String(err).toLowerCase().includes("dibatal");
       set({
         installingEngines: false,
-        setupError: String(err),
+        setupProgress: null,
+        setupError: isCancelled ? null : String(err),
       });
+    }
+  },
+
+  cancelAutoInstallEngines: async () => {
+    set((state) => ({
+      installingEngines: false,
+      setupProgress: null,
+      setupError: null,
+      notifications: appendNotification(state.notifications, "info", "Unduhan engine dibatalkan."),
+    }));
+    try {
+      await cancelSetupInstall();
+    } catch {
     }
   },
 
@@ -1711,16 +1734,41 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ),
       }));
     } catch (err) {
-      const msg = `Gagal mengunduh model ${clean}: ${String(err)}`;
+      const errText = String(err);
+      const isCancelled = errText.toLowerCase().includes("dibatal");
       set((state) => {
         const next = { ...state.pullingModels };
         delete next[clean];
         return {
           pullingModels: next,
-          modelError: msg,
-          notifications: appendNotification(state.notifications, "error", msg),
+          modelError: isCancelled ? null : `Gagal mengunduh model ${clean}: ${errText}`,
+          notifications: isCancelled
+            ? state.notifications
+            : appendNotification(
+                state.notifications,
+                "error",
+                `Gagal mengunduh model ${clean}: ${errText}`
+              ),
         };
       });
+    }
+  },
+
+  cancelDownloadModel: async (modelName) => {
+    const clean = modelName.trim();
+    if (!clean) return;
+    set((state) => {
+      const next = { ...state.pullingModels };
+      delete next[clean];
+      return {
+        pullingModels: next,
+        modelError: null,
+        notifications: appendNotification(state.notifications, "info", `Unduhan model ${clean} dibatalkan.`),
+      };
+    });
+    try {
+      await cancelModelPull(clean);
+    } catch {
     }
   },
 
@@ -2372,6 +2420,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       isRunningFullAutoEdit: false,
       isGeneratingSubtitles: false,
       isDownloadingWhisperModel: false,
+      downloadingWhisperModelId: null,
       isGeneratingVisualSfx: false,
       autoCutProgress: null,
       subtitleProgress: null,
@@ -2465,10 +2514,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const stepStartedAt = Date.now();
     set((state) => ({
       isDownloadingWhisperModel: true,
+      downloadingWhisperModelId: modelId,
       processStartedAt: state.processStartedAt ?? stepStartedAt,
       subtitleProgress: {
         pct: 4,
         message: `Menyiapkan unduhan model ${modelId} (Float16)...`,
+        speedMbps: 0,
+        downloadedBytes: 0,
+        totalBytes: null,
         done: false,
         error: null,
       },
@@ -2481,6 +2534,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       set((state) => ({
         whisperModels: list,
         isDownloadingWhisperModel: false,
+        downloadingWhisperModelId: null,
         processStartedAt: state.isRunningFullAutoEdit ? state.processStartedAt : null,
         subtitleProgress: null,
         notifications: appendNotification(
@@ -2491,16 +2545,41 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       }));
     } catch (err) {
       if (get().processEpoch !== runEpoch) return;
+      const errText = String(err);
+      const isCancelled = errText.toLowerCase().includes("dibatal");
       set((state) => ({
         isDownloadingWhisperModel: false,
+        downloadingWhisperModelId: null,
         processStartedAt: state.isRunningFullAutoEdit ? state.processStartedAt : null,
         subtitleProgress: null,
-        notifications: appendNotification(
-          state.notifications,
-          "error",
-          `Gagal mengunduh model Whisper ${modelId}: ${String(err)}`
-        ),
+        notifications: isCancelled
+          ? state.notifications
+          : appendNotification(
+              state.notifications,
+              "error",
+              `Gagal mengunduh model Whisper ${modelId}: ${errText}`
+            ),
       }));
+    }
+  },
+
+  cancelDownloadWhisperModel: async () => {
+    const targetId = get().downloadingWhisperModelId;
+    set((state) => ({
+      processEpoch: state.processEpoch + 1,
+      isDownloadingWhisperModel: false,
+      downloadingWhisperModelId: null,
+      processStartedAt: state.isRunningFullAutoEdit ? state.processStartedAt : null,
+      subtitleProgress: null,
+      notifications: appendNotification(
+        state.notifications,
+        "info",
+        `Unduhan model Whisper${targetId ? ` ${targetId}` : ""} dibatalkan.`
+      ),
+    }));
+    try {
+      await cancelWhisperDownload();
+    } catch {
     }
   },
 

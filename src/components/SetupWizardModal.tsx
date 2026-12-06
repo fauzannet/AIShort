@@ -1,4 +1,4 @@
-﻿import React from "react";
+import React from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "../store/useEditorStore";
-import { formatBytes } from "../lib/formatters";
+import { formatBytes, formatDownloadSpeed } from "../lib/formatters";
 
 export const SetupWizardModal: React.FC = () => {
   const {
@@ -34,6 +34,7 @@ export const SetupWizardModal: React.FC = () => {
     changeStorageDirectory,
     clearAppCache,
     runAutoInstallEngines,
+    cancelAutoInstallEngines,
   } = useEditorStore(
     useShallow((s) => ({
       setupWizardOpen: s.setupWizardOpen,
@@ -48,6 +49,7 @@ export const SetupWizardModal: React.FC = () => {
       changeStorageDirectory: s.changeStorageDirectory,
       clearAppCache: s.clearAppCache,
       runAutoInstallEngines: s.runAutoInstallEngines,
+      cancelAutoInstallEngines: s.cancelAutoInstallEngines,
     }))
   );
 
@@ -294,12 +296,24 @@ export const SetupWizardModal: React.FC = () => {
                     )}
                     {setupProgress?.message ?? "Menyiapkan komponen..."}
                   </span>
-                  <span className="font-mono text-[#74a8b3]">
-                    {(setupProgress?.percent ?? 0).toFixed(1)}%
-                    {setupProgress && setupProgress.speedMbps > 0
-                      ? ` • ${setupProgress.speedMbps.toFixed(1)} MB/s`
-                      : ""}
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono text-[#74a8b3]">
+                      {(setupProgress?.percent ?? 0).toFixed(1)}%
+                      {formatDownloadSpeed(setupProgress?.speedMbps)
+                        ? ` • ${formatDownloadSpeed(setupProgress?.speedMbps)}`
+                        : ""}
+                    </span>
+                    {installingEngines && (
+                      <button
+                        type="button"
+                        onClick={() => void cancelAutoInstallEngines()}
+                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/25 transition"
+                      >
+                        <XCircle className="h-3 w-3" />
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-[#242429]">
                   <div

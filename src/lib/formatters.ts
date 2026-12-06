@@ -49,3 +49,13 @@ export function formatBytes(bytes: number): string {
   const mb = bytes / (1024 * 1024);
   return `${mb.toFixed(1)} MB`;
 }
+
+export function formatDownloadSpeed(speedMbps?: number | null): string {
+  if (!speedMbps || !Number.isFinite(speedMbps) || speedMbps <= 0.005) {
+    return "";
+  }
+  if (speedMbps >= 1) {
+    return `${speedMbps.toFixed(1)} MB/s`;
+  }
+  return `${Math.round(speedMbps * 1024)} KB/s`;
+}

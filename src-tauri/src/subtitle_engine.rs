@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -83,6 +84,9 @@ pub struct GenerateSubtitlesResponse {
 pub struct SubtitleProgressEvent {
     pub pct: u32,
     pub message: String,
+    pub speed_mbps: Option<f64>,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
     pub done: bool,
     pub error: Option<String>,
 }
@@ -219,6 +223,12 @@ pub async fn list_whisper_models(
 }
 
 #[tauri::command]
+pub fn cancel_whisper_download(state: State<'_, AppState>) {
+    state.cancel_subtitles.store(true, Ordering::SeqCst);
+    state.cancel_notify.notify_waiters();
+}
+
+#[tauri::command]
 pub async fn download_whisper_model(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -238,6 +248,9 @@ pub async fn download_whisper_model(
         SubtitleProgressEvent {
             pct: 100,
             message: format!("Model {label} siap digunakan."),
+            speed_mbps: None,
+            downloaded_bytes: None,
+            total_bytes: None,
             done: true,
             error: None,
         },
@@ -285,6 +298,9 @@ async fn ensure_whisper_model(
         SubtitleProgressEvent {
             pct: 4,
             message: format!("Mengunduh {label}..."),
+            speed_mbps: Some(0.0),
+            downloaded_bytes: Some(0),
+            total_bytes: None,
             done: false,
             error: None,
         },
@@ -296,11 +312,16 @@ async fn ensure_whisper_model(
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Gagal mengunduh model Whisper: {e}"))?;
+    let send_fut = client.get(&url).send();
+    let resp = if let Some(tok) = cancel {
+        tokio::select! {
+            _ = tok.cancelled() => return Err("Unduhan model Whisper dibatalkan.".to_string()),
+            r = send_fut => r,
+        }
+    } else {
+        send_fut.await
+    }
+    .map_err(|e| format!("Gagal mengunduh model Whisper: {e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!("Server mengembalikan HTTP {}", resp.status()));
@@ -313,6 +334,7 @@ async fn ensure_whisper_model(
 
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
+    let started_at = Instant::now();
     let mut last_emit = Instant::now();
 
     loop {
@@ -342,8 +364,10 @@ async fn ensure_whisper_model(
             .map_err(|e| format!("Gagal menulis file model: {e}"))?;
         downloaded += chunk.len() as u64;
 
-        if last_emit.elapsed().as_millis() >= 180 {
+        if last_emit.elapsed().as_millis() >= 150 {
             last_emit = Instant::now();
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            let speed_mbps = (downloaded as f64 / (1024.0 * 1024.0)) / elapsed;
             let pct = if total_bytes > 0 {
                 if full_pct {
                     ((downloaded as f64 / total_bytes as f64) * 95.0).round().clamp(4.0, 99.0) as u32
@@ -364,6 +388,9 @@ async fn ensure_whisper_model(
                     } else {
                         format!("Mengunduh {label}: {mb:.1} MB")
                     },
+                    speed_mbps: Some(speed_mbps),
+                    downloaded_bytes: Some(downloaded),
+                    total_bytes: if total_bytes > 0 { Some(total_bytes) } else { None },
                     done: false,
                     error: None,
                 },
@@ -559,6 +586,9 @@ async fn run_whisper_cli(
                                 SubtitleProgressEvent {
                                     pct,
                                     message: format!("Mentranskripsi ucapan ke subtitle ({wpct}%)..."),
+                                    speed_mbps: None,
+                                    downloaded_bytes: None,
+                                    total_bytes: None,
                                     done: false,
                                     error: None,
                                 },
@@ -628,6 +658,9 @@ pub async fn generate_auto_subtitles(
         SubtitleProgressEvent {
             pct: 40,
             message: "Menyiapkan trek audio 16kHz untuk transkripsi...".to_string(),
+            speed_mbps: None,
+            downloaded_bytes: None,
+            total_bytes: None,
             done: false,
             error: None,
         },
@@ -752,6 +785,9 @@ pub async fn generate_auto_subtitles(
             SubtitleProgressEvent {
                 pct: 45,
                 message: "GPU sibuk, beralih otomatis ke CPU Whisper...".to_string(),
+                speed_mbps: None,
+                downloaded_bytes: None,
+                total_bytes: None,
                 done: false,
                 error: None,
             },
@@ -870,6 +906,9 @@ pub async fn generate_auto_subtitles(
                 SubtitleProgressEvent {
                     pct: 92,
                     message: "Menyempurnakan ejaan caption dengan AI...".to_string(),
+                    speed_mbps: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
                     done: false,
                     error: None,
                 },
@@ -926,6 +965,9 @@ pub async fn generate_auto_subtitles(
         SubtitleProgressEvent {
             pct: 100,
             message: format!("Selesai! {} baris subtitle siap.", cues.len()),
+            speed_mbps: None,
+            downloaded_bytes: None,
+            total_bytes: None,
             done: true,
             error: None,
         },

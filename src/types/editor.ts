@@ -194,6 +194,9 @@ export interface WhisperModelStatus {
 export interface SubtitleProgressEvent {
   pct: number;
   message: string;
+  speedMbps?: number | null;
+  downloadedBytes?: number | null;
+  totalBytes?: number | null;
   done: boolean;
   error: string | null;
 }

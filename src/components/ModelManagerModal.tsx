@@ -19,10 +19,11 @@ import {
   Sparkles,
   Trash2,
   X,
+  XCircle,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "../store/useEditorStore";
-import { formatBytes } from "../lib/formatters";
+import { formatBytes, formatDownloadSpeed } from "../lib/formatters";
 
 const WHISPER_META: Record<
   string,
@@ -76,6 +77,7 @@ export const ModelManagerModal: React.FC = () => {
     refreshModels,
     changeStorageDirectory,
     downloadModel,
+    cancelDownloadModel,
     removeModel,
     setSelectedVisionModel,
     setSelectedDirectorModel,
@@ -101,9 +103,11 @@ export const ModelManagerModal: React.FC = () => {
     setSubtitleModelId,
     isGeneratingSubtitles,
     isDownloadingWhisperModel,
+    downloadingWhisperModelId,
     subtitleProgress,
     refreshWhisperModels,
     runDownloadWhisperModel,
+    cancelDownloadWhisperModel,
     runDeleteWhisperModel,
   } = useEditorStore(
     useShallow((s) => ({
@@ -121,6 +125,7 @@ export const ModelManagerModal: React.FC = () => {
       refreshModels: s.refreshModels,
       changeStorageDirectory: s.changeStorageDirectory,
       downloadModel: s.downloadModel,
+      cancelDownloadModel: s.cancelDownloadModel,
       removeModel: s.removeModel,
       setSelectedVisionModel: s.setSelectedVisionModel,
       setSelectedDirectorModel: s.setSelectedDirectorModel,
@@ -146,9 +151,11 @@ export const ModelManagerModal: React.FC = () => {
       setSubtitleModelId: s.setSubtitleModelId,
       isGeneratingSubtitles: s.isGeneratingSubtitles,
       isDownloadingWhisperModel: s.isDownloadingWhisperModel,
+      downloadingWhisperModelId: s.downloadingWhisperModelId,
       subtitleProgress: s.subtitleProgress,
       refreshWhisperModels: s.refreshWhisperModels,
       runDownloadWhisperModel: s.runDownloadWhisperModel,
+      cancelDownloadWhisperModel: s.cancelDownloadWhisperModel,
       runDeleteWhisperModel: s.runDeleteWhisperModel,
     }))
   );
@@ -477,37 +484,50 @@ export const ModelManagerModal: React.FC = () => {
                   <div className="text-xs font-semibold uppercase tracking-wider text-[#74a8b3]">
                     Sedang Mengunduh
                   </div>
-                  {Object.values(pullingModels).map((pull) => (
-                    <div
-                      key={pull.modelName}
-                      className="rounded-lg border border-[#2c2c32] bg-[#141416] p-3.5 space-y-2"
-                    >
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-white flex items-center gap-2">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#74a8b3]" />
-                          {pull.modelName}
-                        </span>
-                        <span className="font-mono text-[#74a8b3]">
-                          {pull.percent.toFixed(1)}%
-                          {pull.speedMbps > 0 ? ` • ${pull.speedMbps.toFixed(1)} MB/s` : ""}
-                        </span>
-                      </div>
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-[#242429]">
-                        <div
-                          className="h-full rounded-full bg-[#5a9ca8] transition-all duration-150"
-                          style={{ width: `${Math.min(100, Math.max(2, pull.percent))}%` }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                        <span>{pull.status}</span>
-                        {pull.total > 0 && (
-                          <span className="font-mono">
-                            {formatBytes(pull.completed)} / {formatBytes(pull.total)}
+                  {Object.values(pullingModels).map((pull) => {
+                    const speedLabel = formatDownloadSpeed(pull.speedMbps);
+                    return (
+                      <div
+                        key={pull.modelName}
+                        className="rounded-lg border border-[#2c2c32] bg-[#141416] p-3.5 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-white flex items-center gap-2">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#74a8b3]" />
+                            {pull.modelName}
                           </span>
-                        )}
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[#74a8b3]">
+                              {pull.percent.toFixed(1)}%
+                              {speedLabel ? ` • ${speedLabel}` : ""}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void cancelDownloadModel(pull.modelName)}
+                              className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/25 transition"
+                            >
+                              <XCircle className="h-3 w-3" />
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-[#242429]">
+                          <div
+                            className="h-full rounded-full bg-[#5a9ca8] transition-all duration-150"
+                            style={{ width: `${Math.min(100, Math.max(2, pull.percent))}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                          <span>{pull.status}</span>
+                          {pull.total > 0 && (
+                            <span className="font-mono">
+                              {formatBytes(pull.completed)} / {formatBytes(pull.total)}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -517,7 +537,9 @@ export const ModelManagerModal: React.FC = () => {
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {recommendedModels.map((rec) => {
-                    const isPulling = Boolean(pullingModels[rec.name]);
+                    const pullInfo = pullingModels[rec.name];
+                    const isPulling = Boolean(pullInfo);
+                    const speedLabel = pullInfo ? formatDownloadSpeed(pullInfo.speedMbps) : "";
                     const isDeviceMatch =
                       hw &&
                       (rec.name === hw.recommendedVisionModel ||
@@ -567,28 +589,63 @@ export const ModelManagerModal: React.FC = () => {
                           </p>
                         </div>
 
+                        {isPulling && pullInfo && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] font-mono text-[#74a8b3]">
+                              <span className="truncate font-sans text-zinc-300">{pullInfo.status}</span>
+                              <span className="shrink-0">
+                                {pullInfo.percent.toFixed(1)}%
+                                {speedLabel ? ` • ${speedLabel}` : ""}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#242429]">
+                              <div
+                                className="h-full rounded-full bg-[#5a9ca8] transition-all duration-150"
+                                style={{ width: `${Math.min(100, Math.max(2, pullInfo.percent))}%` }}
+                              />
+                            </div>
+                            {pullInfo.total > 0 && (
+                              <div className="text-right text-[10px] font-mono text-zinc-400">
+                                {formatBytes(pullInfo.completed)} / {formatBytes(pullInfo.total)}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         <div className="flex items-center justify-between pt-2 border-t border-[#24242a]">
                           {rec.installed ? (
                             <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
                               <CheckCircle2 className="h-3.5 w-3.5" /> Terinstal
+                            </span>
+                          ) : isPulling ? (
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#74a8b3]">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              Mengunduh{speedLabel ? ` (${speedLabel})` : "..."}
                             </span>
                           ) : (
                             <span className="text-[11px] text-zinc-500">Siap diunduh</span>
                           )}
 
                           {!rec.installed ? (
-                            <button
-                              onClick={() => void downloadModel(rec.name)}
-                              disabled={!ollamaOnline || isPulling}
-                              className="inline-flex items-center gap-1.5 rounded-md bg-[#242429] border border-[#32323a] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:border-[#74a8b3] hover:text-[#74a8b3] disabled:opacity-40 transition"
-                            >
-                              {isPulling ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
+                            isPulling ? (
+                              <button
+                                type="button"
+                                onClick={() => void cancelDownloadModel(rec.name)}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25 transition"
+                              >
+                                <XCircle className="h-3.5 w-3.5" />
+                                Cancel
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => void downloadModel(rec.name)}
+                                disabled={!ollamaOnline}
+                                className="inline-flex items-center gap-1.5 rounded-md bg-[#242429] border border-[#32323a] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:border-[#74a8b3] hover:text-[#74a8b3] disabled:opacity-40 transition"
+                              >
                                 <Download className="h-3.5 w-3.5" />
-                              )}
-                              Download Model
-                            </button>
+                                Download Model
+                              </button>
+                            )
                           ) : (
                             <button
                               onClick={() => {
@@ -948,14 +1005,27 @@ export const ModelManagerModal: React.FC = () => {
 
               {isDownloadingWhisperModel && subtitleProgress && (
                 <div className="rounded-lg border border-violet-500/40 bg-[#141416] p-3.5 space-y-2">
-                  <div className="flex items-center justify-between text-xs">
+                  <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-white flex items-center gap-2">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />
                       {subtitleProgress.message}
                     </span>
-                    <span className="font-mono text-violet-300">
-                      {subtitleProgress.pct}%
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-violet-300">
+                        {subtitleProgress.pct}%
+                        {formatDownloadSpeed(subtitleProgress.speedMbps)
+                          ? ` • ${formatDownloadSpeed(subtitleProgress.speedMbps)}`
+                          : ""}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void cancelDownloadWhisperModel()}
+                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/25 transition"
+                      >
+                        <XCircle className="h-3 w-3" />
+                        Cancel
+                      </button>
+                    </div>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full bg-[#242429]">
                     <div
@@ -978,6 +1048,11 @@ export const ModelManagerModal: React.FC = () => {
                       desc: "Model Whisper Float16 presisi penuh untuk transkripsi audio.",
                     };
                     const isSelected = subtitleModelId === wm.id;
+                    const isThisDownloading =
+                      isDownloadingWhisperModel && downloadingWhisperModelId === wm.id;
+                    const whisperSpeed = isThisDownloading
+                      ? formatDownloadSpeed(subtitleProgress?.speedMbps)
+                      : "";
 
                     return (
                       <div
@@ -1017,10 +1092,37 @@ export const ModelManagerModal: React.FC = () => {
                           </p>
                         </div>
 
+                        {isThisDownloading && subtitleProgress && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] font-mono text-violet-300">
+                              <span className="truncate font-sans text-zinc-300">
+                                {subtitleProgress.message}
+                              </span>
+                              <span className="shrink-0">
+                                {subtitleProgress.pct}%
+                                {whisperSpeed ? ` • ${whisperSpeed}` : ""}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#242429]">
+                              <div
+                                className="h-full rounded-full bg-violet-400 transition-all duration-150"
+                                style={{
+                                  width: `${Math.min(100, Math.max(3, subtitleProgress.pct))}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
                         <div className="flex items-center justify-between pt-2 border-t border-[#24242a] gap-2">
                           {wm.installed ? (
                             <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
                               <CheckCircle2 className="h-3.5 w-3.5" /> Terinstal
+                            </span>
+                          ) : isThisDownloading ? (
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-violet-300">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              Mengunduh{whisperSpeed ? ` (${whisperSpeed})` : "..."}
                             </span>
                           ) : (
                             <span className="text-[11px] text-zinc-500">
@@ -1030,14 +1132,25 @@ export const ModelManagerModal: React.FC = () => {
 
                           <div className="flex items-center gap-1.5">
                             {!wm.installed ? (
-                              <button
-                                onClick={() => void runDownloadWhisperModel(wm.id)}
-                                disabled={whisperBusy}
-                                className="inline-flex items-center gap-1.5 rounded-md bg-violet-600/80 hover:bg-violet-500 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40 transition"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                                Download Float16
-                              </button>
+                              isThisDownloading ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void cancelDownloadWhisperModel()}
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25 transition"
+                                >
+                                  <XCircle className="h-3.5 w-3.5" />
+                                  Cancel
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => void runDownloadWhisperModel(wm.id)}
+                                  disabled={whisperBusy}
+                                  className="inline-flex items-center gap-1.5 rounded-md bg-violet-600/80 hover:bg-violet-500 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40 transition"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                  Download Float16
+                                </button>
+                              )
                             ) : (
                               <>
                                 <button

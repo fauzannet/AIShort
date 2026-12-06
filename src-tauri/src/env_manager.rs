@@ -1,5 +1,6 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub struct AppState {
     pub cancel_subtitles: Arc<AtomicBool>,
     pub cancel_visual_sfx: Arc<AtomicBool>,
     pub cancel_export: Arc<AtomicBool>,
+    pub cancel_setup: Arc<AtomicBool>,
+    pub active_model_pulls: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub cancel_all_gen: Arc<AtomicU64>,
     pub cancel_notify: Arc<tokio::sync::Notify>,
     pub active_pids: Arc<Mutex<Vec<u32>>>,
@@ -50,6 +53,8 @@ impl Default for AppState {
             cancel_subtitles: Arc::new(AtomicBool::new(false)),
             cancel_visual_sfx: Arc::new(AtomicBool::new(false)),
             cancel_export: Arc::new(AtomicBool::new(false)),
+            cancel_setup: Arc::new(AtomicBool::new(false)),
+            active_model_pulls: Arc::new(Mutex::new(HashMap::new())),
             cancel_all_gen: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             active_pids: Arc::new(Mutex::new(Vec::new())),
@@ -513,7 +518,11 @@ async fn download_file_with_progress(
     dest_path: &Path,
     stage: &str,
     label: &str,
+    cancel: Option<&CancelToken>,
 ) -> Result<(), String> {
+    if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+        return Err(format!("Unduhan {label} dibatalkan."));
+    }
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat direktori: {e}"))?;
     }
@@ -524,11 +533,16 @@ async fn download_file_with_progress(
         .build()
         .map_err(|e| format!("Gagal membuat HTTP client: {e}"))?;
 
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Gagal mengunduh {label}: {e}"))?;
+    let send_fut = client.get(url).send();
+    let response = if let Some(tok) = cancel {
+        tokio::select! {
+            _ = tok.cancelled() => return Err(format!("Unduhan {label} dibatalkan.")),
+            r = send_fut => r,
+        }
+    } else {
+        send_fut.await
+    }
+    .map_err(|e| format!("Gagal mengunduh {label}: {e}"))?;
 
     if !response.status().is_success() {
         return Err(format!(
@@ -559,7 +573,27 @@ async fn download_file_with_progress(
         },
     );
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+            drop(file);
+            let _ = fs::remove_file(dest_path);
+            return Err(format!("Unduhan {label} dibatalkan."));
+        }
+        let next_chunk = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => {
+                    drop(file);
+                    let _ = fs::remove_file(dest_path);
+                    return Err(format!("Unduhan {label} dibatalkan."));
+                }
+                item = stream.next() => item,
+            }
+        } else {
+            stream.next().await
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let chunk = chunk_res.map_err(|e| format!("Koneksi terputus saat mengunduh {label}: {e}"))?;
         file.write_all(&chunk)
             .map_err(|e| format!("Gagal menyimpan chunk {label}: {e}"))?;
@@ -614,6 +648,7 @@ async fn download_file_with_progress(
 async fn install_ffmpeg_to_appdata(
     app: &AppHandle,
     app_data: &Path,
+    cancel: Option<&CancelToken>,
 ) -> Result<(PathBuf, PathBuf), String> {
     let url = ffmpeg_sidecar::download::ffmpeg_download_url()
         .map_err(|e| format!("Gagal mendeteksi URL FFmpeg untuk OS ini: {e}"))?;
@@ -630,7 +665,7 @@ async fn install_ffmpeg_to_appdata(
     };
     let archive_path = dest_dir.join(format!("ffmpeg_download.{ext}"));
 
-    download_file_with_progress(app, &url_str, &archive_path, "ffmpeg", "FFmpeg & FFprobe").await?;
+    download_file_with_progress(app, &url_str, &archive_path, "ffmpeg", "FFmpeg & FFprobe", cancel).await?;
 
     let archive_clone = archive_path.clone();
     let dest_clone = dest_dir.clone();
@@ -915,13 +950,17 @@ fn extract_zip_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), Strin
     Ok(())
 }
 
-async fn install_ollama_to_appdata(app: &AppHandle, app_data: &Path) -> Result<PathBuf, String> {
+async fn install_ollama_to_appdata(
+    app: &AppHandle,
+    app_data: &Path,
+    cancel: Option<&CancelToken>,
+) -> Result<PathBuf, String> {
     let (url, filename) = resolve_ollama_download_url().await?;
     let dest_dir = app_data.join("ollama");
     fs::create_dir_all(&dest_dir).map_err(|e| format!("Gagal membuat folder ollama: {e}"))?;
 
     let archive_path = dest_dir.join(&filename);
-    download_file_with_progress(app, &url, &archive_path, "ollama", "Ollama AI Engine").await?;
+    download_file_with_progress(app, &url, &archive_path, "ollama", "Ollama AI Engine", cancel).await?;
 
     if filename.ends_with(".zip") {
         let archive_clone = archive_path.clone();
@@ -1386,8 +1425,20 @@ pub fn cancel_all_processes(state: State<'_, AppState>) {
     state.cancel_subtitles.store(true, Ordering::SeqCst);
     state.cancel_visual_sfx.store(true, Ordering::SeqCst);
     state.cancel_export.store(true, Ordering::SeqCst);
+    state.cancel_setup.store(true, Ordering::SeqCst);
+    if let Ok(guard) = state.active_model_pulls.lock() {
+        for flag in guard.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
     state.cancel_notify.notify_waiters();
     spawn_kill_all_active_pids(&state);
+}
+
+#[tauri::command]
+pub fn cancel_setup_install(state: State<'_, AppState>) {
+    state.cancel_setup.store(true, Ordering::SeqCst);
+    state.cancel_notify.notify_waiters();
 }
 
 #[tauri::command]
@@ -1651,9 +1702,10 @@ pub async fn install_missing_engines(
     let models_dir = storage_root.join("ollama-models");
     let _ = fs::create_dir_all(&models_dir);
 
+    let cancel_tok = create_cancel_token(&state, &state.cancel_setup);
     let (mut ffmpeg_bin, mut ffprobe_bin) = resolve_ffmpeg_binaries(&storage_root);
     if ffmpeg_bin.is_none() || ffprobe_bin.is_none() {
-        let (ff, fp) = install_ffmpeg_to_appdata(&app, &storage_root).await?;
+        let (ff, fp) = install_ffmpeg_to_appdata(&app, &storage_root, Some(&cancel_tok)).await?;
         ffmpeg_bin = Some(ff);
         ffprobe_bin = Some(fp);
     }
@@ -1667,7 +1719,7 @@ pub async fn install_missing_engines(
 
     let mut ollama_bin = resolve_ollama_binary(&storage_root);
     if ollama_bin.is_none() && !is_ollama_api_online().await {
-        let installed = install_ollama_to_appdata(&app, &storage_root).await?;
+        let installed = install_ollama_to_appdata(&app, &storage_root, Some(&cancel_tok)).await?;
         ollama_bin = Some(installed);
     }
 

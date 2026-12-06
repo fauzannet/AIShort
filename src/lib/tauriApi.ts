@@ -49,6 +49,10 @@ export async function cancelExport(): Promise<void> {
   return invoke<void>("cancel_export");
 }
 
+export async function cancelSetupInstall(): Promise<void> {
+  return invoke<void>("cancel_setup_install");
+}
+
 export async function openPathInExplorer(path: string): Promise<void> {
   return invoke<void>("open_path_in_explorer", { path });
 }
@@ -93,6 +97,10 @@ export async function listOpenAiModels(
 
 export async function pullModel(modelName: string): Promise<void> {
   return invoke<void>("pull_model", { modelName });
+}
+
+export async function cancelModelPull(modelName: string): Promise<void> {
+  return invoke<void>("cancel_model_pull", { modelName });
 }
 
 export async function deleteModel(modelName: string): Promise<void> {
@@ -163,6 +171,10 @@ export async function downloadWhisperModel(
   modelId: string
 ): Promise<WhisperModelStatus[]> {
   return invoke<WhisperModelStatus[]>("download_whisper_model", { modelId });
+}
+
+export async function cancelWhisperDownload(): Promise<void> {
+  return invoke<void>("cancel_whisper_download");
 }
 
 export async function deleteWhisperModel(

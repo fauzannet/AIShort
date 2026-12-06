@@ -1,5 +1,5 @@
 use crate::clip_scorer::{content_word_set, count_focus_hits, extract_focus_terms, jaccard_similarity};
-use crate::env_manager::{is_ollama_api_online, CancelToken, OLLAMA_BASE_URL};
+use crate::env_manager::{create_cancel_token, is_ollama_api_online, AppState, CancelToken, OLLAMA_BASE_URL};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use futures_util::StreamExt;
@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -454,17 +456,52 @@ pub async fn list_installed_models() -> Result<ModelsInventoryResponse, String> 
 }
 
 #[tauri::command]
-pub async fn pull_model(app: AppHandle, model_name: String) -> Result<(), String> {
+pub fn cancel_model_pull(state: State<'_, AppState>, model_name: String) {
+    let trimmed = model_name.trim();
+    if let Ok(guard) = state.active_model_pulls.lock() {
+        if let Some(flag) = guard.get(trimmed) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    state.cancel_notify.notify_waiters();
+}
+
+#[tauri::command]
+pub async fn pull_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_name: String,
+) -> Result<(), String> {
     let trimmed = model_name.trim().to_string();
     if trimmed.is_empty() {
         return Err("Nama model tidak boleh kosong.".to_string());
     }
 
-    let client = reqwest::Client::builder()
+    let pull_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.active_model_pulls.lock() {
+        if let Some(prev) = guard.insert(trimmed.clone(), pull_flag.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+    let cancel_tok = create_cancel_token(&state, &pull_flag);
+
+    let cleanup_pull_map = |st: &AppState, name: &str| {
+        if let Ok(mut guard) = st.active_model_pulls.lock() {
+            guard.remove(name);
+        }
+    };
+
+    let client = match reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3600))
         .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            cleanup_pull_map(&state, &trimmed);
+            return Err(format!("HTTP client error: {e}"));
+        }
+    };
 
     let body = serde_json::json!({
         "name": trimmed,
@@ -486,15 +523,41 @@ pub async fn pull_model(app: AppHandle, model_name: String) -> Result<(), String
         },
     );
 
-    let resp = client
+    let req_fut = client
         .post(format!("{OLLAMA_BASE_URL}/api/pull"))
         .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Gagal memulai unduhan model {trimmed}: {e}"))?;
+        .send();
+
+    let resp = tokio::select! {
+        _ = cancel_tok.cancelled() => {
+            cleanup_pull_map(&state, &trimmed);
+            let _ = app.emit(
+                "ollama-pull-progress",
+                ModelPullProgressEvent {
+                    model_name: trimmed.clone(),
+                    status: "Dibatalkan".to_string(),
+                    percent: 0.0,
+                    completed: 0,
+                    total: 0,
+                    speed_mbps: 0.0,
+                    done: true,
+                    error: Some("Unduhan model dibatalkan.".to_string()),
+                },
+            );
+            return Err("Unduhan model dibatalkan.".to_string());
+        }
+        r = req_fut => match r {
+            Ok(res) => res,
+            Err(e) => {
+                cleanup_pull_map(&state, &trimmed);
+                return Err(format!("Gagal memulai unduhan model {trimmed}: {e}"));
+            }
+        }
+    };
 
     if !resp.status().is_success() {
         let err_text = resp.text().await.unwrap_or_default();
+        cleanup_pull_map(&state, &trimmed);
         let _ = app.emit(
             "ollama-pull-progress",
             ModelPullProgressEvent {
@@ -516,8 +579,54 @@ pub async fn pull_model(app: AppHandle, model_name: String) -> Result<(), String
     let mut layer_start: HashMap<String, (Instant, u64)> = HashMap::new();
     let mut last_emit = Instant::now();
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Stream error saat pull model: {e}"))?;
+    loop {
+        if cancel_tok.is_cancelled() {
+            cleanup_pull_map(&state, &trimmed);
+            let _ = app.emit(
+                "ollama-pull-progress",
+                ModelPullProgressEvent {
+                    model_name: trimmed.clone(),
+                    status: "Dibatalkan".to_string(),
+                    percent: 0.0,
+                    completed: 0,
+                    total: 0,
+                    speed_mbps: 0.0,
+                    done: true,
+                    error: Some("Unduhan model dibatalkan.".to_string()),
+                },
+            );
+            return Err("Unduhan model dibatalkan.".to_string());
+        }
+        let next_chunk = tokio::select! {
+            _ = cancel_tok.cancelled() => {
+                cleanup_pull_map(&state, &trimmed);
+                let _ = app.emit(
+                    "ollama-pull-progress",
+                    ModelPullProgressEvent {
+                        model_name: trimmed.clone(),
+                        status: "Dibatalkan".to_string(),
+                        percent: 0.0,
+                        completed: 0,
+                        total: 0,
+                        speed_mbps: 0.0,
+                        done: true,
+                        error: Some("Unduhan model dibatalkan.".to_string()),
+                    },
+                );
+                return Err("Unduhan model dibatalkan.".to_string());
+            }
+            item = stream.next() => item,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_pull_map(&state, &trimmed);
+                return Err(format!("Stream error saat pull model: {e}"));
+            }
+        };
         let text = String::from_utf8_lossy(&chunk);
         line_buffer.push_str(&text);
 
@@ -533,6 +642,7 @@ pub async fn pull_model(app: AppHandle, model_name: String) -> Result<(), String
             };
 
             if let Some(err_msg) = parsed.error {
+                cleanup_pull_map(&state, &trimmed);
                 let _ = app.emit(
                     "ollama-pull-progress",
                     ModelPullProgressEvent {
@@ -592,6 +702,8 @@ pub async fn pull_model(app: AppHandle, model_name: String) -> Result<(), String
             }
         }
     }
+
+    cleanup_pull_map(&state, &trimmed);
 
     let _ = app.emit(
         "ollama-pull-progress",
