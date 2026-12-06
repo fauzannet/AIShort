@@ -1,4 +1,8 @@
 use crate::env_manager::{shutdown_ollama_daemon, AppState};
+#[cfg(target_os = "windows")]
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+#[cfg(target_os = "windows")]
+use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -251,6 +255,20 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn encode_powershell_script(script: &str) -> String {
+    let mut utf16 = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    BASE64_STANDARD.encode(&utf16)
+}
+
+#[cfg(target_os = "windows")]
+fn escape_ps_single(input: &str) -> String {
+    input.replace('\'', "''")
+}
+
 #[tauri::command]
 pub async fn download_and_install_update(
     app: AppHandle,
@@ -375,7 +393,7 @@ pub async fn download_and_install_update(
         total_bytes.max(downloaded),
         100.0,
         0.0,
-        "Menjalankan installer pembaruan & menutup aplikasi...",
+        "Memasang pembaruan ke folder aplikasi & memulai ulang...",
         true,
         None,
     );
@@ -387,13 +405,59 @@ pub async fn download_and_install_update(
     #[cfg(target_os = "windows")]
     {
         let is_msi = final_name.to_lowercase().ends_with(".msi");
-        let mut cmd = Command::new("cmd");
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        if is_msi {
-            cmd.args(["/C", "start", "", "msiexec", "/i", &path_str]);
+        let cur_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("AIShort.exe"));
+        let install_dir = cur_exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| updates_dir.clone());
+        let install_dir_str = install_dir.to_string_lossy().trim_end_matches('\\').to_string();
+        let next_exe_str = install_dir.join("AIShort.exe").to_string_lossy().to_string();
+        let cur_exe_str = cur_exe.to_string_lossy().to_string();
+        let pid = std::process::id();
+
+        let ps_inst = escape_ps_single(&path_str);
+        let ps_dir = escape_ps_single(&install_dir_str);
+        let ps_next_exe = escape_ps_single(&next_exe_str);
+        let ps_cur_exe = escape_ps_single(&cur_exe_str);
+
+        let install_cmd = if is_msi {
+            format!(
+                "Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i \"{ps_inst}\" /passive TARGETDIR=\"{ps_dir}\"' -Wait"
+            )
         } else {
-            cmd.args(["/C", "start", "", &path_str]);
-        }
+            format!(
+                "Start-Process -FilePath '{ps_inst}' -ArgumentList '/S /D={ps_dir}' -Wait"
+            )
+        };
+
+        let script = format!(
+            "$ErrorActionPreference = 'SilentlyContinue'\n\
+            Wait-Process -Id {pid} -Timeout 20\n\
+            Start-Sleep -Milliseconds 450\n\
+            {install_cmd}\n\
+            Start-Sleep -Milliseconds 350\n\
+            Remove-Item -LiteralPath '{ps_inst}' -Force\n\
+            if (Test-Path -LiteralPath '{ps_next_exe}') {{\n\
+              Start-Process -FilePath '{ps_next_exe}'\n\
+            }} elseif (Test-Path -LiteralPath '{ps_cur_exe}') {{\n\
+              Start-Process -FilePath '{ps_cur_exe}'\n\
+            }} elseif (Test-Path \"$env:LOCALAPPDATA\\AIShort\\AIShort.exe\") {{\n\
+              Start-Process -FilePath \"$env:LOCALAPPDATA\\AIShort\\AIShort.exe\"\n\
+            }}"
+        );
+
+        let encoded_ps = encode_powershell_script(&script);
+        let mut cmd = Command::new("powershell");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded_ps,
+        ]);
         cmd.spawn()
             .map_err(|e| format!("Gagal menjalankan installer pembaruan: {e}"))?;
     }
@@ -407,7 +471,7 @@ pub async fn download_and_install_update(
 
     let app_clone = app.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
         app_clone.exit(0);
     });
 

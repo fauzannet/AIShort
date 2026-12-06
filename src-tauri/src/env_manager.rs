@@ -398,19 +398,31 @@ fn resolve_portable_base(app: &AppHandle) -> PathBuf {
 }
 
 fn resolve_config_path(app: &AppHandle) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if is_dir_writable(parent) {
-                return parent.join("autocut_config.json");
-            }
-        }
-    }
     let app_data = app
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| std::env::temp_dir().join("AutoCutData"));
+    let app_data_cfg = app_data.join("autocut_config.json");
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let local_cfg = parent.join("autocut_config.json");
+            if local_cfg.exists() {
+                return local_cfg;
+            }
+            if app_data_cfg.exists() {
+                return app_data_cfg;
+            }
+            if is_dir_writable(parent) {
+                return local_cfg;
+            }
+        }
+    }
+    if app_data_cfg.exists() {
+        return app_data_cfg;
+    }
     let _ = fs::create_dir_all(&app_data);
-    app_data.join("autocut_config.json")
+    app_data_cfg
 }
 
 pub fn get_storage_root(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
