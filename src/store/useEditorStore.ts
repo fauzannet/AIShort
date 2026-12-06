@@ -997,31 +997,38 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
   runInstallUpdate: async () => {
     const info = get().updateInfo;
-    if (!info?.installerUrl) {
+    const useDirectZip = Boolean(info?.canDirectUpdate !== false && info?.portableUrl);
+    const targetUrl = useDirectZip ? info?.portableUrl : info?.installerUrl;
+    if (!info || !targetUrl) {
       set({
-        updateError: "File installer (.exe/.msi) belum tersedia di release ini.",
+        updateError: "File paket pembaruan belum tersedia di release ini.",
       });
       return;
     }
     if (get().downloadingUpdate) return;
+    const targetName = useDirectZip
+      ? info.portableName || `AIShort_${info.latestVersion}_Portable.zip`
+      : info.installerName || `AIShort_${info.latestVersion}_x64-setup.exe`;
+    const targetBytes = useDirectZip
+      ? info.portableSizeBytes ?? 0
+      : info.installerSizeBytes ?? 0;
     set({
       downloadingUpdate: true,
       updateError: null,
       updateProgress: {
         downloadedBytes: 0,
-        totalBytes: info.installerSizeBytes ?? 0,
+        totalBytes: targetBytes,
         percent: 2,
         speedMbps: 0,
-        status: "Memulai pengunduhan installer terbaru...",
+        status: useDirectZip
+          ? "Memulai unduhan update langsung..."
+          : "Memulai pengunduhan installer terbaru...",
         done: false,
         error: null,
       },
     });
     try {
-      await downloadAndInstallUpdate(
-        info.installerUrl,
-        info.installerName || `AIShort_${info.latestVersion}_x64-setup.exe`
-      );
+      await downloadAndInstallUpdate(targetUrl, targetName);
     } catch (err) {
       set({
         downloadingUpdate: false,

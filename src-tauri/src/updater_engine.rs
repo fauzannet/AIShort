@@ -35,7 +35,10 @@ pub struct AppUpdateInfo {
     pub installer_name: Option<String>,
     pub installer_url: Option<String>,
     pub installer_size_bytes: u64,
+    pub portable_name: Option<String>,
     pub portable_url: Option<String>,
+    pub portable_size_bytes: u64,
+    pub can_direct_update: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,7 +204,7 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
 
     let mut nsis_asset: Option<(String, String, u64)> = None;
     let mut msi_asset: Option<(String, String, u64)> = None;
-    let mut portable_url: Option<String> = None;
+    let mut portable_asset: Option<(String, String, u64)> = None;
 
     if let Some(assets) = release_val.get("assets").and_then(|a| a.as_array()) {
         for asset in assets {
@@ -228,8 +231,8 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
                 }
             } else if low.ends_with(".msi") && msi_asset.is_none() {
                 msi_asset = Some((name, dl, size));
-            } else if low.ends_with(".zip") && low.contains("portable") && portable_url.is_none() {
-                portable_url = Some(dl);
+            } else if low.ends_with(".zip") && low.contains("portable") && portable_asset.is_none() {
+                portable_asset = Some((name, dl, size));
             }
         }
     }
@@ -239,6 +242,11 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
         Some((n, u, s)) => (Some(n), Some(u), s),
         None => (None, None, 0),
     };
+    let (portable_name, portable_url, portable_size_bytes) = match portable_asset {
+        Some((n, u, s)) => (Some(n), Some(u), s),
+        None => (None, None, 0),
+    };
+    let can_direct_update = is_install_dir_writable();
 
     Ok(AppUpdateInfo {
         current_version,
@@ -251,8 +259,31 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
         installer_name,
         installer_url,
         installer_size_bytes,
+        portable_name,
         portable_url,
+        portable_size_bytes,
+        can_direct_update,
     })
+}
+
+fn is_install_dir_writable() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if let Some(dir) = cur_exe.parent() {
+                let probe = dir.join(format!(".aishort_write_test_{}", std::process::id()));
+                if File::create(&probe).is_ok() {
+                    let _ = fs::remove_file(&probe);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -293,13 +324,16 @@ pub async fn download_and_install_update(
             }
         })
         .collect();
-    let final_name = if safe_name.to_lowercase().ends_with(".exe")
-        || safe_name.to_lowercase().ends_with(".msi")
+    let lower_safe = safe_name.to_lowercase();
+    let final_name = if lower_safe.ends_with(".exe")
+        || lower_safe.ends_with(".msi")
+        || lower_safe.ends_with(".zip")
     {
         safe_name
     } else {
         "AIShort_Update_Setup.exe".to_string()
     };
+    let is_zip_pkg = final_name.to_lowercase().ends_with(".zip");
 
     let updates_dir = std::env::temp_dir().join("AIShort_Updates");
     fs::create_dir_all(&updates_dir)
@@ -365,7 +399,7 @@ pub async fn download_and_install_update(
                 total_bytes,
                 pct,
                 mbps,
-                "Mengunduh installer versi terbaru...",
+                "Mengunduh paket pembaruan terbaru...",
                 false,
                 None,
             );
@@ -375,17 +409,17 @@ pub async fn download_and_install_update(
 
     out_file
         .flush()
-        .map_err(|e| format!("Gagal menyimpan installer: {e}"))?;
+        .map_err(|e| format!("Gagal menyimpan paket update: {e}"))?;
     drop(out_file);
 
     if downloaded < 256 * 1024 {
         let _ = fs::remove_file(&part_path);
-        return Err("File installer yang terunduh tidak lengkap atau terlalu kecil.".to_string());
+        return Err("File pembaruan yang terunduh tidak lengkap atau terlalu kecil.".to_string());
     }
 
     let _ = fs::remove_file(&target_path);
     fs::rename(&part_path, &target_path)
-        .map_err(|e| format!("Gagal memfinalisasi file installer: {e}"))?;
+        .map_err(|e| format!("Gagal memfinalisasi file pembaruan: {e}"))?;
 
     emit_update_progress(
         &app,
@@ -393,7 +427,11 @@ pub async fn download_and_install_update(
         total_bytes.max(downloaded),
         100.0,
         0.0,
-        "Memasang pembaruan ke folder aplikasi & memulai ulang...",
+        if is_zip_pkg {
+            "Memasang pembaruan langsung & memulai ulang..."
+        } else {
+            "Menjalankan installer pembaruan & memulai ulang..."
+        },
         true,
         None,
     );
@@ -420,7 +458,25 @@ pub async fn download_and_install_update(
         let ps_next_exe = escape_ps_single(&next_exe_str);
         let ps_cur_exe = escape_ps_single(&cur_exe_str);
 
-        let install_cmd = if is_msi {
+        let update_body = if is_zip_pkg {
+            let stage_dir = updates_dir.join("stage_extract").to_string_lossy().to_string();
+            let ps_stage = escape_ps_single(&stage_dir);
+            format!(
+                "if (Test-Path -LiteralPath '{ps_stage}') {{ Remove-Item -LiteralPath '{ps_stage}' -Recurse -Force }}\n\
+                Expand-Archive -LiteralPath '{ps_inst}' -DestinationPath '{ps_stage}' -Force\n\
+                try {{\n\
+                  Copy-Item -Path (Join-Path '{ps_stage}' '*') -Destination '{ps_dir}' -Recurse -Force -ErrorAction Stop\n\
+                }} catch {{\n\
+                  Start-Sleep -Milliseconds 850\n\
+                  Copy-Item -Path (Join-Path '{ps_stage}' '*') -Destination '{ps_dir}' -Recurse -Force\n\
+                }}\n\
+                $stageExe = Join-Path '{ps_stage}' 'AIShort.exe'\n\
+                if ((Test-Path -LiteralPath $stageExe) -and ('{ps_cur_exe}' -ne '{ps_next_exe}')) {{\n\
+                  Copy-Item -LiteralPath $stageExe -Destination '{ps_cur_exe}' -Force\n\
+                }}\n\
+                Remove-Item -LiteralPath '{ps_stage}' -Recurse -Force"
+            )
+        } else if is_msi {
             format!(
                 "Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i \"{ps_inst}\" /passive TARGETDIR=\"{ps_dir}\"' -Wait"
             )
@@ -432,15 +488,15 @@ pub async fn download_and_install_update(
 
         let script = format!(
             "$ErrorActionPreference = 'SilentlyContinue'\n\
-            Wait-Process -Id {pid} -Timeout 20\n\
-            Start-Sleep -Milliseconds 450\n\
-            {install_cmd}\n\
-            Start-Sleep -Milliseconds 350\n\
+            Wait-Process -Id {pid} -Timeout 25\n\
+            Start-Sleep -Milliseconds 500\n\
+            {update_body}\n\
+            Start-Sleep -Milliseconds 300\n\
             Remove-Item -LiteralPath '{ps_inst}' -Force\n\
-            if (Test-Path -LiteralPath '{ps_next_exe}') {{\n\
-              Start-Process -FilePath '{ps_next_exe}'\n\
-            }} elseif (Test-Path -LiteralPath '{ps_cur_exe}') {{\n\
+            if (Test-Path -LiteralPath '{ps_cur_exe}') {{\n\
               Start-Process -FilePath '{ps_cur_exe}'\n\
+            }} elseif (Test-Path -LiteralPath '{ps_next_exe}') {{\n\
+              Start-Process -FilePath '{ps_next_exe}'\n\
             }} elseif (Test-Path \"$env:LOCALAPPDATA\\AIShort\\AIShort.exe\") {{\n\
               Start-Process -FilePath \"$env:LOCALAPPDATA\\AIShort\\AIShort.exe\"\n\
             }}"

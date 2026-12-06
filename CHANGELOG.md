@@ -2,6 +2,10 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.2.3] - 2026-12-06
+### Pembaruan Utama
+- **Auto-Update Langsung Tanpa Setup/Uninstall**: Pembaruan di dalam aplikasi kini mengunduh paket zip langsung dan mengganti file aplikasi di folder yang sudah terpasang dalam sekejap tanpa memunculkan jendela uninstall/install NSIS Setup.
+
 ## [v1.2.2] - 2026-12-06
 ### Pembaruan Utama
 - **Auto-Cut & Framing 9:16 Lebih Cerdas**: Analisis Vision multi-frame (3 panel), auto-framing posisi subjek `9:16`, variasi shot, jeda cut mengikuti jeda kalimat subtitle, pencocokan konteks ID↔EN, dan skema JSON AI lebih stabil.

@@ -92,7 +92,10 @@ export interface AppUpdateInfo {
   installerName: string | null;
   installerUrl: string | null;
   installerSizeBytes: number;
+  portableName?: string | null;
   portableUrl: string | null;
+  portableSizeBytes?: number;
+  canDirectUpdate?: boolean;
 }
 
 export interface AppUpdateProgressEvent {

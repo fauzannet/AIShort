@@ -39,7 +39,17 @@ export const UpdateModal: React.FC = () => {
   if (!updateModalOpen) return null;
 
   const hasUpdate = Boolean(updateInfo?.hasUpdate);
-  const canDownload = Boolean(updateInfo?.installerUrl) && !downloadingUpdate && !checkingUpdate;
+  const canDownload =
+    Boolean(updateInfo?.portableUrl || updateInfo?.installerUrl) &&
+    !downloadingUpdate &&
+    !checkingUpdate;
+  const useDirectZip = Boolean(updateInfo?.canDirectUpdate !== false && updateInfo?.portableUrl);
+  const pkgName = useDirectZip
+    ? updateInfo?.portableName || (updateInfo ? `AIShort_${updateInfo.latestVersion}_Portable.zip` : "")
+    : updateInfo?.installerName;
+  const pkgBytes = useDirectZip
+    ? updateInfo?.portableSizeBytes ?? 0
+    : updateInfo?.installerSizeBytes ?? 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
@@ -102,13 +112,11 @@ export const UpdateModal: React.FC = () => {
                     </span>
                   </div>
 
-                  {updateInfo.installerName && (
+                  {pkgName && (
                     <div className="text-[11px] text-zinc-400">
-                      Paket Installer:{" "}
-                      <span className="font-mono text-zinc-200">{updateInfo.installerName}</span>
-                      {updateInfo.installerSizeBytes > 0
-                        ? ` (${formatBytes(updateInfo.installerSizeBytes)})`
-                        : ""}
+                      {useDirectZip ? "Update Langsung (Tanpa Setup):" : "Paket Installer:"}{" "}
+                      <span className="font-mono text-zinc-200">{pkgName}</span>
+                      {pkgBytes > 0 ? ` (${formatBytes(pkgBytes)})` : ""}
                     </div>
                   )}
                 </div>
