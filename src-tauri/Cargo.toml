@@ -1,0 +1,29 @@
+[package]
+name = "auto_short_editor"
+version = "1.2.0"
+description = "Zero-Config Local AI Short-Form Video Auto-Editor"
+authors = ["AutoCut AI"]
+edition = "2021"
+
+[lib]
+name = "auto_short_editor_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+ffmpeg-sidecar = { version = "2", features = ["download_ffmpeg"] }
+sysinfo = "0.33"
+base64 = "0.22"
+zip = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,12 @@
+# Changelog AutoCut 9:16 (AIShort)
+
+Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
+
+## [v1.2.0] - 2026-12-06
+### Fitur Baru & Peningkatan Utama
+- **In-App Auto-Updater (GitHub Releases)**: Pemeriksaan versi otomatis saat aplikasi dibuka (`Fauzannet/AIShort`), menampilkan **LOG Pembaruan** langsung di modal, unduhan installer dengan progress bar, dan peluncuran installer pembaruan otomatis dari dalam aplikasi.
+- **GitHub Actions CI/CD Auto-Release**: Build otomatis installer Windows (`.exe` NSIS & `.msi`) serta paket `Portable.zip` lengkap dengan catatan rilis per versi setiap kali rilis baru di-push.
+- **Dukungan OpenAI-Compatible API & 9router**: Tab baru **OpenAI API / 9router** di *AI Model Manager* dan header bar dengan preset cepat (`http://localhost:20128/v1`), tombol *Sync / Ambil Daftar Model* dari `/models`, pencarian model, serta dropdown terpisah untuk Vision & Director tanpa mengganggu AI lokal Ollama/Whisper.
+- **Alur Auto Edit Penuh Sejalur (`1-Klik`)**: Urutan terpadu **Auto Caption (Whisper) → Auto-Generate Cut → Auto Gambar & SFX** sehingga Auto-Cut dan Auto Gambar sama-sama memakai transkrip lengkap sebagai patokan.
+- **Presisi Auto Gambar & Aturan 10 Detik Awal**: Analisis kalimat utuh Whisper, kunci konteks query, reranking kandidat dengan Vision AI, pengecualian overlay gambar pada 10 detik pertama video, dan pencegahan penolakan palsu pada model API Vision pintar.
+- **Kualitas Editing & UX Timeline**: Kunci per-track timeline (`lockedTracks`), Live BGM Ducking, Audio Fade In/Out, Bulk Edit klip, Subtitle Preset, Box-Selection marquee + multi-drag, efek animasi overlay gambar ala Remotion, sinkronisasi durasi audio master terpotong, serta penghitung durasi proses di UI & Log Notifikasi.

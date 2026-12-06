@@ -1,0 +1,1255 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import {
+  Crop,
+  Maximize2,
+  Pause,
+  Play,
+  RotateCcw,
+  Scissors,
+  Smartphone,
+} from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
+import { getTimelineTotalDuration, useEditorStore, type SafeZoneMode } from "../store/useEditorStore";
+import { formatTimecode } from "../lib/formatters";
+
+const SAFE_ZONE_CONFIG: Record<
+  Exclude<SafeZoneMode, "none">,
+  { label: string; topPct: number; bottomPct: number; rightPct: number }
+> = {
+  tiktok: { label: "TikTok Safe Zone", topPct: 11, bottomPct: 25, rightPct: 16 },
+  reels: { label: "IG Reels Safe Zone", topPct: 10, bottomPct: 24, rightPct: 15 },
+  shorts: { label: "YT Shorts Safe Zone", topPct: 9, bottomPct: 22, rightPct: 15 },
+};
+
+import type {
+  ColorPreset,
+  TextOverlayClip,
+  TimelineClip,
+  VisualOverlayCue,
+} from "../types/editor";
+
+function getClipCssStyle(
+  clip: TimelineClip | null,
+  opacity: number
+): React.CSSProperties {
+  if (!clip) return { opacity };
+  const zoom = clip.zoom ?? 1;
+  const panX = clip.panX ?? 0;
+  const panY = clip.panY ?? 0;
+  const flipX = clip.flipH ? -1 : 1;
+  const rot = clip.rotation ?? 0;
+  const preset = (clip.colorPreset ?? "none") as ColorPreset;
+
+  const filterMap: Record<ColorPreset, string | undefined> = {
+    none: undefined,
+    vibrant: "saturate(1.28) contrast(1.06) brightness(1.02)",
+    warm: "saturate(1.18) contrast(1.05) sepia(0.14)",
+    crisp: "contrast(1.15) brightness(1.01) saturate(1.1)",
+    cool: "saturate(0.95) contrast(1.06) hue-rotate(8deg)",
+  };
+
+  return {
+    opacity,
+    transform: `translate(${(-panX * 18).toFixed(2)}%, ${(-panY * 18).toFixed(
+      2
+    )}%) scale(${zoom.toFixed(2)}) scaleX(${flipX}) rotate(${rot}deg)`,
+    filter: filterMap[preset],
+  };
+}
+
+interface AudioElementHandle {
+  el: HTMLAudioElement;
+  path: string;
+  gainNode?: GainNode;
+}
+
+export const CenterPreviewPlayer: React.FC = () => {
+  const {
+    rawVideos,
+    masterAudio,
+    timelineClips,
+    audioClips,
+    visualCues,
+    textClips,
+    subtitleCues,
+    selectedVisualId,
+    setSelectedVisualId,
+    selectedTextClipId,
+    setSelectedTextClipId,
+    selectedSubtitleId,
+    setSelectedSubtitleId,
+    clearTimelineSelection,
+    subtitleStyle,
+    updateVisualCue,
+    updateTextClip,
+    pushUndoSnapshot,
+    masterTrackVolume,
+    masterTrackMuted,
+    bgmTrackVolume,
+    bgmTrackMuted,
+    sfxTrackVolume,
+    sfxTrackMuted,
+    previewMode,
+    activeRawPreviewId,
+    setPreviewTimeline,
+    scaleMode,
+    setScaleMode,
+    exportFps,
+    setExportFps,
+    transitionMode,
+    setTransitionMode,
+    safeZoneMode,
+    setSafeZoneMode,
+    isPlaying,
+    setIsPlaying,
+    currentTime,
+    setCurrentTime,
+    lockedTracks,
+  } = useEditorStore(
+    useShallow((s) => ({
+      rawVideos: s.rawVideos,
+      masterAudio: s.masterAudio,
+      timelineClips: s.timelineClips,
+      audioClips: s.audioClips,
+      visualCues: s.visualCues,
+      textClips: s.textClips,
+      subtitleCues: s.subtitleCues,
+      selectedVisualId: s.selectedVisualId,
+      setSelectedVisualId: s.setSelectedVisualId,
+      selectedTextClipId: s.selectedTextClipId,
+      setSelectedTextClipId: s.setSelectedTextClipId,
+      selectedSubtitleId: s.selectedSubtitleId,
+      setSelectedSubtitleId: s.setSelectedSubtitleId,
+      clearTimelineSelection: s.clearTimelineSelection,
+      subtitleStyle: s.subtitleStyle,
+      updateVisualCue: s.updateVisualCue,
+      updateTextClip: s.updateTextClip,
+      pushUndoSnapshot: s.pushUndoSnapshot,
+      masterTrackVolume: s.masterTrackVolume,
+      masterTrackMuted: s.masterTrackMuted,
+      bgmTrackVolume: s.bgmTrackVolume,
+      bgmTrackMuted: s.bgmTrackMuted,
+      sfxTrackVolume: s.sfxTrackVolume,
+      sfxTrackMuted: s.sfxTrackMuted,
+      previewMode: s.previewMode,
+      activeRawPreviewId: s.activeRawPreviewId,
+      setPreviewTimeline: s.setPreviewTimeline,
+      scaleMode: s.scaleMode,
+      setScaleMode: s.setScaleMode,
+      exportFps: s.exportFps,
+      setExportFps: s.setExportFps,
+      transitionMode: s.transitionMode,
+      setTransitionMode: s.setTransitionMode,
+      safeZoneMode: s.safeZoneMode,
+      setSafeZoneMode: s.setSafeZoneMode,
+      isPlaying: s.isPlaying,
+      setIsPlaying: s.setIsPlaying,
+      currentTime: s.currentTime,
+      setCurrentTime: s.setCurrentTime,
+      lockedTracks: s.lockedTracks,
+    }))
+  );
+
+  const videoARef = useRef<HTMLVideoElement | null>(null);
+  const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const canvasFrameRef = useRef<HTMLDivElement | null>(null);
+  const audioPoolRef = useRef<Map<string, AudioElementHandle>>(new Map());
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const lastFrameRef = useRef<number>(0);
+  const [canvasHeight, setCanvasHeight] = useState<number>(430);
+
+  useEffect(() => {
+    const el = canvasFrameRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      if (el.clientHeight > 0) setCanvasHeight(el.clientHeight);
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const previewScale = canvasHeight / 1920;
+
+  const [activeSlot, setActiveSlot] = useState<"A" | "B">("A");
+  const slotClipIdRef = useRef<{ A: string | null; B: string | null }>({
+    A: null,
+    B: null,
+  });
+
+  const activeRawVideo = useMemo(
+    () => rawVideos.find((v) => v.id === activeRawPreviewId) ?? null,
+    [rawVideos, activeRawPreviewId]
+  );
+
+  const totalDuration = useMemo(() => {
+    if (previewMode === "raw" && activeRawVideo) {
+      return activeRawVideo.duration;
+    }
+    return getTimelineTotalDuration(masterAudio, audioClips, timelineClips);
+  }, [previewMode, activeRawVideo, masterAudio, timelineClips, audioClips]);
+
+  const activeClipIndex = useMemo(() => {
+    if (previewMode !== "timeline" || timelineClips.length === 0) return -1;
+    const idx = timelineClips.findIndex(
+      (c) => currentTime >= c.timelineStart && currentTime < c.timelineEnd
+    );
+    return idx !== -1 ? idx : timelineClips.length - 1;
+  }, [previewMode, timelineClips, currentTime]);
+
+  const activeClip = activeClipIndex >= 0 ? timelineClips[activeClipIndex] : null;
+  const nextClip =
+    activeClipIndex >= 0 && activeClipIndex + 1 < timelineClips.length
+      ? timelineClips[activeClipIndex + 1]
+      : null;
+
+  const rawVideoSrc = useMemo(() => {
+    if (previewMode === "raw" && activeRawVideo) {
+      return convertFileSrc(activeRawVideo.path);
+    }
+    return "";
+  }, [previewMode, activeRawVideo]);
+
+  const fadeAlpha = useMemo(() => {
+    if (
+      previewMode !== "timeline" ||
+      transitionMode !== "fade" ||
+      !activeClip ||
+      !nextClip
+    ) {
+      return 0;
+    }
+    const remaining = activeClip.timelineEnd - currentTime;
+    const fadeWindow = 0.16;
+    if (remaining >= 0 && remaining < fadeWindow) {
+      return Math.min(1, Math.max(0, (fadeWindow - remaining) / fadeWindow));
+    }
+    return 0;
+  }, [previewMode, transitionMode, activeClip, nextClip, currentTime]);
+
+  useEffect(() => {
+    const pool = audioPoolRef.current;
+    const validIds = new Set(audioClips.map((c) => c.id));
+    for (const [id, handle] of pool.entries()) {
+      if (!validIds.has(id)) {
+        handle.el.pause();
+        handle.el.src = "";
+        pool.delete(id);
+      }
+    }
+
+    for (const clip of audioClips) {
+      const existing = pool.get(clip.id);
+      if (!existing || existing.path !== clip.path) {
+        if (existing) {
+          existing.el.pause();
+        }
+        const el = new Audio(convertFileSrc(clip.path));
+        el.preload = "auto";
+        el.crossOrigin = "anonymous";
+        let gainNode: GainNode | undefined;
+        try {
+          if (!audioCtxRef.current) {
+            const AudioCtx =
+              window.AudioContext ||
+              (window as unknown as { webkitAudioContext: typeof AudioContext })
+                .webkitAudioContext;
+            if (AudioCtx) {
+              audioCtxRef.current = new AudioCtx();
+            }
+          }
+          if (audioCtxRef.current) {
+            const srcNode = audioCtxRef.current.createMediaElementSource(el);
+            gainNode = audioCtxRef.current.createGain();
+            srcNode.connect(gainNode);
+            gainNode.connect(audioCtxRef.current.destination);
+          }
+        } catch {
+        }
+        pool.set(clip.id, { el, path: clip.path, gainNode });
+      }
+    }
+  }, [audioClips]);
+
+  useEffect(() => {
+    return () => {
+      for (const handle of audioPoolRef.current.values()) {
+        handle.el.pause();
+        handle.el.src = "";
+      }
+      audioPoolRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (previewMode !== "timeline") {
+      for (const handle of audioPoolRef.current.values()) {
+        handle.el.pause();
+      }
+      return;
+    }
+
+    if (isPlaying && audioCtxRef.current?.state === "suspended") {
+      void audioCtxRef.current.resume().catch(() => {});
+    }
+
+    const activeMaster = audioClips.find(
+      (m) =>
+        m.track === "master" &&
+        !m.muted &&
+        !masterTrackMuted &&
+        m.volume * masterTrackVolume > 0.05 &&
+        currentTime >= m.timelineStart &&
+        currentTime < m.timelineEnd
+    );
+    let bgmDuckFactor = 1;
+    if (activeMaster) {
+      const peaks = activeMaster.waveformPeaks;
+      if (peaks && peaks.length > 0 && activeMaster.maxDuration > 0) {
+        const relSec = Math.max(
+          0,
+          activeMaster.sourceStart + (currentTime - activeMaster.timelineStart)
+        );
+        const idx = Math.min(
+          peaks.length - 1,
+          Math.floor((relSec / activeMaster.maxDuration) * peaks.length)
+        );
+        const localMax = Math.max(
+          peaks[Math.max(0, idx - 1)] ?? 0,
+          peaks[idx] ?? 0,
+          peaks[Math.min(peaks.length - 1, idx + 1)] ?? 0
+        );
+        if (localMax > 0.07) {
+          bgmDuckFactor = 0.36;
+        }
+      } else {
+        bgmDuckFactor = 0.36;
+      }
+    }
+
+    const pool = audioPoolRef.current;
+    for (const clip of audioClips) {
+      const handle = pool.get(clip.id);
+      if (!handle) continue;
+
+      const trackVol =
+        clip.track === "bgm"
+          ? bgmTrackVolume
+          : clip.track === "sfx"
+            ? sfxTrackVolume
+            : masterTrackVolume;
+      const trackMuted =
+        clip.track === "bgm"
+          ? bgmTrackMuted
+          : clip.track === "sfx"
+            ? sfxTrackMuted
+            : masterTrackMuted;
+
+      const relPos = Math.max(0, currentTime - clip.timelineStart);
+      const remPos = Math.max(0, clip.timelineEnd - currentTime);
+      let fadeMult = 1;
+      const fi = clip.fadeIn ?? 0;
+      const fo = clip.fadeOut ?? 0;
+      if (fi > 0.02 && relPos < fi) {
+        fadeMult *= Math.max(0, Math.min(1, relPos / fi));
+      }
+      if (fo > 0.02 && remPos < fo) {
+        fadeMult *= Math.max(0, Math.min(1, remPos / fo));
+      }
+      const duckMult = clip.track === "bgm" ? bgmDuckFactor : 1;
+
+      const effectiveVol =
+        clip.muted || trackMuted
+          ? 0
+          : Math.max(0, Math.min(2, clip.volume * trackVol * fadeMult * duckMult));
+
+      if (handle.gainNode) {
+        if (audioCtxRef.current && isPlaying) {
+          handle.gainNode.gain.setTargetAtTime(
+            effectiveVol,
+            audioCtxRef.current.currentTime,
+            0.05
+          );
+        } else {
+          handle.gainNode.gain.value = effectiveVol;
+        }
+        handle.el.volume = 1;
+      } else {
+        handle.el.volume = Math.min(1, effectiveVol);
+      }
+
+      const inRange =
+        currentTime >= clip.timelineStart && currentTime < clip.timelineEnd;
+
+      if (!inRange || effectiveVol <= 0.001) {
+        if (!handle.el.paused) {
+          handle.el.pause();
+        }
+        if (handle.el.readyState >= 1 && !handle.el.seeking && Math.abs(handle.el.currentTime - clip.sourceStart) > 0.03) {
+          handle.el.currentTime = clip.sourceStart;
+        }
+        continue;
+      }
+
+      const targetOffset =
+        clip.sourceStart + Math.max(0, currentTime - clip.timelineStart);
+      const drift = Math.abs(handle.el.currentTime - targetOffset);
+      const maxDrift = isPlaying ? (clip.track === "sfx" ? 0.08 : 0.28) : 0.05;
+      if (handle.el.readyState >= 1 && !handle.el.seeking && (handle.el.ended || drift > maxDrift)) {
+        handle.el.currentTime = targetOffset;
+      }
+
+      if (isPlaying && handle.el.paused) {
+        void handle.el.play().catch(() => {});
+      } else if (!isPlaying && !handle.el.paused) {
+        handle.el.pause();
+      }
+    }
+  }, [
+    audioClips,
+    currentTime,
+    isPlaying,
+    previewMode,
+    masterTrackVolume,
+    masterTrackMuted,
+    bgmTrackVolume,
+    bgmTrackMuted,
+    sfxTrackVolume,
+    sfxTrackMuted,
+  ]);
+
+  useEffect(() => {
+    if (previewMode !== "timeline" || !activeClip) return;
+
+    const vidA = videoARef.current;
+    const vidB = videoBRef.current;
+    if (!vidA || !vidB) return;
+
+    let currentSlot = activeSlot;
+    if (slotClipIdRef.current[currentSlot] !== activeClip.id) {
+      const otherSlot = currentSlot === "A" ? "B" : "A";
+      if (slotClipIdRef.current[otherSlot] === activeClip.id) {
+        currentSlot = otherSlot;
+        setActiveSlot(otherSlot);
+      } else {
+        const targetEl = currentSlot === "A" ? vidA : vidB;
+        const srcUrl = convertFileSrc(activeClip.sourcePath);
+        if (targetEl.getAttribute("data-src") !== activeClip.sourcePath) {
+          targetEl.setAttribute("data-src", activeClip.sourcePath);
+          targetEl.src = srcUrl;
+          targetEl.load();
+        }
+        slotClipIdRef.current[currentSlot] = activeClip.id;
+      }
+    }
+
+    const activeEl = currentSlot === "A" ? vidA : vidB;
+    const standbyEl = currentSlot === "A" ? vidB : vidA;
+    const standbySlot = currentSlot === "A" ? "B" : "A";
+
+    const activeSpeed = activeClip.speed ?? 1;
+    if (Math.abs(activeEl.playbackRate - activeSpeed) > 0.01) {
+      activeEl.playbackRate = activeSpeed;
+    }
+    const clipMuted = activeClip.muted ?? true;
+    activeEl.muted = clipMuted;
+    if (!clipMuted) {
+      activeEl.volume = Math.min(1, activeClip.volume ?? 1);
+    }
+
+    const targetOffset =
+      activeClip.sourceStart +
+      Math.max(0, currentTime - activeClip.timelineStart) * activeSpeed;
+    const threshold = isPlaying ? 0.28 : 0.04;
+    if (
+      activeEl.readyState >= 1 &&
+      !activeEl.seeking &&
+      Math.abs(activeEl.currentTime - targetOffset) > threshold
+    ) {
+      activeEl.currentTime = targetOffset;
+    }
+
+    if (nextClip) {
+      const nextSpeed = nextClip.speed ?? 1;
+      if (Math.abs(standbyEl.playbackRate - nextSpeed) > 0.01) {
+        standbyEl.playbackRate = nextSpeed;
+      }
+      standbyEl.muted = true;
+    }
+
+    if (nextClip && slotClipIdRef.current[standbySlot] !== nextClip.id) {
+      const nextSrc = convertFileSrc(nextClip.sourcePath);
+      if (standbyEl.getAttribute("data-src") !== nextClip.sourcePath) {
+        standbyEl.setAttribute("data-src", nextClip.sourcePath);
+        standbyEl.src = nextSrc;
+        standbyEl.load();
+      }
+      slotClipIdRef.current[standbySlot] = nextClip.id;
+      const seekStandby = () => {
+        if (Math.abs(standbyEl.currentTime - nextClip.sourceStart) > 0.05) {
+          standbyEl.currentTime = nextClip.sourceStart;
+        }
+      };
+      if (standbyEl.readyState >= 1) {
+        seekStandby();
+      } else {
+        standbyEl.onloadedmetadata = () => seekStandby();
+      }
+    } else if (nextClip && standbyEl.readyState >= 1 && !isPlaying) {
+      if (Math.abs(standbyEl.currentTime - nextClip.sourceStart) > 0.05) {
+        standbyEl.currentTime = nextClip.sourceStart;
+      }
+    }
+  }, [activeClip, nextClip, currentTime, previewMode, isPlaying, activeSlot]);
+
+  useEffect(() => {
+    const vidA = videoARef.current;
+    const vidB = videoBRef.current;
+
+    if (previewMode === "raw") {
+      if (vidA && rawVideoSrc && !isPlaying) {
+        if (Math.abs(vidA.currentTime - currentTime) > 0.05) {
+          vidA.currentTime = currentTime;
+        }
+      }
+      if (isPlaying && vidA && rawVideoSrc) {
+        void vidA.play().catch(() => {});
+      } else {
+        vidA?.pause();
+      }
+      vidB?.pause();
+      return;
+    }
+
+    const activeEl = activeSlot === "A" ? vidA : vidB;
+    const standbyEl = activeSlot === "A" ? vidB : vidA;
+
+    if (isPlaying) {
+      if (activeEl && activeClip) {
+        void activeEl.play().catch(() => {});
+      }
+      if (standbyEl && nextClip && transitionMode === "fade" && fadeAlpha > 0) {
+        void standbyEl.play().catch(() => {});
+      } else {
+        standbyEl?.pause();
+      }
+    } else {
+      vidA?.pause();
+      vidB?.pause();
+    }
+  }, [
+    isPlaying,
+    previewMode,
+    activeSlot,
+    activeClip,
+    nextClip,
+    rawVideoSrc,
+    transitionMode,
+    fadeAlpha,
+  ]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+
+    let rafId = 0;
+    lastFrameRef.current = performance.now();
+
+    const tick = (now: number) => {
+      const dt = (now - lastFrameRef.current) / 1000;
+      lastFrameRef.current = now;
+
+      const state = useEditorStore.getState();
+      let nextTime = state.currentTime + dt;
+
+      if (state.previewMode === "raw" && videoARef.current && !videoARef.current.paused) {
+        nextTime = videoARef.current.currentTime;
+      }
+
+      if (totalDuration > 0 && nextTime >= totalDuration) {
+        state.setCurrentTime(totalDuration);
+        state.setIsPlaying(false);
+        return;
+      }
+
+      state.setCurrentTime(nextTime);
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, totalDuration]);
+
+  const handleSeek = (val: number) => {
+    const clamped = Math.max(0, Math.min(totalDuration, val));
+    setCurrentTime(clamped);
+    if (previewMode === "raw" && videoARef.current) {
+      videoARef.current.currentTime = clamped;
+    }
+  };
+
+  const mediaFitClass =
+    scaleMode === "crop" ? "object-cover object-center" : "object-contain";
+
+  const activeOpacityA =
+    previewMode === "raw"
+      ? 1
+      : activeSlot === "A"
+      ? 1 - fadeAlpha
+      : fadeAlpha;
+  const activeOpacityB =
+    previewMode === "raw"
+      ? 0
+      : activeSlot === "B"
+      ? 1 - fadeAlpha
+      : fadeAlpha;
+
+  const handleTextOverlayDrag = (
+    e: React.MouseEvent,
+    tc: TextOverlayClip
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedTextClipId(tc.id);
+    if (lockedTracks.text) return;
+    pushUndoSnapshot();
+    const frame = canvasFrameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+
+    let rafId = 0;
+    let scheduled = false;
+    let latestEvt: MouseEvent | null = null;
+
+    const onMove = (moveEvt: MouseEvent) => {
+      latestEvt = moveEvt;
+      if (!scheduled) {
+        scheduled = true;
+        rafId = requestAnimationFrame(() => {
+          scheduled = false;
+          if (!latestEvt) return;
+          const xPct = Math.max(8, Math.min(92, ((latestEvt.clientX - rect.left) / rect.width) * 100));
+          const yPct = Math.max(8, Math.min(92, ((latestEvt.clientY - rect.top) / rect.height) * 100));
+          updateTextClip(
+            tc.id,
+            { xPct: Math.round(xPct * 10) / 10, yPct: Math.round(yPct * 10) / 10 },
+            false
+          );
+        });
+      }
+    };
+    const onUp = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const handleVisualOverlayDrag = (
+    e: React.MouseEvent,
+    vc: VisualOverlayCue
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedVisualId(vc.id);
+    if (lockedTracks.visual) return;
+    pushUndoSnapshot();
+    const frame = canvasFrameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+
+    let rafId = 0;
+    let scheduled = false;
+    let latestEvt: MouseEvent | null = null;
+
+    const onMove = (moveEvt: MouseEvent) => {
+      latestEvt = moveEvt;
+      if (!scheduled) {
+        scheduled = true;
+        rafId = requestAnimationFrame(() => {
+          scheduled = false;
+          if (!latestEvt) return;
+          const xPct = Math.max(10, Math.min(90, ((latestEvt.clientX - rect.left) / rect.width) * 100));
+          const yPct = Math.max(10, Math.min(85, ((latestEvt.clientY - rect.top) / rect.height) * 100));
+          updateVisualCue(
+            vc.id,
+            { xPct: Math.round(xPct * 10) / 10, yPct: Math.round(yPct * 10) / 10 },
+            false
+          );
+        });
+      }
+    };
+    const onUp = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const activeVisualCues = useMemo(
+    () =>
+      previewMode === "timeline"
+        ? visualCues.filter(
+            (v) =>
+              v.activePath &&
+              currentTime >= v.timelineStart &&
+              currentTime < v.timelineEnd
+          )
+        : [],
+    [previewMode, visualCues, currentTime]
+  );
+
+  const activeTextClips = useMemo(
+    () =>
+      previewMode === "timeline"
+        ? textClips.filter(
+            (t) => currentTime >= t.timelineStart && currentTime <= t.timelineEnd
+          )
+        : [],
+    [previewMode, textClips, currentTime]
+  );
+
+  const activeSubtitleCue = useMemo(
+    () =>
+      previewMode === "timeline"
+        ? subtitleCues.find(
+            (c) => currentTime >= c.timelineStart && currentTime <= c.timelineEnd
+          ) ?? null
+        : null,
+    [previewMode, subtitleCues, currentTime]
+  );
+
+  const clipForSlotA =
+    previewMode === "timeline"
+      ? activeSlot === "A"
+        ? activeClip
+        : nextClip
+      : null;
+  const clipForSlotB =
+    previewMode === "timeline"
+      ? activeSlot === "B"
+        ? activeClip
+        : nextClip
+      : null;
+
+  return (
+    <section className="flex h-full flex-col bg-[#121214] overflow-hidden">
+      <div className="flex items-center justify-between gap-2 border-b border-[#26262b] bg-[#161618] px-3 py-1.5 shrink-0 min-w-0">
+        <div className="flex items-center gap-1.5 text-xs min-w-0 flex-1 overflow-hidden">
+          {previewMode === "raw" && activeRawVideo ? (
+            <>
+              <span
+                title={activeRawVideo.name}
+                className="truncate max-w-[190px] rounded bg-[#242429] border border-[#32323a] px-2 py-0.5 text-[10px] font-medium text-amber-300"
+              >
+                Raw: {activeRawVideo.name}
+              </span>
+              <button
+                onClick={setPreviewTimeline}
+                className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium text-[#8dbec7] hover:bg-[#242429] transition"
+              >
+                ← Timeline 9:16
+              </button>
+            </>
+          ) : (
+            <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
+              <span className="shrink-0 whitespace-nowrap text-[11px] text-zinc-300 font-medium">
+                Player 9:16
+              </span>
+              {activeClip && previewMode === "timeline" && (
+                <div className="flex items-center gap-1 min-w-0 overflow-hidden">
+                  <span
+                    title={`${activeClip.role} • ${activeClip.label}`}
+                    className={`truncate max-w-[140px] rounded px-1.5 py-0.5 text-[10px] font-semibold tracking-wide ${
+                      activeClip.role === "HOOK"
+                        ? "bg-[#2a4046] text-[#a7cfd6] border border-[#3e616b]"
+                        : activeClip.role === "OUTRO"
+                        ? "bg-[#342c44] text-[#c4b5df] border border-[#4c3f63]"
+                        : "bg-[#2b394d] text-[#b4cae3] border border-[#3f526e]"
+                    }`}
+                  >
+                    {activeClip.role} • {activeClip.label}
+                  </span>
+                  <span className="shrink-0 rounded bg-[#222227] border border-[#2f2f36] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                    {activeClip.duration.toFixed(1)}s
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-0.5 rounded-md border border-[#2c2c32] bg-[#1e1e22] p-0.5">
+            <button
+              onClick={() => setTransitionMode("fade")}
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                transitionMode === "fade"
+                  ? "bg-[#2c2c34] text-[#8dbec7]"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Fade
+            </button>
+            <button
+              onClick={() => setTransitionMode("cut")}
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                transitionMode === "cut"
+                  ? "bg-[#2c2c34] text-[#8dbec7]"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Cut
+            </button>
+          </div>
+
+          <div className="flex items-center gap-0.5 rounded-md border border-[#2c2c32] bg-[#1e1e22] p-0.5">
+            <button
+              onClick={() => setExportFps(30)}
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                exportFps === 30
+                  ? "bg-[#2c2c34] text-[#8dbec7]"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              30fps
+            </button>
+            <button
+              onClick={() => setExportFps(60)}
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                exportFps === 60
+                  ? "bg-[#2c2c34] text-[#8dbec7]"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              60fps
+            </button>
+          </div>
+
+          <div className="flex items-center gap-0.5 rounded-md border border-[#2c2c32] bg-[#1e1e22] p-0.5">
+            <button
+              onClick={() => setScaleMode("crop")}
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                scaleMode === "crop"
+                  ? "bg-[#2c2c34] text-[#8dbec7]"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Crop className="h-2.5 w-2.5" />
+              Crop
+            </button>
+            <button
+              onClick={() => setScaleMode("fit")}
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                scaleMode === "fit"
+                  ? "bg-[#2c2c34] text-[#8dbec7]"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Maximize2 className="h-2.5 w-2.5" />
+              Fit
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 rounded-md border border-[#2c2c32] bg-[#1e1e22] px-1.5 py-0.5">
+            <Smartphone
+              className={`h-2.5 w-2.5 shrink-0 ${
+                safeZoneMode !== "none" ? "text-[#8dbec7]" : "text-zinc-500"
+              }`}
+            />
+            <select
+              value={safeZoneMode}
+              onChange={(e) => setSafeZoneMode(e.target.value as SafeZoneMode)}
+              title="Safe-Zone Overlay TikTok / Reels / Shorts (tidak ikut di-render saat export)"
+              className="bg-transparent text-[10px] font-medium text-zinc-200 focus:outline-none cursor-pointer"
+            >
+              <option value="none" className="bg-[#1b1b1e]">
+                Safe: Off
+              </option>
+              <option value="tiktok" className="bg-[#1b1b1e]">
+                TikTok
+              </option>
+              <option value="reels" className="bg-[#1b1b1e]">
+                Reels
+              </option>
+              <option value="shorts" className="bg-[#1b1b1e]">
+                Shorts
+              </option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div
+        onClick={(e) => {
+          if (e.target === e.currentTarget) {
+            clearTimelineSelection();
+          }
+        }}
+        className="relative flex-1 flex items-center justify-center p-4 overflow-hidden"
+      >
+        <div
+          ref={canvasFrameRef}
+          onClick={(e) => {
+            if (
+              e.target === e.currentTarget ||
+              (e.target as HTMLElement).tagName === "VIDEO"
+            ) {
+              clearTimelineSelection();
+            }
+          }}
+          className="relative h-full max-h-[430px] aspect-[9/16] rounded-lg border border-[#2c2c32] bg-black overflow-hidden flex items-center justify-center"
+        >
+          {(previewMode === "raw" && rawVideoSrc) ||
+          (previewMode === "timeline" && activeClip) ? (
+            <>
+              <video
+                ref={videoARef}
+                src={previewMode === "raw" ? rawVideoSrc : undefined}
+                muted={previewMode === "timeline" ? (clipForSlotA?.muted ?? true) : false}
+                playsInline
+                preload="auto"
+                style={getClipCssStyle(clipForSlotA, activeOpacityA)}
+                className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
+              />
+              <video
+                ref={videoBRef}
+                muted
+                playsInline
+                preload="auto"
+                style={getClipCssStyle(clipForSlotB, activeOpacityB)}
+                className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
+              />
+            </>
+          ) : (
+            <div className="flex max-h-full flex-col items-center justify-center px-3 py-2 text-center gap-2 overflow-hidden">
+              <div
+                className={`flex shrink-0 items-center justify-center rounded-lg bg-[#1b1b1e] border border-[#2c2c32] text-[#7cb0ba] ${
+                  canvasHeight < 240
+                    ? "h-7 w-7"
+                    : canvasHeight < 330
+                      ? "h-9 w-9"
+                      : "h-11 w-11"
+                }`}
+              >
+                <Scissors className={canvasHeight < 240 ? "h-3.5 w-3.5" : "h-5 w-5"} />
+              </div>
+              <div
+                className={`font-medium text-zinc-300 leading-snug ${
+                  canvasHeight < 260 ? "text-[10px]" : "text-xs"
+                }`}
+              >
+                Kanvas Vertikal 9:16 Siap
+              </div>
+              {canvasHeight >= 235 && (
+                <p
+                  className={`text-zinc-500 leading-relaxed ${
+                    canvasHeight < 330 ? "text-[9px]" : "text-[11px]"
+                  }`}
+                >
+                  Impor video mentah &amp; Master Audio, lalu tekan{" "}
+                  <span className="text-[#8dbec7] font-medium">Auto-Generate Cut</span>.
+                </p>
+              )}
+            </div>
+          )}
+
+          {activeVisualCues.map((vc) => {
+            const isVisSel = !isPlaying && selectedVisualId === vc.id;
+            const xPct = Math.min(90, Math.max(10, vc.xPct));
+            const yPct = Math.min(85, Math.max(10, vc.yPct));
+            const wPct = Math.min(88, Math.max(16, vc.widthPct));
+            const dur = Math.max(0.2, vc.timelineEnd - vc.timelineStart);
+            const fadeD = Math.min(0.14, Math.max(0.06, dur * 0.25));
+            const elapsed = Math.max(0, currentTime - vc.timelineStart);
+            const rem = Math.max(0, vc.timelineEnd - currentTime);
+            let opacity = 1;
+            let offsetX = 0;
+            let offsetY = 0;
+            if (vc.animMode !== "none") {
+              const alphaIn = Math.min(1, elapsed / fadeD);
+              const alphaOut = Math.min(1, rem / fadeD);
+              opacity = Math.max(0, Math.min(alphaIn, alphaOut));
+              if (vc.animMode === "pop" && elapsed < 0.18) {
+                const p = 1 - elapsed / 0.18;
+                offsetY = 32 * p * p * previewScale;
+              } else if (vc.animMode === "slide" && elapsed < 0.22) {
+                const p = 1 - elapsed / 0.22;
+                offsetX = 150 * p * p * previewScale;
+              }
+            }
+            return (
+              <img
+                key={vc.id}
+                src={convertFileSrc(vc.activePath)}
+                alt={vc.keyword}
+                draggable={false}
+                onMouseDown={(e) => handleVisualOverlayDrag(e, vc)}
+                style={{
+                  left: `${xPct}%`,
+                  top: `${yPct}%`,
+                  width: `${wPct}%`,
+                  maxHeight: "50%",
+                  opacity,
+                  transform: `translate(calc(-50% + ${offsetX.toFixed(1)}px), calc(-50% + ${offsetY.toFixed(1)}px))`,
+                  objectFit: "contain",
+                }}
+                className={`absolute z-10 cursor-move select-none ${
+                  isVisSel ? "outline outline-1 outline-dashed outline-white/45" : ""
+                }`}
+              />
+            );
+          })}
+
+          {activeTextClips.map((tc) => {
+            const isSel = !isPlaying && selectedTextClipId === tc.id;
+            const textOutlineW = Math.max(0.4, 4 * previewScale);
+            const textShadowPx = Math.max(0.4, 2 * previewScale);
+            const pillPad = Math.max(1.5, 14 * previewScale);
+            const xPct = Math.min(95, Math.max(5, tc.xPct));
+            const yPct = Math.min(95, Math.max(5, tc.yPct));
+            const clampedFontPx = Math.min(96, Math.max(20, Math.round(tc.fontSize))) * previewScale;
+            const txtShadowStyle =
+              tc.bgStyle === "outline"
+                ? `${-textOutlineW}px ${-textOutlineW}px 0 #000, ${textOutlineW}px ${-textOutlineW}px 0 #000, ${-textOutlineW}px ${textOutlineW}px 0 #000, ${textOutlineW}px ${textOutlineW}px 0 #000, 0 ${-textOutlineW}px 0 #000, 0 ${textOutlineW}px 0 #000, ${-textOutlineW}px 0 0 #000, ${textOutlineW}px 0 0 #000`
+                : tc.bgStyle === "pill"
+                ? undefined
+                : `${textShadowPx}px ${textShadowPx}px 0 rgba(0,0,0,0.7)`;
+            return (
+              <div
+                key={tc.id}
+                onMouseDown={(e) => handleTextOverlayDrag(e, tc)}
+                style={{
+                  left: `${xPct}%`,
+                  top: `${yPct}%`,
+                  transform: "translate(-50%, -50%)",
+                  fontFamily: "Arial, sans-serif",
+                  fontSize: `${Math.max(5, clampedFontPx)}px`,
+                  fontWeight: 700,
+                  lineHeight: 1.15,
+                  color: tc.color || "#ffffff",
+                  backgroundColor:
+                    tc.bgStyle === "pill" ? "rgba(0,0,0,0.65)" : undefined,
+                  padding: tc.bgStyle === "pill" ? `${pillPad.toFixed(2)}px` : undefined,
+                  textShadow: txtShadowStyle,
+                }}
+                className={`absolute z-15 cursor-move select-none text-center max-w-[90%] whitespace-pre-wrap break-words ${
+                  isSel ? "outline outline-1 outline-dashed outline-white/40" : ""
+                }`}
+              >
+                {tc.text}
+              </div>
+            );
+          })}
+
+          {activeSubtitleCue && (() => {
+            const isSubSel = !isPlaying && selectedSubtitleId === activeSubtitleCue.id;
+            const colorMap: Record<string, string> = {
+              yellow: "#ffe500",
+              white: "#ffffff",
+              cyan: "#00ffff",
+              green: "#00ff00",
+            };
+            const activeColor =
+              colorMap[subtitleStyle.color.toLowerCase()] ?? subtitleStyle.color;
+            const safeFont = Math.min(48, Math.max(8, subtitleStyle.fontSize));
+            const previewFontPx = safeFont * 4.5 * previewScale;
+            const safeOutline = Math.min(12, Math.max(0, subtitleStyle.outline));
+            const outlinePx =
+              subtitleStyle.bgStyle === "shadow"
+                ? Math.max(6 * previewScale, safeOutline * 5.0 * previewScale)
+                : safeOutline * 5.0 * previewScale;
+            const boxPadY = 6 * previewScale;
+            const boxPadX = 14 * previewScale;
+            const shPx = 3 * previewScale;
+            const outlineShadow =
+              outlinePx > 0
+                ? `${-outlinePx}px ${-outlinePx}px 0 #000, ${outlinePx}px ${-outlinePx}px 0 #000, ${-outlinePx}px ${outlinePx}px 0 #000, ${outlinePx}px ${outlinePx}px 0 #000, 0 ${-outlinePx}px 0 #000, 0 ${outlinePx}px 0 #000, ${-outlinePx}px 0 0 #000, ${outlinePx}px 0 0 #000`
+                : "";
+            const textShadow =
+              subtitleStyle.bgStyle === "outline"
+                ? outlineShadow || undefined
+                : subtitleStyle.bgStyle === "shadow"
+                ? [
+                    outlineShadow,
+                    `${shPx}px ${shPx}px 0 rgba(0,0,0,0.65)`,
+                  ]
+                    .filter(Boolean)
+                    .join(", ")
+                : undefined;
+
+            const words = activeSubtitleCue.words ?? [];
+            let singleWord = activeSubtitleCue.text;
+            if (subtitleStyle.animMode === "single" && words.length > 0) {
+              const hit =
+                words.find(
+                  (w) => currentTime >= w.start && currentTime <= w.end
+                ) ??
+                words.find((w) => currentTime < w.start) ??
+                words[words.length - 1];
+              singleWord = hit?.word ?? activeSubtitleCue.text;
+            }
+
+            const yPctClamped = Math.min(92, Math.max(10, subtitleStyle.yPct));
+
+            return (
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedSubtitleId(activeSubtitleCue.id);
+                }}
+                style={{
+                  left: "50%",
+                  top: `${yPctClamped}%`,
+                  transform: "translate(-50%, -50%)",
+                  fontFamily: subtitleStyle.fontFamily,
+                  fontSize: `${Math.max(5, previewFontPx)}px`,
+                  fontWeight: subtitleStyle.bold ? 700 : 400,
+                  lineHeight: 1.15,
+                  textShadow,
+                  backgroundColor:
+                    subtitleStyle.bgStyle === "box" ? "rgba(0,0,0,0.67)" : undefined,
+                  padding:
+                    subtitleStyle.bgStyle === "box"
+                      ? `${boxPadY.toFixed(2)}px ${boxPadX.toFixed(2)}px`
+                      : undefined,
+                }}
+                className={`absolute z-15 cursor-pointer select-none text-center max-w-[92%] break-words ${
+                  isSubSel ? "outline outline-1 outline-dashed outline-white/35" : ""
+                }`}
+              >
+                {subtitleStyle.animMode === "karaoke" && words.length > 0 ? (
+                  <>
+                    {words.map((w, wi) => {
+                      const isWordActive =
+                        currentTime >= w.start && currentTime <= w.end;
+                      return (
+                        <React.Fragment key={`${activeSubtitleCue.id}-${wi}`}>
+                          {wi > 0 ? " " : ""}
+                          <span
+                            style={{
+                              color: isWordActive ? activeColor : "#ffffff",
+                            }}
+                          >
+                            {w.word}
+                          </span>
+                        </React.Fragment>
+                      );
+                    })}
+                  </>
+                ) : subtitleStyle.animMode === "single" ? (
+                  <span style={{ color: activeColor }}>{singleWord}</span>
+                ) : (
+                  <span style={{ color: activeColor }}>
+                    {activeSubtitleCue.text}
+                  </span>
+                )}
+              </div>
+            );
+          })()}
+
+          {safeZoneMode !== "none" && (() => {
+            const cfg = SAFE_ZONE_CONFIG[safeZoneMode];
+            return (
+              <div className="pointer-events-none absolute inset-0 z-10 select-none">
+                <div
+                  style={{ height: `${cfg.topPct}%` }}
+                  className="absolute top-0 left-0 right-0 bg-rose-900/15 border-b border-dashed border-rose-300/35 flex items-end justify-center pb-1"
+                >
+                  <span className="text-[8px] font-medium tracking-wide uppercase text-rose-200/75">
+                    Header / Tab {cfg.label.split(" ")[0]}
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    top: `${cfg.topPct}%`,
+                    bottom: `${cfg.bottomPct}%`,
+                    right: 0,
+                    width: `${cfg.rightPct}%`,
+                  }}
+                  className="absolute bg-rose-900/15 border-l border-dashed border-rose-300/35 flex flex-col items-center justify-end gap-1.5 pb-2"
+                >
+                  <span className="h-4 w-4 rounded-full border border-white/35 bg-black/25" />
+                  <span className="h-3.5 w-3.5 rounded-full border border-white/35 bg-black/25" />
+                  <span className="h-3.5 w-3.5 rounded-full border border-white/35 bg-black/25" />
+                  <span className="h-3.5 w-3.5 rounded-full border border-white/35 bg-black/25" />
+                </div>
+
+                <div
+                  style={{ height: `${cfg.bottomPct}%` }}
+                  className="absolute bottom-0 left-0 right-0 bg-rose-900/15 border-t border-dashed border-rose-300/35 flex flex-col justify-end p-2 gap-1"
+                >
+                  <div className="h-1.5 w-20 rounded bg-white/20" />
+                  <div className="h-1.5 w-32 rounded bg-white/15" />
+                  <span className="text-[8px] font-medium uppercase tracking-wide text-rose-200/75">
+                    Area Caption &amp; Audio
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    top: `${cfg.topPct}%`,
+                    bottom: `${cfg.bottomPct}%`,
+                    left: "3%",
+                    right: `${cfg.rightPct}%`,
+                  }}
+                  className="absolute border border-dashed border-zinc-300/45 flex items-start justify-start p-1"
+                >
+                  <span className="rounded bg-black/55 px-1 py-0.5 text-[8px] font-semibold text-zinc-200">
+                    SAFE AREA • {cfg.label}
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
+
+        </div>
+      </div>
+
+      <div className="flex items-center gap-3 border-t border-[#26262b] bg-[#161618] px-4 py-2 shrink-0">
+        <button
+          onClick={() => setIsPlaying(!isPlaying)}
+          disabled={totalDuration <= 0}
+          title="Play / Pause (Spasi)"
+          className="flex h-7 w-7 items-center justify-center rounded-md bg-[#242429] border border-[#32323a] text-zinc-100 hover:bg-[#2e2e36] disabled:opacity-40 transition"
+        >
+          {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 ml-0.5" />}
+        </button>
+
+        <button
+          onClick={() => {
+            setIsPlaying(false);
+            handleSeek(0);
+          }}
+          disabled={totalDuration <= 0}
+          title="Ulang ke awal"
+          className="rounded p-1.5 text-zinc-400 hover:text-white disabled:opacity-40"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+        </button>
+
+        <span className="font-mono text-xs text-zinc-300 shrink-0 w-28">
+          <span className="text-[#8dbec7]">{formatTimecode(currentTime)}</span> /{" "}
+          {formatTimecode(totalDuration)}
+        </span>
+
+        <input
+          type="range"
+          min={0}
+          max={totalDuration || 1}
+          step={0.05}
+          value={Math.min(currentTime, totalDuration || 1)}
+          onChange={(e) => handleSeek(parseFloat(e.target.value))}
+          disabled={totalDuration <= 0}
+          className="flex-1 accent-[#5a9ca8] cursor-pointer"
+        />
+      </div>
+    </section>
+  );
+};

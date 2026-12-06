@@ -1,0 +1,2508 @@
+use crate::env_manager::{
+    create_cancel_token, create_tokio_command, ensure_ollama_daemon_running, get_ffmpeg_and_ffprobe,
+    get_storage_root, is_ollama_api_online, resolve_ollama_binary, AppState, CancelToken,
+    OLLAMA_BASE_URL,
+};
+use crate::ollama_manager::{
+    build_openai_http_client, call_openai_chat_completion, encode_image_data_url,
+    is_openai_provider, list_installed_models, normalize_openai_base_url, unload_model,
+    OpenAiProviderConfig,
+};
+use crate::subtitle_engine::SubtitleCue;
+use crate::video_engine::extract_audio_waveform_and_beats;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, State};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualCandidate {
+    pub id: String,
+    pub title: String,
+    pub image_url: String,
+    pub local_path: String,
+    pub source_name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualOverlayCue {
+    pub id: String,
+    pub keyword: String,
+    pub query: String,
+    pub timeline_start: f64,
+    pub timeline_end: f64,
+    pub x_pct: f64,
+    pub y_pct: f64,
+    pub width_pct: f64,
+    pub anim_mode: String,
+    pub sfx_type: String,
+    pub sfx_clip_id: Option<String>,
+    pub active_path: String,
+    pub candidates: Vec<VisualCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SfxPackItem {
+    pub sfx_type: String,
+    pub label: String,
+    pub path: String,
+    pub duration: f64,
+    pub waveform_peaks: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedSfxClip {
+    pub id: String,
+    pub track: String,
+    pub name: String,
+    pub path: String,
+    pub source_start: f64,
+    pub duration: f64,
+    pub max_duration: f64,
+    pub timeline_start: f64,
+    pub timeline_end: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub waveform_peaks: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualSceneContextInput {
+    pub timeline_start: f64,
+    pub timeline_end: f64,
+    pub label: Option<String>,
+    pub action_description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateVisualSfxRequest {
+    pub cues: Vec<SubtitleCue>,
+    pub director_model: Option<String>,
+    pub vision_model: Option<String>,
+    pub director_rules: Option<String>,
+    pub max_duration: Option<f64>,
+    pub video_clips: Option<Vec<VisualSceneContextInput>>,
+    #[serde(default)]
+    pub ai_config: Option<OpenAiProviderConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateVisualSfxResponse {
+    pub visual_cues: Vec<VisualOverlayCue>,
+    pub sfx_clips: Vec<GeneratedSfxClip>,
+    pub model_used: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualSfxProgressEvent {
+    pub pct: u32,
+    pub message: String,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct KeywordPlanItem {
+    cue_index: usize,
+    keyword: String,
+    context_sentence: String,
+    search_query: String,
+    fallback_query: Option<String>,
+    category: String,
+    sfx_type: String,
+    duration: f64,
+    importance: f64,
+}
+
+#[derive(Debug, Clone)]
+struct ExtractionPlanResult {
+    topic: String,
+    items: Vec<KeywordPlanItem>,
+}
+
+#[derive(Debug, Clone)]
+struct MatchedVisualPlan {
+    keyword: String,
+    context_sentence: String,
+    search_query: String,
+    fallback_query: Option<String>,
+    category: String,
+    sfx_type: String,
+    timeline_start: f64,
+    spoken_end: f64,
+    importance: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteImageHit {
+    title: String,
+    url: String,
+    source_name: String,
+    width: u32,
+    height: u32,
+    score: i32,
+}
+
+fn emit_visual_progress(
+    app: &AppHandle,
+    pct: u32,
+    message: &str,
+    done: bool,
+    error: Option<String>,
+) {
+    let _ = app.emit(
+        "visual-sfx-progress",
+        VisualSfxProgressEvent {
+            pct,
+            message: message.to_string(),
+            done,
+            error,
+        },
+    );
+}
+
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn build_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| format!("Gagal membuat HTTP client: {e}"))
+}
+
+fn read_pcm_wav_duration(path: &Path, fallback: f64) -> f64 {
+    if let Ok(meta) = fs::metadata(path) {
+        let len = meta.len();
+        if len > 44 {
+            let secs = (len - 44) as f64 / (44100.0 * 2.0 * 2.0);
+            if secs >= 0.08 && secs <= 10.0 {
+                return (secs * 1000.0).round() / 1000.0;
+            }
+        }
+    }
+    fallback
+}
+
+async fn ensure_sfx_pack_internal(
+    ffmpeg_bin: &Path,
+    storage_root: &Path,
+) -> Result<Vec<SfxPackItem>, String> {
+    let sfx_dir = storage_root.join("sfx_pack");
+    fs::create_dir_all(&sfx_dir)
+        .map_err(|e| format!("Gagal membuat folder sfx_pack: {e}"))?;
+
+    let client = build_http_client()?;
+
+    let specs: [(&str, &str, &str, &str, f64, &str); 4] = [
+        (
+            "pop",
+            "Free Pop",
+            "sfx_pop_v2.wav",
+            "https://raw.githubusercontent.com/Calinou/kenney-interface-sounds/master/addons/kenney_interface_sounds/drop_002.wav",
+            0.22,
+            "aevalsrc=0.85*exp(-16*t)*sin(2*PI*(620-320*t/0.22)*t):s=44100:d=0.22,afade=t=in:ss=0:d=0.005,afade=t=out:st=0.14:d=0.08,loudnorm=I=-14:TP=-1.0:LRA=7",
+        ),
+        (
+            "ding",
+            "Free Ding",
+            "sfx_ding_v2.wav",
+            "https://raw.githubusercontent.com/Calinou/kenney-interface-sounds/master/addons/kenney_interface_sounds/confirmation_002.wav",
+            0.48,
+            "aevalsrc=0.75*exp(-5.2*t)*(0.70*sin(2*PI*987.77*t)+0.30*sin(2*PI*1479.98*t)):s=44100:d=0.48,afade=t=in:ss=0:d=0.005,afade=t=out:st=0.30:d=0.18,loudnorm=I=-14:TP=-1.0:LRA=7",
+        ),
+        (
+            "whoosh",
+            "Free Whoosh",
+            "sfx_whoosh_v2.wav",
+            "https://raw.githubusercontent.com/Calinou/kenney-interface-sounds/master/addons/kenney_interface_sounds/maximize_004.wav",
+            0.35,
+            "anoisesrc=color=pink:amplitude=0.85:d=0.35:r=44100,bandpass=f=880:w=700,afade=t=in:ss=0:d=0.08,afade=t=out:st=0.18:d=0.17,loudnorm=I=-14:TP=-1.0:LRA=7",
+        ),
+        (
+            "swing",
+            "Free Swing",
+            "sfx_swing_v2.wav",
+            "https://raw.githubusercontent.com/Calinou/kenney-interface-sounds/master/addons/kenney_interface_sounds/minimize_004.wav",
+            0.32,
+            "anoisesrc=color=white:amplitude=0.78:d=0.32:r=44100,bandpass=f=1200:w=720,afade=t=in:ss=0:d=0.04,afade=t=out:st=0.14:d=0.18,loudnorm=I=-14:TP=-1.0:LRA=7",
+        ),
+    ];
+
+    let mut items = Vec::with_capacity(specs.len());
+    for (sfx_type, label, filename, asset_url, fallback_dur, fallback_filter) in specs {
+        let out_path = sfx_dir.join(filename);
+        if !out_path.exists() {
+            let mut created_from_free_asset = false;
+            if let Ok(resp) = client.get(asset_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if bytes.len() > 256 {
+                            let raw_tmp = sfx_dir.join(format!("raw_{sfx_type}.wav"));
+                            if fs::write(&raw_tmp, &bytes).is_ok() {
+                                let norm_status = create_tokio_command(ffmpeg_bin)
+                                    .args(["-y", "-v", "error", "-i"])
+                                    .arg(&raw_tmp)
+                                    .args([
+                                        "-af",
+                                        "loudnorm=I=-14:TP=-1.0:LRA=7",
+                                        "-ac",
+                                        "2",
+                                        "-ar",
+                                        "44100",
+                                        "-c:a",
+                                        "pcm_s16le",
+                                    ])
+                                    .arg(&out_path)
+                                    .status()
+                                    .await;
+                                let _ = fs::remove_file(&raw_tmp);
+                                if norm_status.map(|s| s.success()).unwrap_or(false)
+                                    && out_path.exists()
+                                {
+                                    created_from_free_asset = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !created_from_free_asset {
+                let status = create_tokio_command(ffmpeg_bin)
+                    .args([
+                        "-y",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        fallback_filter,
+                        "-ac",
+                        "2",
+                        "-ar",
+                        "44100",
+                        "-c:a",
+                        "pcm_s16le",
+                    ])
+                    .arg(&out_path)
+                    .status()
+                    .await
+                    .map_err(|e| format!("Gagal membuat SFX {sfx_type}: {e}"))?;
+                if !status.success() {
+                    return Err(format!("FFmpeg gagal membuat SFX {sfx_type}."));
+                }
+            }
+        }
+        let dur = read_pcm_wav_duration(&out_path, fallback_dur);
+        let (peaks, _) = extract_audio_waveform_and_beats(ffmpeg_bin, &out_path, 48);
+        items.push(SfxPackItem {
+            sfx_type: sfx_type.to_string(),
+            label: label.to_string(),
+            path: out_path.to_string_lossy().to_string(),
+            duration: dur,
+            waveform_peaks: peaks,
+        });
+    }
+
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn get_sfx_pack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<SfxPackItem>, String> {
+    let storage_root = get_storage_root(&app, &state)?;
+    let (ffmpeg_bin, _) = get_ffmpeg_and_ffprobe(&app, &state)?;
+    ensure_sfx_pack_internal(&ffmpeg_bin, &storage_root).await
+}
+
+fn strip_thinking_blocks(raw: &str) -> String {
+    let mut text = raw.to_string();
+    while let Some(start) = text.find("<think>") {
+        if let Some(end_rel) = text[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            text.replace_range(start..end, "");
+        } else {
+            text.truncate(start);
+            break;
+        }
+    }
+    text.trim().to_string()
+}
+
+fn extract_json_object_or_array(raw: &str) -> Option<Value> {
+    let cleaned = strip_thinking_blocks(raw);
+    if let Ok(v) = serde_json::from_str::<Value>(&cleaned) {
+        return Some(v);
+    }
+    if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if e > s {
+            if let Ok(v) = serde_json::from_str::<Value>(&cleaned[s..=e]) {
+                return Some(v);
+            }
+        }
+    }
+    if let (Some(s), Some(e)) = (cleaned.find('['), cleaned.rfind(']')) {
+        if e > s {
+            if let Ok(v) = serde_json::from_str::<Value>(&cleaned[s..=e]) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn clean_token(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+        .to_lowercase()
+}
+
+fn is_stopword(word: &str) -> bool {
+    let lower = word.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "yang" | "dan" | "atau" | "dari" | "untuk" | "pada" | "dengan" | "dalam" | "akan"
+            | "ini" | "itu" | "juga" | "justru" | "sekitar" | "karena" | "adalah" | "oleh"
+            | "sudah" | "belum" | "tidak" | "bukan" | "sangat" | "lebih" | "bisa" | "dapat"
+            | "sebagai" | "seperti" | "ketika" | "saat" | "kalau" | "jika" | "maka" | "tapi"
+            | "namun" | "serta" | "hal" | "ada" | "mereka" | "kami" | "kita" | "kamu" | "anda"
+            | "jadi" | "punya" | "buat" | "bikin" | "pakai" | "pake" | "tambah"
+            | "masih" | "cuma" | "hanya" | "terus" | "sampai" | "hingga" | "semua" | "banyak"
+            | "satu" | "dua" | "tiga" | "empat" | "lima" | "hari" | "kali" | "orang" | "bagus"
+            | "enak" | "cara" | "bahan" | "dahulu" | "dulu" | "kini" | "sekarang" | "nanti"
+            | "kemudian" | "akhirnya" | "awalnya" | "sebelum" | "sesudah" | "pernah" | "sering"
+            | "selalu" | "memang" | "bahkan" | "rupanya" | "ternyata" | "konon" | "sebuah"
+            | "setiap" | "antara" | "melalui" | "tentang" | "menjadi" | "disebut" | "bernama"
+            | "berasal" | "membuat" | "memiliki" | "terkenal" | "populer" | "unik" | "aneh"
+            | "menarik" | "penting" | "besar" | "kecil" | "lama" | "baru" | "pertama"
+            | "terakhir" | "salah" | "benar" | "sedikit" | "tampak" | "terlihat" | "mulai"
+            | "selama" | "sejak" | "zaman" | "masa" | "waktu" | "tahun" | "bulan" | "minggu"
+            | "detik" | "menit" | "biasanya" | "umumnya" | "hampir" | "cukup" | "terlalu"
+            | "agak" | "paling" | "sungguh" | "apalagi" | "padahal" | "meskipun" | "walaupun"
+            | "sementara" | "sedangkan" | "mungkin" | "katanya" | "termasuk" | "misalnya"
+            | "contohnya" | "sebenarnya" | "tentunya" | "pastinya" | "berikut" | "lainnya"
+            | "kembali" | "sendiri" | "bersama" | "depan" | "belakang" | "atas" | "bawah"
+            | "luar" | "sini" | "situ" | "sana" | "mana" | "siapa" | "mengapa" | "kenapa"
+            | "bagaimana" | "berapa" | "dibuahi" | "diinkubasi" | "dimasak" | "disajikan"
+            | "digunakan" | "dipakai" | "dianggap" | "diketahui" | "terdapat" | "berubah"
+            | "sejarah" | "fakta" | "alasan" | "proses" | "manfaat" | "dampak" | "jenis"
+            | "bentuk" | "rasa" | "aroma" | "tekstur" | "warna" | "jumlah" | "angka"
+            | "persen" | "tingkat" | "metode" | "tradisi" | "budaya" | "kebiasaan" | "kegiatan"
+            | "the" | "and" | "for" | "with" | "that" | "this" | "from" | "into" | "about"
+            | "very" | "just" | "when" | "where" | "which" | "while" | "there" | "their"
+            | "have" | "been" | "will" | "what" | "your" | "then" | "some" | "before"
+            | "after" | "today" | "now" | "used" | "around" | "actually" | "already"
+    )
+}
+
+fn concept_tokens(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|s| s.to_lowercase())
+        .filter(|s| s.chars().count() >= 3 && (is_phrase_head_noun(s) || !is_stopword(s)))
+        .collect()
+}
+
+fn is_non_visual_keyword(keyword: &str) -> bool {
+    let tokens: Vec<String> = keyword
+        .split_whitespace()
+        .map(clean_token)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    if tokens.iter().all(|t| t.chars().count() < 3 || is_stopword(t)) {
+        return true;
+    }
+    if tokens.len() == 1 {
+        let w = &tokens[0];
+        if map_country_to_english(w).is_some() {
+            return false;
+        }
+        if is_stopword(w) || w.chars().count() < 4 {
+            return true;
+        }
+        if (w.starts_with("di") && w.len() >= 6)
+            || (w.starts_with("meng") && w.len() >= 7)
+            || (w.ends_with("nya") && w.len() >= 6)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn map_country_to_english(word: &str) -> Option<&'static str> {
+    match word.to_lowercase().as_str() {
+        "indonesia" => Some("Indonesia"),
+        "filipina" | "philippines" => Some("Philippines"),
+        "jepang" | "japan" => Some("Japan"),
+        "tiongkok" | "cina" | "china" => Some("China"),
+        "korea" | "korut" | "korsel" => Some("South Korea"),
+        "thailand" | "muangthai" => Some("Thailand"),
+        "vietnam" => Some("Vietnam"),
+        "malaysia" => Some("Malaysia"),
+        "singapura" | "singapore" => Some("Singapore"),
+        "india" => Some("India"),
+        "mesir" | "egypt" => Some("Egypt"),
+        "arab" | "saudi" => Some("Saudi Arabia"),
+        "turki" | "turkey" | "turkiye" => Some("Turkey"),
+        "inggris" | "britania" => Some("United Kingdom"),
+        "prancis" | "perancis" | "france" => Some("France"),
+        "jerman" | "germany" => Some("Germany"),
+        "belanda" | "netherlands" => Some("Netherlands"),
+        "italia" | "italy" => Some("Italy"),
+        "spanyol" | "spain" => Some("Spain"),
+        "portugis" | "portugal" => Some("Portugal"),
+        "rusia" | "russia" => Some("Russia"),
+        "amerika" | "usa" => Some("United States"),
+        "australia" => Some("Australia"),
+        "kanada" | "canada" => Some("Canada"),
+        "brasil" | "brazil" => Some("Brazil"),
+        "meksiko" | "mexico" => Some("Mexico"),
+        "yunani" | "greece" => Some("Greece"),
+        "roma" | "romawi" => Some("Rome Italy"),
+        "palestina" | "palestine" => Some("Palestine"),
+        "kamboja" | "cambodia" => Some("Cambodia"),
+        "brunei" => Some("Brunei"),
+        "jakarta" => Some("Jakarta Indonesia"),
+        "bali" => Some("Bali Indonesia"),
+        "manila" => Some("Manila Philippines"),
+        "tokyo" => Some("Tokyo Japan"),
+        "paris" => Some("Paris France"),
+        "london" => Some("London UK"),
+        _ => None,
+    }
+}
+
+fn is_phrase_head_noun(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "orang" | "warga" | "penduduk" | "masyarakat" | "suku" | "bangsa" | "tentara" | "pasukan"
+            | "raja" | "ratu" | "budaya" | "bahasa" | "makanan" | "masakan" | "kuliner" | "minuman"
+            | "kopi" | "teh" | "telur" | "daging" | "ikan" | "ayam" | "bebek" | "sapi" | "bunga"
+            | "buah" | "kayu" | "batu" | "daun" | "pohon" | "pasar" | "warung" | "toko" | "kedai"
+            | "restoran" | "rumah" | "istana" | "candi" | "kuil" | "kapal" | "kereta" | "mobil"
+            | "motor" | "pesawat" | "baju" | "pakaian" | "tarian" | "tari" | "alat" | "senjata"
+            | "kue" | "roti" | "nasi" | "mie" | "sate" | "soto" | "sup" | "sambal" | "bumbu"
+            | "garam" | "gula" | "cuka" | "minyak" | "tepung" | "susu" | "keju" | "es"
+    )
+}
+
+fn is_phrase_modifier_descriptor(phrase: &str) -> bool {
+    let lower = phrase.to_lowercase();
+    let prefix_words = [
+        "orang ", "warga ", "penduduk ", "suku ", "bangsa ", "tentara ", "pasukan ",
+        "raja ", "budaya ", "bahasa ", "makanan ", "masakan ", "kopi ", "teh ", "mobil ",
+        "baju ", "tarian ", "senjata ", "kapal ",
+    ];
+    prefix_words.iter().any(|p| lower.starts_with(p))
+}
+
+fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<KeywordPlanItem> {
+    let sfx_cycle = ["pop", "whoosh", "ding", "swing"];
+    let mut plans = Vec::new();
+    let mut seen_kw = HashSet::new();
+
+    for (idx, cue) in cues.iter().enumerate() {
+        if cue.timeline_start < min_start_sec {
+            continue;
+        }
+        let raw_tokens: Vec<&str> = cue.text.split_whitespace().collect();
+        let mut word_pos = 0usize;
+        while word_pos < raw_tokens.len() {
+            let trimmed = raw_tokens[word_pos].trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+
+            if word_pos + 1 < raw_tokens.len() {
+                let next_trimmed =
+                    raw_tokens[word_pos + 1].trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+                let head_ok = is_phrase_head_noun(trimmed)
+                    || (!is_non_visual_keyword(trimmed) && trimmed.chars().count() >= 4);
+                let next_country = map_country_to_english(next_trimmed);
+                let next_cap = next_trimmed
+                    .chars()
+                    .next()
+                    .map(|c| c.is_uppercase())
+                    .unwrap_or(false);
+                let next_ok = next_country.is_some()
+                    || (!is_stopword(next_trimmed) && (next_cap || next_trimmed.chars().count() >= 4));
+
+                if head_ok && next_ok && !trimmed.is_empty() && !next_trimmed.is_empty() {
+                    let phrase = format!("{trimmed} {next_trimmed}");
+                    let norm_phrase = phrase.to_lowercase();
+                    if !seen_kw.contains(&norm_phrase) {
+                        let (cat, query) = if is_phrase_head_noun(trimmed) {
+                            if let Some(en) = next_country {
+                                let cat_guess = if matches!(
+                                    trimmed.to_lowercase().as_str(),
+                                    "makanan" | "masakan" | "kuliner" | "kopi" | "teh" | "telur"
+                                ) {
+                                    "food"
+                                } else if matches!(
+                                    trimmed.to_lowercase().as_str(),
+                                    "tentara" | "pasukan" | "raja" | "istana" | "candi"
+                                ) {
+                                    "history"
+                                } else {
+                                    "object"
+                                };
+                                (cat_guess.to_string(), format!("{trimmed} {en} real photo"))
+                            } else {
+                                ("object".to_string(), format!("{phrase} real photo"))
+                            }
+                        } else if let Some(en) = next_country {
+                            ("object".to_string(), format!("{trimmed} {en} photo"))
+                        } else {
+                            ("object".to_string(), format!("{phrase} photo"))
+                        };
+
+                        seen_kw.insert(norm_phrase);
+                        seen_kw.insert(next_trimmed.to_lowercase());
+                        plans.push(KeywordPlanItem {
+                            cue_index: idx,
+                            keyword: phrase,
+                            context_sentence: cue.text.trim().to_string(),
+                            search_query: query,
+                            fallback_query: None,
+                            category: cat,
+                            sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
+                            duration: 2.2,
+                            importance: if plans.is_empty() { 8.5 } else { 6.5 },
+                        });
+                        if plans.len() >= 10 {
+                            return plans;
+                        }
+                        word_pos += 2;
+                        continue;
+                    }
+                }
+            }
+
+            if is_non_visual_keyword(trimmed) {
+                word_pos += 1;
+                continue;
+            }
+            let norm = trimmed.to_lowercase();
+            if seen_kw.contains(&norm) {
+                word_pos += 1;
+                continue;
+            }
+            let is_mid_capital = word_pos > 0
+                && trimmed
+                    .chars()
+                    .next()
+                    .map(|c| c.is_uppercase())
+                    .unwrap_or(false);
+            let country_en = map_country_to_english(trimmed);
+            if !is_mid_capital && country_en.is_none() && trimmed.chars().count() < 6 {
+                word_pos += 1;
+                continue;
+            }
+
+            let (category, search_query) = if let Some(en) = country_en {
+                ("map".to_string(), format!("{en} map location"))
+            } else {
+                ("object".to_string(), format!("{trimmed} photo"))
+            };
+
+            seen_kw.insert(norm);
+            plans.push(KeywordPlanItem {
+                cue_index: idx,
+                keyword: trimmed.to_string(),
+                context_sentence: cue.text.trim().to_string(),
+                search_query,
+                fallback_query: None,
+                category,
+                sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
+                duration: 2.2,
+                importance: if plans.is_empty() { 8.0 } else { 6.0 },
+            });
+
+            if plans.len() >= 10 {
+                return plans;
+            }
+            word_pos += 1;
+        }
+    }
+
+    plans
+}
+
+async fn pick_available_text_model(preferred: Option<&str>) -> Option<String> {
+    if let Some(m) = preferred {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(inv) = list_installed_models().await {
+        if let Some(m) = inv.installed.iter().find(|m| m.is_director) {
+            return Some(m.name.clone());
+        }
+        if let Some(m) = inv.installed.first() {
+            return Some(m.name.clone());
+        }
+    }
+    None
+}
+
+async fn pick_available_vision_model(preferred: Option<&str>) -> Option<String> {
+    if let Some(m) = preferred {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(inv) = list_installed_models().await {
+        if let Some(m) = inv.installed.iter().find(|m| m.is_vision) {
+            return Some(m.name.clone());
+        }
+        if let Some(m) = inv.installed.iter().find(|m| {
+            let low = m.name.to_lowercase();
+            low.contains("vl")
+                || low.contains("vision")
+                || low.contains("moondream")
+                || low.contains("minicpm-v")
+                || low.contains("llava")
+        }) {
+            return Some(m.name.clone());
+        }
+    }
+    None
+}
+
+fn build_sentence_context_blocks(cues: &[SubtitleCue]) -> (String, HashMap<usize, String>) {
+    let mut sentence_lines = Vec::new();
+    let mut cue_sentences = HashMap::new();
+    let cap = cues.len().min(120);
+    if cap == 0 {
+        return (String::new(), cue_sentences);
+    }
+
+    let mut group_indices: Vec<usize> = Vec::new();
+    let mut group_marked_parts: Vec<String> = Vec::new();
+    let mut group_plain_parts: Vec<String> = Vec::new();
+    let mut sentence_idx = 1usize;
+
+    let flush_group = |s_idx: &mut usize,
+                       indices: &mut Vec<usize>,
+                       marked: &mut Vec<String>,
+                       plain: &mut Vec<String>,
+                       out_lines: &mut Vec<String>,
+                       map: &mut HashMap<usize, String>| {
+        if indices.is_empty() {
+            return;
+        }
+        let first_s = cues[indices[0]].timeline_start;
+        let last_e = cues[*indices.last().unwrap()].timeline_end;
+        let plain_sentence = plain.join(" ");
+        for &ci in indices.iter() {
+            map.insert(ci, plain_sentence.clone());
+        }
+        out_lines.push(format!(
+            "S{} ({:.2}s-{:.2}s): {}",
+            *s_idx,
+            first_s,
+            last_e,
+            marked.join(" ")
+        ));
+        *s_idx += 1;
+        indices.clear();
+        marked.clear();
+        plain.clear();
+    };
+
+    for idx in 0..cap {
+        let cue = &cues[idx];
+        let txt = cue.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        group_indices.push(idx);
+        group_marked_parts.push(format!("[{idx}] {txt}"));
+        group_plain_parts.push(txt.to_string());
+
+        let ends_punct = txt.ends_with('.') || txt.ends_with('!') || txt.ends_with('?');
+        let big_gap = if idx + 1 < cap {
+            cues[idx + 1].timeline_start - cue.timeline_end > 0.65
+        } else {
+            true
+        };
+        let too_long = group_indices.len() >= 14;
+
+        if ends_punct || big_gap || too_long {
+            flush_group(
+                &mut sentence_idx,
+                &mut group_indices,
+                &mut group_marked_parts,
+                &mut group_plain_parts,
+                &mut sentence_lines,
+                &mut cue_sentences,
+            );
+        }
+    }
+    flush_group(
+        &mut sentence_idx,
+        &mut group_indices,
+        &mut group_marked_parts,
+        &mut group_plain_parts,
+        &mut sentence_lines,
+        &mut cue_sentences,
+    );
+
+    (sentence_lines.join("\n"), cue_sentences)
+}
+
+fn build_scene_context_block(video_clips: &[VisualSceneContextInput]) -> String {
+    if video_clips.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(video_clips.len().min(28));
+    for clip in video_clips.iter().take(28) {
+        let label = clip.label.as_deref().unwrap_or("").trim();
+        let desc = clip.action_description.as_deref().unwrap_or("").trim();
+        if label.is_empty() && desc.is_empty() {
+            continue;
+        }
+        let info = match (label.is_empty(), desc.is_empty()) {
+            (false, false) => format!("[{label}] {desc}"),
+            (false, true) => format!("[{label}]"),
+            (true, false) => desc.to_string(),
+            (true, true) => continue,
+        };
+        lines.push(format!(
+            "({:.1}s-{:.1}s): {}",
+            clip.timeline_start, clip.timeline_end, info
+        ));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nReferensi adegan video B-Roll di timeline (gunakan sebagai konteks topik visual; tetap tampilkan gambar ilustrasi pop-up setelah 10 detik pertama saat voiceover menyebut objek, tokoh, bahan, tempat, atau peta spesifik):\n{}",
+            lines.join("\n")
+        )
+    }
+}
+
+async fn extract_keywords_with_ollama(
+    client: &reqwest::Client,
+    cues: &[SubtitleCue],
+    model_name: &str,
+    director_rules: &str,
+    video_clips: &[VisualSceneContextInput],
+    min_start_sec: f64,
+    max_tl_end: f64,
+    ai_config: Option<&OpenAiProviderConfig>,
+    cancel: Option<&CancelToken>,
+) -> Option<ExtractionPlanResult> {
+    let (transcript_block, cue_sentences) = build_sentence_context_blocks(cues);
+    if transcript_block.is_empty() {
+        return None;
+    }
+    let rules_hint = if director_rules.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\nArahan/Topik dari user: {}", director_rules.trim())
+    };
+    let scene_block = build_scene_context_block(video_clips);
+    let active_span = (max_tl_end - min_start_sec).max(6.0);
+    let target_count = ((active_span / 4.2).round() as usize).clamp(4, 12);
+    let intro_rule = if min_start_sec > 0.5 {
+        format!(
+            "ATURAN WAKTU KHUSUS (WAJIB): DILARANG memilih cue/kata yang diucapkan pada {min_start_sec:.0} detik pertama (0.0s - {min_start_sec:.1}s). Pilih HANYA kalimat/kata dari detik {min_start_sec:.1}s sampai {max_tl_end:.1}s!"
+        )
+    } else {
+        "Sebar momen gambar secara merata di sepanjang voiceover.".to_string()
+    };
+
+    let prompt = format!(
+        "Kamu adalah AI Voiceover Visual Director profesional untuk video Shorts/TikTok/Reels.\n\
+        Tugasmu:\n\
+        A. Baca seluruh kalimat S1..Sn terlebih dahulu untuk memahami TOPIK UTAMA video secara utuh.\n\
+        B. Kenali potensi salah dengar Whisper berdasarkan konteks kalimat penuh, lalu pakai makna ASLINYA untuk menyusun searchQuery.\n\
+        C. Pilih sekitar {target_count} momen visual paling berdampak (minimal 5 jika durasi >25 detik) yang tersebar merata (benda/makanan/bahan, tokoh/orang, hewan, bangunan/tempat, peta lokasi, atau simbol konsep penting).\n\
+        D. {intro_rule}\n\n\
+        ATURAN WAJIB:\n\
+        1. PAHAMI KONTEKS FRASA UTUH (1-3 kata di tag [cueIndex]): Jika makna butuh frasa utuh (contoh: \"Orang Spanyol\", \"Tentara Belanda\", \"Telur Bebek\", \"Pasar Malam\"), ambil frasa lengkapnya.\n\
+        2. QUERY PENDEK & AKURAT (2-4 KATA INGGRIS): Tulis \"searchQuery\" dengan 2-4 kata benda Bahasa Inggris yang jelas, langsung ke objek + konteks topik agar hasil pencarian gambar bersih & relevan!\n\
+           - Contoh baik: \"balut duck egg\", \"Spanish colonial soldiers\", \"Manila street food\", \"Philippines location map\".\n\
+           - Hindari query kepanjangan (>5 kata) atau kata sifat klise seperti \"cinematic ultra hd dramatic\".\n\
+           - Tambahkan \"fallbackQuery\" (1-3 kata Bahasa Inggris paling inti untuk pencarian Wikipedia/Wikimedia).\n\
+        3. KAPAN PAKAI \"map\": HANYA jika voiceover menyebut lokasi negara/kota secara geografis (contoh: \"di Filipina\", \"berasal dari Jepang\"), category: \"map\", searchQuery: \"Philippines location map\".\n\
+        4. SELEKTIF PADA KATA VISUAL: Beri nilai \"importance\" 1-10. Abaikan kata filler/waktu/abstrak (\"dahulu\", \"kini\", \"proses\", \"fakta\", \"sejarah\", \"tradisi\", \"unik\", \"populer\", \"menarik\"). Jangan ulang konsep yang persis sama.\n\
+        5. \"keyword\" HARUS potongan kata persis (1-3 kata berurutan) di sekitar [cueIndex] pada bagian transkrip (>= {min_start_sec:.1}s) agar sinkron waktu suaranya tepat.\n\
+        6. Sertakan \"contextSentence\" berupa ringkasan singkat kalimat lengkap tempat kata tersebut diucapkan.\n\n\
+        Format output HARUS JSON valid:\n\
+        {{\"topic\":\"topik utama video 3-8 kata\",\"items\":[{{\"cueIndex\":18,\"keyword\":\"Telur Bebek\",\"contextSentence\":\"Makanan ini dibuat dari telur bebek yang dierami\",\"searchQuery\":\"balut duck egg\",\"fallbackQuery\":\"balut egg\",\"category\":\"food\",\"sfx\":\"pop\",\"importance\":9}}]}}\n\
+        Nilai category: \"map\", \"food\", \"place\", \"history\", \"object\". Nilai sfx: \"pop\", \"ding\", \"whoosh\", \"swing\".{rules_hint}{scene_block}\n\n\
+        Transkrip Kalimat Lengkap (dengan anchor [cueIndex]):\n{transcript_block}"
+    );
+
+    let mut parsed_opt: Option<Value> = None;
+
+    if is_openai_provider(ai_config) {
+        let cfg = ai_config.unwrap();
+        if let Ok(content) = call_openai_chat_completion(
+            client,
+            cfg,
+            model_name,
+            "",
+            &prompt,
+            None,
+            0.15,
+            1600,
+            true,
+            cancel,
+        )
+        .await
+        {
+            if let Some(v) = extract_json_object_or_array(&content) {
+                parsed_opt = Some(v);
+            }
+        }
+    } else {
+        let low_m = model_name.to_lowercase();
+        let is_thinking = low_m.contains("qwen3") || low_m.contains("deepseek-r1");
+
+        for use_json_format in [true, false] {
+            if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+                return None;
+            }
+            let mut body = json!({
+                "model": model_name,
+                "messages": [
+                    { "role": "user", "content": prompt }
+                ],
+                "stream": false,
+                "options": {
+                    "temperature": 0.15,
+                    "num_ctx": 4096,
+                    "num_predict": if is_thinking { 2600 } else { 1400 }
+                }
+            });
+            if use_json_format {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("format".to_string(), json!("json"));
+                }
+            }
+            let req_fut = client
+                .post(format!("{OLLAMA_BASE_URL}/api/chat"))
+                .json(&body)
+                .timeout(Duration::from_secs(75))
+                .send();
+            let resp_res = if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => return None,
+                    r = req_fut => r,
+                }
+            } else {
+                req_fut.await
+            };
+            let Ok(resp) = resp_res else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let json_res = if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => return None,
+                    j = resp.json::<Value>() => j,
+                }
+            } else {
+                resp.json::<Value>().await
+            };
+            let Ok(payload) = json_res else {
+                continue;
+            };
+            let content = payload
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            if let Some(v) = extract_json_object_or_array(content) {
+                parsed_opt = Some(v);
+                break;
+            }
+        }
+    }
+
+    let parsed = parsed_opt?;
+    let topic = parsed
+        .get("topic")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let arr = parsed
+        .get("items")
+        .and_then(|v| v.as_array())
+        .or_else(|| parsed.as_array())?;
+
+    let mut out = Vec::new();
+    let mut seen_kw = HashSet::new();
+    for item in arr {
+        let cue_index = item
+            .get("cueIndex")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        if cue_index >= cues.len() {
+            continue;
+        }
+        let keyword = item
+            .get("keyword")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if keyword.is_empty() || is_non_visual_keyword(&keyword) {
+            continue;
+        }
+        let kw_norm = keyword.to_lowercase();
+        if !seen_kw.insert(kw_norm) {
+            continue;
+        }
+        let mut search_query = item
+            .get("searchQuery")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&keyword)
+            .trim()
+            .to_string();
+        if search_query.is_empty() {
+            search_query = keyword.clone();
+        }
+        let fallback_query = item
+            .get("fallbackQuery")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&search_query));
+        let context_sentence = item
+            .get("contextSentence")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| cue_sentences.get(&cue_index).cloned())
+            .unwrap_or_else(|| cues[cue_index].text.trim().to_string());
+
+        let raw_cat = item
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("object")
+            .to_lowercase();
+        let mut category = match raw_cat.as_str() {
+            "map" | "food" | "place" | "history" | "object" => raw_cat,
+            _ => "object".to_string(),
+        };
+        if is_phrase_modifier_descriptor(&keyword) {
+            if category == "map" {
+                category = "object".to_string();
+            }
+            if search_query.to_lowercase().contains("map") {
+                search_query = search_query
+                    .replace(" location map", "")
+                    .replace(" map location", "")
+                    .replace(" map", "")
+                    .trim()
+                    .to_string();
+                if search_query.is_empty() {
+                    search_query = keyword.clone();
+                }
+            }
+        } else if let Some(country_en) = map_country_to_english(&keyword) {
+            category = "map".to_string();
+            if !search_query.to_lowercase().contains("map") {
+                search_query = format!("{country_en} map location");
+            }
+        }
+        let raw_sfx = item
+            .get("sfx")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pop")
+            .to_lowercase();
+        let sfx_type = match raw_sfx.as_str() {
+            "ding" | "whoosh" | "swing" | "pop" => raw_sfx,
+            _ => "pop".to_string(),
+        };
+        let duration = item
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2.2)
+            .clamp(1.1, 3.4);
+        let importance = item
+            .get("importance")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(if cue_index <= 3 { 8.5 } else { 7.0 })
+            .clamp(1.0, 10.0);
+
+        out.push(KeywordPlanItem {
+            cue_index,
+            keyword,
+            context_sentence,
+            search_query,
+            fallback_query,
+            category,
+            sfx_type,
+            duration,
+            importance,
+        });
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(ExtractionPlanResult { topic, items: out })
+    }
+}
+
+fn resolve_precise_word_timing(
+    cues: &[SubtitleCue],
+    plan: &KeywordPlanItem,
+    min_allowed_start: f64,
+) -> (f64, f64) {
+    let cue_idx = plan.cue_index.min(cues.len().saturating_sub(1));
+    let search_floor = (cues[cue_idx].timeline_start - 1.2).max(min_allowed_start);
+    let kw_tokens: Vec<String> = plan
+        .keyword
+        .split_whitespace()
+        .map(clean_token)
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if !kw_tokens.is_empty() {
+        let mut flat_words: Vec<(f64, f64, String)> = Vec::new();
+        for cue in cues {
+            for w in &cue.words {
+                let wt = clean_token(&w.word);
+                if !wt.is_empty() {
+                    flat_words.push((w.start, w.end, wt));
+                }
+            }
+        }
+
+        if kw_tokens.len() >= 2 && flat_words.len() >= kw_tokens.len() {
+            for wi in 0..=flat_words.len() - kw_tokens.len() {
+                if flat_words[wi].0 < search_floor {
+                    continue;
+                }
+                let mut all_match = true;
+                for ti in 0..kw_tokens.len() {
+                    let wt = &flat_words[wi + ti].2;
+                    let kt = &kw_tokens[ti];
+                    let ok = wt == kt
+                        || (kt.len() >= 4 && wt.contains(kt.as_str()))
+                        || (wt.len() >= 4 && kt.contains(wt.as_str()));
+                    if !ok {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if all_match {
+                    let s = flat_words[wi].0.max(min_allowed_start);
+                    let spoken_e = flat_words[wi + kw_tokens.len() - 1].1.max(s + 0.35);
+                    return (s, spoken_e);
+                }
+            }
+        }
+
+        for cue in cues {
+            if cue.timeline_end < search_floor {
+                continue;
+            }
+            if cue.words.is_empty() {
+                let cue_lower = cue.text.to_lowercase();
+                let kw_low = plan.keyword.to_lowercase();
+                if let Some(byte_pos) = cue_lower.find(&kw_low) {
+                    let total_chars = cue_lower.chars().count().max(1) as f64;
+                    let start_chars = cue_lower[..byte_pos].chars().count() as f64;
+                    let kw_chars = kw_low.chars().count() as f64;
+                    let dur = (cue.timeline_end - cue.timeline_start).max(0.2);
+                    let est_s = (cue.timeline_start + dur * (start_chars / total_chars))
+                        .max(min_allowed_start);
+                    let est_e = (est_s + dur * (kw_chars / total_chars)).clamp(est_s + 0.35, cue.timeline_end);
+                    return (est_s, est_e);
+                }
+            }
+        }
+
+        if kw_tokens.len() == 1 {
+            let primary_tok = &kw_tokens[0];
+            for (ws, we, wt) in &flat_words {
+                let matched = wt == primary_tok
+                    || (primary_tok.len() >= 4 && wt.contains(primary_tok.as_str()))
+                    || (wt.len() >= 4 && primary_tok.contains(wt.as_str()));
+                if matched && *ws >= search_floor {
+                    let s = ws.max(min_allowed_start);
+                    let spoken_e = we.max(s + 0.35);
+                    return (s, spoken_e);
+                }
+            }
+        } else {
+            let target_cue = &cues[cue_idx];
+            let primary_tok = kw_tokens
+                .iter()
+                .max_by_key(|t| t.len())
+                .cloned()
+                .unwrap_or_else(|| kw_tokens[0].clone());
+            for w in &target_cue.words {
+                let wt = clean_token(&w.word);
+                if wt == primary_tok || (primary_tok.len() >= 4 && wt.contains(&primary_tok)) {
+                    let s = w.start.max(min_allowed_start);
+                    let spoken_e = w.end.max(s + 0.35);
+                    return (s, spoken_e);
+                }
+            }
+        }
+    }
+
+    let fallback_cue = &cues[cue_idx];
+    let s = fallback_cue.timeline_start.max(min_allowed_start);
+    let e = fallback_cue.timeline_end.clamp(s + 0.45, s + plan.duration);
+    (s, e)
+}
+
+fn is_low_quality_host_or_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.ends_with(".gif")
+        || lower.contains("shutterstock")
+        || lower.contains("istockphoto")
+        || lower.contains("gettyimages")
+        || lower.contains("alamy")
+        || lower.contains("123rf")
+        || lower.contains("dreamstime")
+        || lower.contains("depositphotos")
+        || lower.contains("vecteezy")
+        || lower.contains("freepik")
+        || lower.contains("pond5")
+        || lower.contains("dissolve")
+        || lower.contains("stockcake")
+        || lower.contains("shopee")
+        || lower.contains("tokopedia")
+        || lower.contains("lazada")
+        || lower.contains("bukalapak")
+        || lower.contains("aliexpress")
+        || lower.contains("temu.com")
+        || lower.contains("tenor.com")
+        || lower.contains("giphy.com")
+        || lower.contains("favicon")
+        || lower.contains("sprite")
+        || lower.contains("avatar")
+        || lower.contains("badge")
+        || lower.contains("icon")
+}
+
+fn is_supported_image_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    if lower.ends_with(".pdf")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".ogv")
+        || lower.ends_with(".mp4")
+    {
+        return false;
+    }
+    if lower.ends_with(".svg") && !lower.contains("/thumb/") {
+        return false;
+    }
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_query_fluff_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "photo" | "image" | "picture" | "closeup" | "close" | "real" | "location"
+            | "storefront" | "building" | "street" | "hd" | "png" | "jpg" | "wallpaper"
+            | "portrait" | "editorial" | "scene" | "background" | "isolated" | "transparent"
+    )
+}
+
+fn strip_query_fluff(query: &str, category: &str) -> String {
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in query.split_whitespace() {
+        let low = clean_token(raw);
+        if low.is_empty() {
+            continue;
+        }
+        let drop_for_wiki = if category == "map" && (low == "map" || low == "peta") {
+            false
+        } else {
+            is_query_fluff_word(&low) || matches!(low.as_str(), "illustration" | "painting" | "historical")
+        };
+        if drop_for_wiki {
+            continue;
+        }
+        if seen.insert(low) {
+            kept.push(raw.trim_matches(|c: char| c == ',' || c == ';'));
+        }
+    }
+    let out = kept.join(" ");
+    if out.trim().is_empty() {
+        query.trim().to_string()
+    } else {
+        out
+    }
+}
+
+fn score_image_hit(
+    title: &str,
+    url: &str,
+    source_name: &str,
+    width: u32,
+    height: u32,
+    query: &str,
+    category: &str,
+) -> i32 {
+    if width < 260 || height < 180 || is_low_quality_host_or_url(url) {
+        return -500;
+    }
+    let aspect = width as f64 / height.max(1) as f64;
+    if !(0.45..=2.25).contains(&aspect) {
+        return -300;
+    }
+
+    let title_lower = title.to_lowercase();
+    let url_lower = url.to_lowercase();
+    let combined_meta = format!("{title_lower} {url_lower}");
+
+    if category == "map"
+        && (combined_meta.contains("flag_of")
+            || combined_meta.contains("flag of")
+            || combined_meta.contains("coat_of_arms")
+            || combined_meta.contains("coat of arms")
+            || combined_meta.contains("emblem")
+            || combined_meta.contains("bendera"))
+    {
+        return -450;
+    }
+
+    let mut score = 45;
+    let mut subject_matches = 0usize;
+    let mut core_count = 0usize;
+
+    for tok in query.split_whitespace() {
+        let t = clean_token(tok);
+        if t.len() < 3 {
+            continue;
+        }
+        let is_match = title_lower.contains(&t) || url_lower.contains(&t);
+        if !is_query_fluff_word(&t) {
+            core_count += 1;
+            if is_match {
+                subject_matches += 1;
+                score += 34;
+            }
+        } else if is_match {
+            score += 8;
+        }
+    }
+
+    if core_count > 0 && subject_matches == 0 {
+        if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
+            return -400;
+        }
+        score -= 15;
+    }
+
+    if combined_meta.contains("meme")
+        || combined_meta.contains("youtube")
+        || combined_meta.contains("thumbnail")
+        || combined_meta.contains("infographic")
+        || combined_meta.contains("diagram")
+        || combined_meta.contains("poster")
+        || combined_meta.contains("clipart")
+        || combined_meta.contains("vector")
+    {
+        score -= 95;
+    }
+    if category != "history"
+        && (combined_meta.contains("monochrome")
+            || combined_meta.contains("grayscale")
+            || combined_meta.contains("black_and_white"))
+    {
+        score -= 40;
+    }
+
+    if width >= 520 && height >= 360 {
+        score += 20;
+    }
+    if (0.55..=1.95).contains(&aspect) {
+        score += 10;
+    }
+
+    match category {
+        "map" => {
+            if combined_meta.contains("map")
+                || combined_meta.contains("location")
+                || combined_meta.contains("orthographic")
+                || combined_meta.contains("peta")
+            {
+                score += 90;
+            } else {
+                score -= 70;
+            }
+            if source_name.contains("Wikimedia") || source_name.contains("Wikipedia") {
+                score += 28;
+            }
+        }
+        "history" => {
+            if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
+                score += 32;
+            }
+        }
+        _ => {
+            if source_name.contains("Bing") || source_name.contains("Web Search") {
+                score += 26;
+            } else if source_name.contains("Wikimedia") || source_name.contains("Wikipedia") {
+                score += 16;
+            }
+        }
+    }
+
+    score
+}
+
+async fn search_wikipedia_images(
+    client: &reqwest::Client,
+    lang: &str,
+    query: &str,
+    category: &str,
+) -> Vec<RemoteImageHit> {
+    let clean_q = strip_query_fluff(query, category);
+    let encoded = encode_uri_component(&clean_q);
+    let url = format!(
+        "https://{lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={encoded}&gsrlimit=4&prop=pageimages&pithumbsize=900&format=json"
+    );
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    if let Some(pages) = val
+        .get("query")
+        .and_then(|q| q.get("pages"))
+        .and_then(|p| p.as_object())
+    {
+        for page in pages.values() {
+            let title = page
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or(&clean_q)
+                .to_string();
+            if let Some(thumb) = page.get("thumbnail") {
+                let img_url = thumb
+                    .get("source")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let w = thumb.get("width").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+                let h = thumb.get("height").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+                let src = format!("Wikipedia ({})", lang.to_uppercase());
+                let sc = score_image_hit(&title, &img_url, &src, w, h, &clean_q, category);
+                if sc > 0 && is_supported_image_url(&img_url) {
+                    hits.push(RemoteImageHit {
+                        title,
+                        url: img_url,
+                        source_name: src,
+                        width: w,
+                        height: h,
+                        score: sc,
+                    });
+                }
+            }
+        }
+    }
+    hits
+}
+
+async fn search_wikimedia_commons(
+    client: &reqwest::Client,
+    query: &str,
+    category: &str,
+) -> Vec<RemoteImageHit> {
+    let clean_q = strip_query_fluff(query, category);
+    let encoded = encode_uri_component(&clean_q);
+    let url = format!(
+        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={encoded}&gsrlimit=8&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=900&format=json"
+    );
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    if let Some(pages) = val
+        .get("query")
+        .and_then(|q| q.get("pages"))
+        .and_then(|p| p.as_object())
+    {
+        for page in pages.values() {
+            let title = page
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or(query)
+                .trim_start_matches("File:")
+                .to_string();
+            let Some(info) = page
+                .get("imageinfo")
+                .and_then(|arr| arr.as_array())
+                .and_then(|arr| arr.first())
+            else {
+                continue;
+            };
+            let mime = info.get("mime").and_then(|m| m.as_str()).unwrap_or("");
+            if !mime.starts_with("image/") || mime.contains("tiff") {
+                continue;
+            }
+            if mime.contains("svg") && info.get("thumburl").is_none() {
+                continue;
+            }
+            let raw_url = info
+                .get("thumburl")
+                .or_else(|| info.get("url"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string();
+            let w = info
+                .get("thumbwidth")
+                .or_else(|| info.get("width"))
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0) as u32;
+            let h = info
+                .get("thumbheight")
+                .or_else(|| info.get("height"))
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0) as u32;
+            let sc = score_image_hit(&title, &raw_url, "Wikimedia", w, h, &clean_q, category);
+            if sc > 0 && is_supported_image_url(&raw_url) {
+                hits.push(RemoteImageHit {
+                    title,
+                    url: raw_url,
+                    source_name: "Wikimedia".to_string(),
+                    width: w,
+                    height: h,
+                    score: sc,
+                });
+            }
+        }
+    }
+    hits
+}
+
+fn unescape_html_attr(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+async fn search_bing_images(
+    client: &reqwest::Client,
+    query: &str,
+    category: &str,
+) -> Vec<RemoteImageHit> {
+    let encoded = encode_uri_component(query);
+    let url = format!(
+        "https://www.bing.com/images/async?q={encoded}&first=0&count=16&qft=+filterui:imagesize-medium&adlt=moderate"
+    );
+    let Ok(resp) = client
+        .get(&url)
+        .header("Accept-Language", "en-US,en;q=0.9,id;q=0.8")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+
+    let mut hits = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(idx) = html[cursor..].find("m=\"{") {
+        let abs_start = cursor + idx + 3;
+        if let Some(end_rel) = html[abs_start..].find("}\"") {
+            let raw_json = unescape_html_attr(&html[abs_start..=abs_start + end_rel]);
+            if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
+                let img_url = val
+                    .get("murl")
+                    .or_else(|| val.get("turl"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let title = val
+                    .get("t")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or(query)
+                    .to_string();
+                let w = val.get("mw").and_then(|n| n.as_u64()).unwrap_or(640) as u32;
+                let h = val.get("mh").and_then(|n| n.as_u64()).unwrap_or(480) as u32;
+                let sc = score_image_hit(&title, &img_url, "Bing Web", w, h, query, category);
+                if sc > 0 && is_supported_image_url(&img_url) {
+                    hits.push(RemoteImageHit {
+                        title,
+                        url: img_url,
+                        source_name: "Web Search".to_string(),
+                        width: w,
+                        height: h,
+                        score: sc,
+                    });
+                }
+            }
+            cursor = abs_start + end_rel + 2;
+        } else {
+            break;
+        }
+        if hits.len() >= 10 {
+            break;
+        }
+    }
+    hits
+}
+
+fn extract_ddg_vqd(html: &str) -> Option<String> {
+    for pat in ["vqd=\"", "vqd='", "vqd=", "vqd\":\"", "vqd\":\""] {
+        if let Some(idx) = html.find(pat) {
+            let rest = &html[idx + pat.len()..];
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if token.len() >= 8 {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+async fn search_duckduckgo_images(
+    client: &reqwest::Client,
+    query: &str,
+    category: &str,
+) -> Vec<RemoteImageHit> {
+    let encoded = encode_uri_component(query);
+    let init_url = format!("https://duckduckgo.com/?q={encoded}&iax=images&ia=images");
+    let Ok(init_resp) = client.get(&init_url).send().await else {
+        return Vec::new();
+    };
+    let Ok(html) = init_resp.text().await else {
+        return Vec::new();
+    };
+    let Some(vqd) = extract_ddg_vqd(&html) else {
+        return Vec::new();
+    };
+
+    let api_url = format!(
+        "https://duckduckgo.com/i.js?l=wt-wt&o=json&q={encoded}&vqd={vqd}&f=,,,,,&p=1"
+    );
+    let Ok(api_resp) = client
+        .get(&api_url)
+        .header("Referer", "https://duckduckgo.com/")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = api_resp.json::<Value>().await else {
+        return Vec::new();
+    };
+
+    let mut hits = Vec::new();
+    if let Some(results) = val.get("results").and_then(|r| r.as_array()) {
+        for r in results.iter().take(12) {
+            let title = r
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or(query)
+                .to_string();
+            let img_url = r
+                .get("image")
+                .or_else(|| r.get("thumbnail"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string();
+            let w = r.get("width").and_then(|n| n.as_u64()).unwrap_or(600) as u32;
+            let h = r.get("height").and_then(|n| n.as_u64()).unwrap_or(450) as u32;
+            let sc = score_image_hit(&title, &img_url, "Web Search", w, h, query, category);
+            if sc > 0 && is_supported_image_url(&img_url) {
+                hits.push(RemoteImageHit {
+                    title,
+                    url: img_url,
+                    source_name: "Web Search".to_string(),
+                    width: w,
+                    height: h,
+                    score: sc,
+                });
+            }
+        }
+    }
+    hits
+}
+
+async fn download_and_normalize_image(
+    client: &reqwest::Client,
+    ffmpeg_bin: &Path,
+    visual_cache_dir: &Path,
+    hit: &RemoteImageHit,
+) -> Option<VisualCandidate> {
+    let resp = client.get(&hit.url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if !content_type.is_empty() && !content_type.starts_with("image/") {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 4096 || bytes.len() > 14 * 1024 * 1024 {
+        return None;
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let is_png = content_type.contains("png") || hit.url.to_lowercase().contains(".png");
+    let raw_ext = if is_png {
+        "png"
+    } else if content_type.contains("webp") {
+        "webp"
+    } else {
+        "img"
+    };
+    let raw_path = visual_cache_dir.join(format!("raw_{id}.{raw_ext}"));
+    if fs::write(&raw_path, &bytes).is_err() {
+        return None;
+    }
+
+    let out_ext = if is_png { "png" } else { "jpg" };
+    let out_path = visual_cache_dir.join(format!("vis_{id}.{out_ext}"));
+    let vf = "scale='min(900,iw)':'min(900,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
+
+    let mut cmd = create_tokio_command(ffmpeg_bin);
+    cmd.args(["-y", "-v", "error", "-i"])
+        .arg(&raw_path)
+        .args(["-frames:v", "1", "-vf", vf]);
+    if !is_png {
+        cmd.args(["-q:v", "3"]);
+    }
+    cmd.arg(&out_path);
+
+    let status = cmd.status().await.ok();
+    let _ = fs::remove_file(&raw_path);
+
+    if !status.map(|s| s.success()).unwrap_or(false) || !out_path.exists() {
+        let _ = fs::remove_file(&out_path);
+        return None;
+    }
+
+    Some(VisualCandidate {
+        id,
+        title: hit.title.clone(),
+        image_url: hit.url.clone(),
+        local_path: out_path.to_string_lossy().to_string(),
+        source_name: hit.source_name.clone(),
+        width: hit.width,
+        height: hit.height,
+    })
+}
+
+async fn search_candidates_for_query(
+    client: &reqwest::Client,
+    ffmpeg_bin: &Path,
+    visual_cache_dir: &Path,
+    query: &str,
+    category: &str,
+    limit: usize,
+    exclude_urls: Option<&HashSet<String>>,
+) -> Vec<VisualCandidate> {
+    let (bing, ddg, wp_en, wp_id, commons) = tokio::join!(
+        search_bing_images(client, query, category),
+        search_duckduckgo_images(client, query, category),
+        search_wikipedia_images(client, "en", query, category),
+        search_wikipedia_images(client, "id", query, category),
+        search_wikimedia_commons(client, query, category)
+    );
+
+    let mut merged: Vec<RemoteImageHit> = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for hit in bing
+        .into_iter()
+        .chain(wp_en.into_iter())
+        .chain(wp_id.into_iter())
+        .chain(commons.into_iter())
+        .chain(ddg.into_iter())
+    {
+        if exclude_urls.map(|s| s.contains(&hit.url)).unwrap_or(false) {
+            continue;
+        }
+        if seen_urls.insert(hit.url.clone()) {
+            merged.push(hit);
+        }
+    }
+
+    merged.sort_by(|a, b| b.score.cmp(&a.score));
+
+    let mut candidates = Vec::new();
+    let fetch_slice = &merged[..merged.len().min(limit * 3 + 2)];
+    for hit in fetch_slice {
+        if candidates.len() >= limit {
+            break;
+        }
+        if let Some(cand) =
+            download_and_normalize_image(client, ffmpeg_bin, visual_cache_dir, hit).await
+        {
+            candidates.push(cand);
+        }
+    }
+    candidates
+}
+
+fn infer_category_from_query(query: &str) -> &'static str {
+    let lower = query.to_lowercase();
+    if lower.contains("map") || lower.contains("peta") || map_country_to_english(query).is_some() {
+        return "map";
+    }
+    if lower.contains("store") || lower.contains("toko") || lower.contains("logo") {
+        return "place";
+    }
+    "object"
+}
+
+async fn score_candidate_with_vision(
+    client: &reqwest::Client,
+    vision_model: &str,
+    image_path: &Path,
+    keyword: &str,
+    context_sentence: &str,
+    topic: &str,
+    category: &str,
+    ai_config: Option<&OpenAiProviderConfig>,
+    cancel: Option<&CancelToken>,
+) -> Option<(f64, bool, bool)> {
+    let topic_hint = if topic.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" Video topic: \"{}\".", topic.trim())
+    };
+    let system_prompt = "You rank candidate reference images for short videos. Score 8-10 if photo/map/artwork clearly matches keyword and context, 5-7 if acceptable illustrative visual, 1-3 if completely unrelated, pure text meme, or noisy clickbait banner. Reply JSON only: {\"match_score\":1-10,\"is_relevant\":bool,\"has_heavy_text\":bool}";
+    let prompt = format!(
+        "Rate how well this image matches \"{keyword}\" for context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\"."
+    );
+
+    let raw_text = if is_openai_provider(ai_config) {
+        let cfg = ai_config.unwrap();
+        let data_url = encode_image_data_url(image_path).ok()?;
+        call_openai_chat_completion(
+            client,
+            cfg,
+            vision_model,
+            system_prompt,
+            &prompt,
+            Some(&data_url),
+            0.1,
+            300,
+            true,
+            cancel,
+        )
+        .await
+        .ok()?
+    } else {
+        let bytes = fs::read(image_path).ok()?;
+        let encoded = BASE64_STANDARD.encode(&bytes);
+        let low_m = vision_model.to_lowercase();
+        let is_moondream = low_m.contains("moondream");
+        let is_thinking = low_m.contains("qwen3");
+
+        let mut payload = json!({
+            "model": vision_model,
+            "system": system_prompt,
+            "prompt": prompt,
+            "images": [encoded],
+            "stream": false,
+            "keep_alive": "3m",
+            "options": {
+                "temperature": 0.1,
+                "num_ctx": 512,
+                "num_predict": if is_thinking { 220 } else { 90 }
+            }
+        });
+        if !is_moondream {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("format".to_string(), json!("json"));
+            }
+        }
+
+        let req_fut = client
+            .post(format!("{OLLAMA_BASE_URL}/api/generate"))
+            .json(&payload)
+            .timeout(Duration::from_secs(30))
+            .send();
+
+        let resp = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => return None,
+                r = req_fut => r.ok()?,
+            }
+        } else {
+            req_fut.await.ok()?
+        };
+
+        if !resp.status().is_success() {
+            return None;
+        }
+
+        let json_fut = resp.json::<Value>();
+        let payload_val = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => return None,
+                j = json_fut => j.ok()?,
+            }
+        } else {
+            json_fut.await.ok()?
+        };
+
+        payload_val
+            .get("response")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let parsed = extract_json_object_or_array(&raw_text)?;
+    let match_score = parsed
+        .get("match_score")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(5.0)
+        .clamp(1.0, 10.0);
+    let is_relevant = parsed
+        .get("is_relevant")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(match_score >= 5.0);
+    let has_heavy_text = parsed
+        .get("has_heavy_text")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    Some((match_score, is_relevant, has_heavy_text))
+}
+
+async fn rerank_candidates_with_vision(
+    client: &reqwest::Client,
+    vision_model: &str,
+    candidates: Vec<VisualCandidate>,
+    keyword: &str,
+    context_sentence: &str,
+    topic: &str,
+    category: &str,
+    ai_config: Option<&OpenAiProviderConfig>,
+    cancel: Option<&CancelToken>,
+) -> (Vec<VisualCandidate>, f64, bool, bool) {
+    if candidates.is_empty() {
+        return (candidates, 0.0, false, false);
+    }
+
+    let mut scored: Vec<(VisualCandidate, f64, f64, bool)> = Vec::with_capacity(candidates.len());
+    let mut best_match_score = 0.0f64;
+    let mut best_is_relevant = false;
+    let mut any_vision_eval = false;
+
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+            scored.push((cand, 0.0, 5.5, true));
+            continue;
+        }
+        let path = Path::new(&cand.local_path);
+        if idx < 4 {
+            if let Some((m_score, is_rel, heavy_text)) = score_candidate_with_vision(
+                client,
+                vision_model,
+                path,
+                keyword,
+                context_sentence,
+                topic,
+                category,
+                ai_config,
+                cancel,
+            )
+            .await
+            {
+                any_vision_eval = true;
+                if m_score > best_match_score {
+                    best_match_score = m_score;
+                }
+                if is_rel {
+                    best_is_relevant = true;
+                }
+                let combined = (m_score * 100.0)
+                    + if is_rel { 60.0 } else { -220.0 }
+                    - if heavy_text { 160.0 } else { 0.0 }
+                    - (idx as f64 * 4.0);
+                scored.push((cand, combined, m_score, is_rel));
+                continue;
+            }
+        }
+        scored.push((cand, 520.0 - (idx as f64 * 10.0), 5.5, true));
+    }
+
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top_score = scored.first().map(|s| s.2).unwrap_or(0.0);
+    let top_rel = scored.first().map(|s| s.3).unwrap_or(false);
+    let sorted = scored.into_iter().map(|s| s.0).collect();
+
+    if any_vision_eval {
+        (sorted, top_score.max(best_match_score * 0.8), best_is_relevant || top_rel, true)
+    } else {
+        (sorted, 6.0, true, false)
+    }
+}
+
+#[tauri::command]
+pub async fn search_visual_candidates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<VisualCandidate>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("Kata kunci pencarian gambar tidak boleh kosong.".to_string());
+    }
+    let storage_root = get_storage_root(&app, &state)?;
+    let (ffmpeg_bin, _) = get_ffmpeg_and_ffprobe(&app, &state)?;
+    let visual_cache_dir = storage_root.join("cache").join("visuals");
+    fs::create_dir_all(&visual_cache_dir)
+        .map_err(|e| format!("Gagal membuat folder visual cache: {e}"))?;
+    let client = build_http_client()?;
+    let max_items = limit.unwrap_or(4).clamp(1, 6);
+    let cat = infer_category_from_query(trimmed);
+    Ok(
+        search_candidates_for_query(&client, &ffmpeg_bin, &visual_cache_dir, trimmed, cat, max_items, None)
+            .await,
+    )
+}
+
+#[tauri::command]
+pub async fn generate_visual_sfx_overlays(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: GenerateVisualSfxRequest,
+) -> Result<GenerateVisualSfxResponse, String> {
+    if request.cues.is_empty() {
+        return Err("Belum ada subtitle/caption di timeline. Jalankan Auto Caption terlebih dahulu.".to_string());
+    }
+
+    let cancel_tok = create_cancel_token(&state, &state.cancel_visual_sfx);
+    let storage_root = get_storage_root(&app, &state)?;
+    let (ffmpeg_bin, _) = get_ffmpeg_and_ffprobe(&app, &state)?;
+    let visual_cache_dir = storage_root.join("cache").join("visuals");
+    fs::create_dir_all(&visual_cache_dir)
+        .map_err(|e| format!("Gagal membuat folder visual cache: {e}"))?;
+
+    emit_visual_progress(
+        &app,
+        8,
+        "Menyiapkan paket SFX lokal (Pop, Ding, Whoosh, Swing)...",
+        false,
+        None,
+    );
+    let sfx_pack = ensure_sfx_pack_internal(&ffmpeg_bin, &storage_root).await?;
+    if cancel_tok.is_cancelled() {
+        return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+    }
+    let client = build_http_client()?;
+
+    emit_visual_progress(
+        &app,
+        20,
+        "Menganalisis kata kunci hook, bahan & lokasi dengan AI...",
+        false,
+        None,
+    );
+
+    let use_openai = is_openai_provider(request.ai_config.as_ref());
+    let ai_client = if use_openai {
+        let base = normalize_openai_base_url(&request.ai_config.as_ref().unwrap().base_url);
+        build_openai_http_client(&base, 120)?
+    } else {
+        client.clone()
+    };
+
+    if !use_openai && !is_ollama_api_online().await {
+        if let Some(ollama_bin) = resolve_ollama_binary(&storage_root) {
+            let models_dir = storage_root.join("ollama-models");
+            let _ = ensure_ollama_daemon_running(Some(&app), &ollama_bin, &models_dir, &state).await;
+        }
+    }
+
+    let chosen_model = if use_openai {
+        request
+            .director_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        pick_available_text_model(request.director_model.as_deref()).await
+    };
+    let chosen_vision_model = if use_openai {
+        request
+            .vision_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        pick_available_vision_model(request.vision_model.as_deref()).await
+    };
+    if cancel_tok.is_cancelled() {
+        return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+    }
+    let max_tl_end = request
+        .max_duration
+        .unwrap_or_else(|| {
+            request
+                .cues
+                .last()
+                .map(|c| c.timeline_end)
+                .unwrap_or(60.0)
+        })
+        .max(1.0);
+    let min_start_sec = if max_tl_end > 10.5 { 10.0 } else { 0.0 };
+
+    let mut model_used_label = "Smart Keyword Analyzer".to_string();
+    let mut topic_summary = request.director_rules.as_deref().unwrap_or("").trim().to_string();
+    let mut plans = if let Some(ref model_name) = chosen_model {
+        let ai_res = extract_keywords_with_ollama(
+            &ai_client,
+            &request.cues,
+            model_name,
+            request.director_rules.as_deref().unwrap_or(""),
+            request.video_clips.as_deref().unwrap_or(&[]),
+            min_start_sec,
+            max_tl_end,
+            request.ai_config.as_ref(),
+            Some(&cancel_tok),
+        )
+        .await;
+        if cancel_tok.is_cancelled() {
+            return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+        }
+        if !use_openai {
+            if let Some(ref vis_m) = chosen_vision_model {
+                if vis_m != model_name {
+                    unload_model(&client, model_name).await;
+                }
+            }
+        }
+        if let Some(ai_res) = ai_res {
+            model_used_label = model_name.clone();
+            if !ai_res.topic.is_empty() {
+                topic_summary = ai_res.topic;
+            }
+            ai_res.items
+        } else {
+            fallback_extract_keywords(&request.cues, min_start_sec)
+        }
+    } else {
+        fallback_extract_keywords(&request.cues, min_start_sec)
+    };
+
+    if cancel_tok.is_cancelled() {
+        return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+    }
+
+    if plans.is_empty() {
+        plans = fallback_extract_keywords(&request.cues, min_start_sec);
+    } else if plans.len() < 4 && (max_tl_end - min_start_sec) > 12.0 {
+        let existing_kws: HashSet<String> =
+            plans.iter().map(|p| p.keyword.trim().to_lowercase()).collect();
+        for fb in fallback_extract_keywords(&request.cues, min_start_sec) {
+            if !existing_kws.contains(&fb.keyword.trim().to_lowercase()) {
+                plans.push(fb);
+            }
+        }
+    }
+
+    let mut raw_matched: Vec<MatchedVisualPlan> = Vec::new();
+    for plan in &plans {
+        let kw_norm = plan.keyword.trim().to_lowercase();
+        if kw_norm.is_empty() {
+            continue;
+        }
+        let (start, spoken_end) = resolve_precise_word_timing(&request.cues, plan, min_start_sec);
+        if start < min_start_sec || start >= max_tl_end - 0.45 {
+            continue;
+        }
+        raw_matched.push(MatchedVisualPlan {
+            keyword: plan.keyword.clone(),
+            context_sentence: plan.context_sentence.clone(),
+            search_query: plan.search_query.clone(),
+            fallback_query: plan.fallback_query.clone(),
+            category: plan.category.clone(),
+            sfx_type: plan.sfx_type.clone(),
+            timeline_start: start,
+            spoken_end: spoken_end.min(max_tl_end),
+            importance: plan.importance,
+        });
+    }
+
+    raw_matched.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
+
+    let mut matched: Vec<MatchedVisualPlan> = Vec::new();
+    let mut seen_keywords = HashSet::new();
+    let mut seen_queries = HashSet::new();
+    let mut seen_concepts: Vec<(HashSet<String>, String)> = Vec::new();
+
+    for item in raw_matched {
+        let kw_norm = item.keyword.trim().to_lowercase();
+        let q_norm = item.search_query.trim().to_lowercase();
+        if !seen_keywords.insert(kw_norm.clone()) {
+            continue;
+        }
+        if !q_norm.is_empty() && !seen_queries.insert(q_norm) {
+            continue;
+        }
+
+        let toks = concept_tokens(&item.keyword);
+        let is_duplicate_concept = if !toks.is_empty() {
+            seen_concepts.iter().any(|(prev_toks, prev_cat)| {
+                if toks == *prev_toks {
+                    return true;
+                }
+                let inter = toks.intersection(prev_toks).count();
+                let min_len = toks.len().min(prev_toks.len());
+                prev_cat == &item.category && inter > 0 && inter == min_len
+            })
+        } else {
+            false
+        };
+        if is_duplicate_concept {
+            continue;
+        }
+
+        if let Some(prev) = matched.last() {
+            let min_spacing = if item.importance >= 8.5 && prev.importance >= 8.5 {
+                1.35
+            } else {
+                2.10
+            };
+            if (item.timeline_start - prev.timeline_start).abs() < min_spacing {
+                if item.importance > prev.importance + 1.5 && prev.timeline_start > min_start_sec + 3.0 {
+                    matched.pop();
+                    seen_concepts.pop();
+                } else {
+                    continue;
+                }
+            }
+        }
+
+        seen_concepts.push((toks, item.category.clone()));
+        matched.push(item);
+    }
+
+    let active_span = (max_tl_end - min_start_sec).max(4.0);
+    let max_items = ((active_span / 4.0).round() as usize).clamp(4, 14);
+    if matched.len() > max_items {
+        matched.sort_by(|a, b| {
+            b.importance
+                .total_cmp(&a.importance)
+                .then_with(|| a.timeline_start.total_cmp(&b.timeline_start))
+        });
+        matched.truncate(max_items);
+        matched.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
+    }
+
+    let mut resolved_windows: Vec<(MatchedVisualPlan, f64, f64)> = Vec::with_capacity(matched.len());
+    for i in 0..matched.len() {
+        let s = matched[i].timeline_start;
+        let spoken_e = matched[i].spoken_end.max(s + 0.35);
+        let has_next = i + 1 < matched.len();
+        let next_s = matched
+            .get(i + 1)
+            .map(|n| n.timeline_start)
+            .unwrap_or(max_tl_end);
+        let gap_to_next = next_s - spoken_e;
+
+        let e = if has_next && gap_to_next < 1.35 {
+            (spoken_e + 0.12).max(s + 0.45).min(next_s - 0.05).min(max_tl_end)
+        } else {
+            let cap = if has_next { next_s - 0.10 } else { max_tl_end };
+            (spoken_e + 1.50).max(s + 1.75).min(cap).min(max_tl_end)
+        };
+
+        if e - s >= 0.35 {
+            resolved_windows.push((matched[i].clone(), s, e));
+        }
+    }
+
+    let mut visual_cues = Vec::new();
+    let mut sfx_clips = Vec::new();
+    let mut used_urls = HashSet::new();
+    let total_plans = resolved_windows.len().max(1);
+    let cand_limit = if chosen_vision_model.is_some() { 4 } else { 3 };
+    let mut vision_verified_any = false;
+
+    for (idx, (plan, start, end)) in resolved_windows.into_iter().enumerate() {
+        if cancel_tok.is_cancelled() {
+            if !use_openai {
+                if let Some(ref vm) = chosen_vision_model {
+                    unload_model(&client, vm).await;
+                }
+            }
+            return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+        }
+        let pct = 28 + ((idx as u32 * 68) / total_plans as u32);
+        emit_visual_progress(
+            &app,
+            pct,
+            &format!("Mencari gambar \"{}\" ({}/{})...", plan.keyword, idx + 1, total_plans),
+            false,
+            None,
+        );
+
+        let mut cands = tokio::select! {
+            _ = cancel_tok.cancelled() => {
+                return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+            }
+            c = search_candidates_for_query(
+                &client,
+                &ffmpeg_bin,
+                &visual_cache_dir,
+                &plan.search_query,
+                &plan.category,
+                cand_limit,
+                Some(&used_urls),
+            ) => c,
+        };
+        let mut tried_fallback = false;
+        if cands.is_empty() {
+            if let Some(ref fq) = plan.fallback_query {
+                tried_fallback = true;
+                cands = tokio::select! {
+                    _ = cancel_tok.cancelled() => {
+                        return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+                    }
+                    c = search_candidates_for_query(
+                        &client,
+                        &ffmpeg_bin,
+                        &visual_cache_dir,
+                        fq,
+                        &plan.category,
+                        cand_limit,
+                        Some(&used_urls),
+                    ) => c,
+                };
+            }
+        }
+        if cands.is_empty() && plan.search_query != plan.keyword {
+            cands = tokio::select! {
+                _ = cancel_tok.cancelled() => {
+                    return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+                }
+                c = search_candidates_for_query(
+                    &client,
+                    &ffmpeg_bin,
+                    &visual_cache_dir,
+                    &plan.keyword,
+                    &plan.category,
+                    cand_limit,
+                    Some(&used_urls),
+                ) => c,
+            };
+        }
+        if cands.is_empty() {
+            continue;
+        }
+
+        if let Some(ref vm) = chosen_vision_model {
+            emit_visual_progress(
+                &app,
+                (pct + 2).min(97),
+                &format!("Verifikasi visual \"{}\" dengan Vision AI ({}/{})...", plan.keyword, idx + 1, total_plans),
+                false,
+                None,
+            );
+            let (reranked, best_score, best_rel, eval_ok) = rerank_candidates_with_vision(
+                &ai_client,
+                vm,
+                cands,
+                &plan.keyword,
+                &plan.context_sentence,
+                &topic_summary,
+                &plan.category,
+                request.ai_config.as_ref(),
+                Some(&cancel_tok),
+            )
+            .await;
+            if cancel_tok.is_cancelled() {
+                if !use_openai {
+                    unload_model(&client, vm).await;
+                }
+                return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+            }
+            if eval_ok {
+                vision_verified_any = true;
+            }
+            cands = reranked;
+
+            if eval_ok && best_score < 4.5 && !tried_fallback {
+                let retry_q = plan
+                    .fallback_query
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&plan.keyword);
+                if retry_q != plan.search_query {
+                    let fb_cands = tokio::select! {
+                        _ = cancel_tok.cancelled() => {
+                            return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+                        }
+                        c = search_candidates_for_query(
+                            &client,
+                            &ffmpeg_bin,
+                            &visual_cache_dir,
+                            retry_q,
+                            &plan.category,
+                            cand_limit,
+                            Some(&used_urls),
+                        ) => c,
+                    };
+                    if !fb_cands.is_empty() {
+                        let (fb_reranked, fb_score, fb_rel, fb_eval) = rerank_candidates_with_vision(
+                            &ai_client,
+                            vm,
+                            fb_cands,
+                            &plan.keyword,
+                            &plan.context_sentence,
+                            &topic_summary,
+                            &plan.category,
+                            request.ai_config.as_ref(),
+                            Some(&cancel_tok),
+                        )
+                        .await;
+                        if cancel_tok.is_cancelled() {
+                            if !use_openai {
+                                unload_model(&client, vm).await;
+                            }
+                            return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+                        }
+                        if fb_eval && (fb_score > best_score || (fb_rel && !best_rel)) {
+                            cands = fb_reranked;
+                        }
+                    }
+                }
+            }
+        }
+
+        used_urls.insert(cands[0].image_url.clone());
+        let active_path = cands[0].local_path.clone();
+        let visual_id = Uuid::new_v4().to_string();
+        let mut linked_sfx_id = None;
+
+        if let Some(sfx_item) = sfx_pack
+            .iter()
+            .find(|s| s.sfx_type == plan.sfx_type)
+            .or_else(|| sfx_pack.first())
+        {
+            let sfx_id = Uuid::new_v4().to_string();
+            let sfx_end = (start + sfx_item.duration).min(max_tl_end);
+            sfx_clips.push(GeneratedSfxClip {
+                id: sfx_id.clone(),
+                track: "sfx".to_string(),
+                name: format!("{} • {}", sfx_item.label, plan.keyword),
+                path: sfx_item.path.clone(),
+                source_start: 0.0,
+                duration: (sfx_end - start).max(0.12),
+                max_duration: sfx_item.duration,
+                timeline_start: (start * 1000.0).round() / 1000.0,
+                timeline_end: (sfx_end * 1000.0).round() / 1000.0,
+                volume: 0.90,
+                muted: false,
+                waveform_peaks: sfx_item.waveform_peaks.clone(),
+            });
+            linked_sfx_id = Some(sfx_id);
+        }
+
+        visual_cues.push(VisualOverlayCue {
+            id: visual_id,
+            keyword: plan.keyword.clone(),
+            query: plan.search_query.clone(),
+            timeline_start: (start * 1000.0).round() / 1000.0,
+            timeline_end: (end * 1000.0).round() / 1000.0,
+            x_pct: 50.0,
+            y_pct: 37.0,
+            width_pct: 76.0,
+            anim_mode: "pop".to_string(),
+            sfx_type: plan.sfx_type.clone(),
+            sfx_clip_id: linked_sfx_id,
+            active_path,
+            candidates: cands,
+        });
+    }
+
+    if let Some(ref vm) = chosen_vision_model {
+        if !use_openai {
+            unload_model(&client, vm).await;
+        }
+        if vision_verified_any {
+            model_used_label = format!("{model_used_label} + Vision: {vm}");
+        }
+    }
+
+    emit_visual_progress(
+        &app,
+        100,
+        &format!(
+            "Selesai! {} gambar referensi & {} SFX siap.",
+            visual_cues.len(),
+            sfx_clips.len()
+        ),
+        true,
+        None,
+    );
+
+    Ok(GenerateVisualSfxResponse {
+        visual_cues,
+        sfx_clips,
+        model_used: model_used_label,
+    })
+}

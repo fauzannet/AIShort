@@ -1,0 +1,1018 @@
+import React, { useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  Boxes,
+  Captions,
+  CheckCircle2,
+  Cpu,
+  Download,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  Globe,
+  HardDrive,
+  KeyRound,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
+import { useEditorStore } from "../store/useEditorStore";
+import { formatBytes } from "../lib/formatters";
+
+const WHISPER_META: Record<
+  string,
+  { role: string; badge: string; desc: string }
+> = {
+  tiny: {
+    role: "Speed",
+    badge: "Ultra Ringan • Cepat",
+    desc: "Sangat cepat untuk percobaan atau audio bersih pada perangkat dengan RAM terbatas.",
+  },
+  base: {
+    role: "Ringan",
+    badge: "Cepat • Hemat Memori",
+    desc: "Cocok untuk narasi jernih berbahasa Inggris maupun Indonesia berdurasi pendek.",
+  },
+  small: {
+    role: "Seimbang",
+    badge: "Direkomendasikan Harian",
+    desc: "Keseimbangan ideal antara kecepatan transkripsi GPU/CPU dan ketepatan kata harian.",
+  },
+  medium: {
+    role: "Studio",
+    badge: "Akurasi Tinggi (ID / EN)",
+    desc: "Presisi tinggi format Float16 untuk Bahasa Indonesia, campuran, dan pengucapan cepat.",
+  },
+  "large-v3-turbo": {
+    role: "Turbo",
+    badge: "Terbaru • Cepat & Akurat",
+    desc: "Arsitektur Whisper Large v3 Turbo Float16 dengan akurasi tinggi dan kecepatan optimal.",
+  },
+  "large-v3": {
+    role: "Ultra",
+    badge: "Presisi Maksimal (3 GB)",
+    desc: "Akurasi tertinggi kelas studio untuk audio ramai, aksen beragam, atau istilah teknis.",
+  },
+};
+
+export const ModelManagerModal: React.FC = () => {
+  const {
+    modelManagerOpen,
+    modelManagerTab,
+    setModelManagerOpen,
+    setModelManagerTab,
+    envStatus,
+    checkingEnv,
+    ollamaOnline,
+    installedModels,
+    recommendedModels,
+    pullingModels,
+    modelError,
+    refreshModels,
+    changeStorageDirectory,
+    downloadModel,
+    removeModel,
+    setSelectedVisionModel,
+    setSelectedDirectorModel,
+    aiProvider,
+    openaiBaseUrl,
+    openaiApiKey,
+    openaiModels,
+    openaiVisionModel,
+    openaiDirectorModel,
+    isLoadingOpenAiModels,
+    openaiError,
+    setAiProvider,
+    setOpenaiBaseUrl,
+    setOpenaiApiKey,
+    fetchOpenAiModels,
+    autoSelectBestModels,
+    whisperModels,
+    subtitleModelId,
+    setSubtitleModelId,
+    isGeneratingSubtitles,
+    isDownloadingWhisperModel,
+    subtitleProgress,
+    refreshWhisperModels,
+    runDownloadWhisperModel,
+    runDeleteWhisperModel,
+  } = useEditorStore(
+    useShallow((s) => ({
+      modelManagerOpen: s.modelManagerOpen,
+      modelManagerTab: s.modelManagerTab,
+      setModelManagerOpen: s.setModelManagerOpen,
+      setModelManagerTab: s.setModelManagerTab,
+      envStatus: s.envStatus,
+      checkingEnv: s.checkingEnv,
+      ollamaOnline: s.ollamaOnline,
+      installedModels: s.installedModels,
+      recommendedModels: s.recommendedModels,
+      pullingModels: s.pullingModels,
+      modelError: s.modelError,
+      refreshModels: s.refreshModels,
+      changeStorageDirectory: s.changeStorageDirectory,
+      downloadModel: s.downloadModel,
+      removeModel: s.removeModel,
+      setSelectedVisionModel: s.setSelectedVisionModel,
+      setSelectedDirectorModel: s.setSelectedDirectorModel,
+      aiProvider: s.aiProvider,
+      openaiBaseUrl: s.openaiBaseUrl,
+      openaiApiKey: s.openaiApiKey,
+      openaiModels: s.openaiModels,
+      openaiVisionModel: s.openaiVisionModel,
+      openaiDirectorModel: s.openaiDirectorModel,
+      isLoadingOpenAiModels: s.isLoadingOpenAiModels,
+      openaiError: s.openaiError,
+      setAiProvider: s.setAiProvider,
+      setOpenaiBaseUrl: s.setOpenaiBaseUrl,
+      setOpenaiApiKey: s.setOpenaiApiKey,
+      fetchOpenAiModels: s.fetchOpenAiModels,
+      autoSelectBestModels: s.autoSelectBestModels,
+      whisperModels: s.whisperModels,
+      subtitleModelId: s.subtitleModelId,
+      setSubtitleModelId: s.setSubtitleModelId,
+      isGeneratingSubtitles: s.isGeneratingSubtitles,
+      isDownloadingWhisperModel: s.isDownloadingWhisperModel,
+      subtitleProgress: s.subtitleProgress,
+      refreshWhisperModels: s.refreshWhisperModels,
+      runDownloadWhisperModel: s.runDownloadWhisperModel,
+      runDeleteWhisperModel: s.runDeleteWhisperModel,
+    }))
+  );
+
+  const [customModel, setCustomModel] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [modelSearchQuery, setModelSearchQuery] = useState("");
+
+  useEffect(() => {
+    if (modelManagerOpen) {
+      void refreshModels();
+      void refreshWhisperModels();
+    }
+  }, [modelManagerOpen, refreshModels, refreshWhisperModels]);
+
+  if (!modelManagerOpen) return null;
+
+  const handleRefreshAll = () => {
+    void refreshModels();
+    void refreshWhisperModels();
+    if (modelManagerTab === "openai" || aiProvider === "openai") {
+      void fetchOpenAiModels(false);
+    }
+  };
+
+  const filteredOpenAiModels = openaiModels.filter((m) => {
+    const q = modelSearchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return m.id.toLowerCase().includes(q) || m.ownedBy.toLowerCase().includes(q);
+  });
+
+  const handleChangeModelsFolder = async () => {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "Pilih Folder Penyimpanan & Download Model AI",
+      defaultPath: envStatus?.storageDir,
+    });
+    if (typeof selected === "string" && selected.trim()) {
+      await changeStorageDirectory(selected);
+    }
+  };
+
+  const handlePullCustom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!customModel.trim()) return;
+    const target = customModel.trim();
+    setCustomModel("");
+    await downloadModel(target);
+  };
+
+  const hw = envStatus?.hardware;
+  const isModelInstalled = (target: string) =>
+    installedModels.some(
+      (m) =>
+        m.name.toLowerCase() === target.toLowerCase() ||
+        m.name.toLowerCase() === `${target.toLowerCase()}:latest`
+    );
+
+  const handleInstallRecommendedPair = async () => {
+    if (!hw) return;
+    if (!isModelInstalled(hw.recommendedVisionModel)) {
+      await downloadModel(hw.recommendedVisionModel);
+    } else {
+      setSelectedVisionModel(hw.recommendedVisionModel);
+    }
+    if (
+      hw.recommendedDirectorModel !== hw.recommendedVisionModel &&
+      !isModelInstalled(hw.recommendedDirectorModel)
+    ) {
+      await downloadModel(hw.recommendedDirectorModel);
+    } else {
+      setSelectedDirectorModel(hw.recommendedDirectorModel);
+    }
+  };
+
+  const whisperCatalog =
+    whisperModels.length > 0
+      ? whisperModels
+      : [
+          { id: "tiny", label: "Tiny Float16", sizeLabel: "~75 MB", installed: false },
+          { id: "base", label: "Base Float16", sizeLabel: "~142 MB", installed: false },
+          { id: "small", label: "Small Float16", sizeLabel: "~466 MB", installed: false },
+          { id: "medium", label: "Medium Float16", sizeLabel: "~1.46 GB", installed: false },
+          { id: "large-v3-turbo", label: "Large v3 Turbo Float16", sizeLabel: "~1.55 GB", installed: false },
+          { id: "large-v3", label: "Large v3 Float16", sizeLabel: "~2.95 GB", installed: false },
+        ];
+  const whisperReadyCount = whisperCatalog.filter((m) => m.installed).length;
+  const activeWhisper =
+    whisperCatalog.find((m) => m.id === subtitleModelId) ?? whisperCatalog[2];
+  const whisperBusy = isDownloadingWhisperModel || isGeneratingSubtitles;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+      <div className="flex max-h-[88vh] w-full max-w-4xl flex-col rounded-xl border border-[#2c2c32] bg-[#1b1b1e] overflow-hidden shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[#2c2c32] bg-[#161618] px-5 py-3.5 shrink-0">
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#242429] border border-[#32323a] text-[#74a8b3]">
+              <Boxes className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                AI Model Manager
+              </h2>
+              <p className="text-xs text-zinc-400">
+                Kelola model Vision, Director (Ollama) &amp; Auto Caption (Whisper Float16) secara lokal
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleRefreshAll}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#2c2c32] bg-[#242429] px-3 py-1.5 text-xs text-zinc-300 hover:text-white transition"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+            <button
+              onClick={() => setModelManagerOpen(false)}
+              className="rounded-md border border-[#2c2c32] bg-[#242429] p-1.5 text-zinc-400 hover:text-white transition"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 border-b border-[#26262b] bg-[#141416] px-5 py-2 shrink-0">
+          <button
+            onClick={() => setModelManagerTab("ollama")}
+            className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition ${
+              modelManagerTab === "ollama"
+                ? "border-[#74a8b3]/60 bg-[#5a9ca8]/15 text-[#74a8b3]"
+                : "border-transparent bg-transparent text-zinc-400 hover:bg-[#1e1e24] hover:text-zinc-200"
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            <span>Ollama Lokal</span>
+            <span className="rounded bg-[#222228] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+              {installedModels.length}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setModelManagerTab("openai")}
+            className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition ${
+              modelManagerTab === "openai"
+                ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-200"
+                : "border-transparent bg-transparent text-zinc-400 hover:bg-[#1e1e24] hover:text-zinc-200"
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            <span>OpenAI API / 9router</span>
+            <span className="rounded bg-[#222228] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+              {openaiModels.length}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setModelManagerTab("whisper")}
+            className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition ${
+              modelManagerTab === "whisper"
+                ? "border-violet-400/60 bg-violet-500/15 text-violet-200"
+                : "border-transparent bg-transparent text-zinc-400 hover:bg-[#1e1e24] hover:text-zinc-200"
+            }`}
+          >
+            <Captions className="h-3.5 w-3.5" />
+            <span>Auto Caption (Whisper Float16)</span>
+            <span className="rounded bg-[#222228] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+              {whisperReadyCount}/{whisperCatalog.length}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {modelManagerTab === "ollama" ? (
+            <>
+              {hw && (
+                <div className="rounded-lg border border-[#74a8b3]/30 bg-[#141b1e] p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#74a8b3]">
+                      <Sparkles className="h-4 w-4" />
+                      <span>Rekomendasi Sesuai Spesifikasi Device ({hw.deviceTier})</span>
+                    </div>
+                    <span className="inline-flex items-center gap-1.5 rounded bg-[#242429] border border-[#32323a] px-2 py-0.5 text-[11px] text-zinc-300">
+                      <Cpu className="h-3 w-3 text-[#74a8b3]" />
+                      {hw.gpuName}
+                      {hw.gpuVramGb ? ` • ${hw.gpuVramGb.toFixed(1)} GB VRAM` : ""}
+                      {` • ${hw.ramGb.toFixed(1)} GB RAM`}
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-zinc-300 leading-relaxed">
+                    {hw.recommendationReason}
+                  </p>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="rounded bg-[#1b1b1e] border border-[#2c2c32] px-2.5 py-1 text-zinc-200">
+                        Vision: <strong className="text-[#74a8b3]">{hw.recommendedVisionModel}</strong>
+                      </span>
+                      <span className="rounded bg-[#1b1b1e] border border-[#2c2c32] px-2.5 py-1 text-zinc-200">
+                        Director: <strong className="text-white">{hw.recommendedDirectorModel}</strong>
+                      </span>
+                    </div>
+
+                    <button
+                      onClick={() => void handleInstallRecommendedPair()}
+                      disabled={!ollamaOnline || Object.keys(pullingModels).length > 0}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#5a9ca8] px-3.5 py-1.5 text-xs font-semibold text-[#0b0c0e] hover:bg-[#6cb0bd] disabled:opacity-40 transition"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {isModelInstalled(hw.recommendedVisionModel) &&
+                      isModelInstalled(hw.recommendedDirectorModel)
+                        ? "Gunakan Rekomendasi"
+                        : "Download & Pakai Rekomendasi"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {envStatus && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#2c2c32] bg-[#141416] px-4 py-3 text-xs">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <HardDrive className="h-4 w-4 text-[#74a8b3] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[11px] text-zinc-400">
+                        Lokasi Download Model AI (OLLAMA_MODELS &amp; Whisper)
+                      </div>
+                      <div className="font-mono text-zinc-200 truncate">
+                        {envStatus.modelsDir}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void handleChangeModelsFolder()}
+                    disabled={checkingEnv || Object.keys(pullingModels).length > 0}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#32323a] bg-[#242429] px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-[#74a8b3] hover:text-[#74a8b3] disabled:opacity-40 transition shrink-0"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Ubah Lokasi...
+                  </button>
+                </div>
+              )}
+
+              {!ollamaOnline && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+                  Daemon Ollama saat ini offline. Buka Environment Setup untuk menyalakan Ollama secara otomatis.
+                </div>
+              )}
+
+              <form onSubmit={(e) => void handlePullCustom(e)} className="flex gap-2">
+                <input
+                  type="text"
+                  value={customModel}
+                  onChange={(e) => setCustomModel(e.target.value)}
+                  placeholder="Nama custom model Ollama (contoh: qwen2.5vl:7b atau llama3.1:8b)"
+                  className="flex-1 rounded-md border border-[#2c2c32] bg-[#141416] px-3.5 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:border-[#74a8b3] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!ollamaOnline || !customModel.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#5a9ca8] px-4 py-2 text-xs font-semibold text-[#0b0c0e] hover:bg-[#6cb0bd] disabled:opacity-40 transition"
+                >
+                  <Plus className="h-4 w-4" />
+                  Download Custom
+                </button>
+              </form>
+
+              {modelError && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+                  {modelError}
+                </div>
+              )}
+
+              {Object.keys(pullingModels).length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-[#74a8b3]">
+                    Sedang Mengunduh
+                  </div>
+                  {Object.values(pullingModels).map((pull) => (
+                    <div
+                      key={pull.modelName}
+                      className="rounded-lg border border-[#2c2c32] bg-[#141416] p-3.5 space-y-2"
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-white flex items-center gap-2">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#74a8b3]" />
+                          {pull.modelName}
+                        </span>
+                        <span className="font-mono text-[#74a8b3]">
+                          {pull.percent.toFixed(1)}%
+                          {pull.speedMbps > 0 ? ` • ${pull.speedMbps.toFixed(1)} MB/s` : ""}
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-[#242429]">
+                        <div
+                          className="h-full rounded-full bg-[#5a9ca8] transition-all duration-150"
+                          style={{ width: `${Math.min(100, Math.max(2, pull.percent))}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                        <span>{pull.status}</span>
+                        {pull.total > 0 && (
+                          <span className="font-mono">
+                            {formatBytes(pull.completed)} / {formatBytes(pull.total)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  Katalog Model Terkurasi
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {recommendedModels.map((rec) => {
+                    const isPulling = Boolean(pullingModels[rec.name]);
+                    const isDeviceMatch =
+                      hw &&
+                      (rec.name === hw.recommendedVisionModel ||
+                        rec.name === hw.recommendedDirectorModel);
+
+                    return (
+                      <div
+                        key={rec.name}
+                        className={`flex flex-col justify-between rounded-lg border p-3.5 gap-3 ${
+                          isDeviceMatch
+                            ? "border-[#74a8b3]/45 bg-[#141a1d]"
+                            : "border-[#2c2c32] bg-[#141416]"
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-semibold text-white">
+                                {rec.name}
+                              </span>
+                              {isDeviceMatch && (
+                                <span className="rounded bg-[#5a9ca8]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#74a8b3]">
+                                  Cocok Device
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                                  rec.role === "Vision"
+                                    ? "bg-[#5a9ca8]/15 text-[#74a8b3]"
+                                    : "bg-zinc-700/50 text-zinc-200"
+                                }`}
+                              >
+                                {rec.role}
+                              </span>
+                              <span className="rounded bg-[#242429] px-2 py-0.5 text-[10px] text-zinc-300">
+                                {rec.sizeLabel}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="mt-1 text-[11px] font-medium text-emerald-400">
+                            {rec.badge}
+                          </div>
+                          <p className="mt-1.5 text-xs text-zinc-400 leading-relaxed">
+                            {rec.description}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-2 border-t border-[#24242a]">
+                          {rec.installed ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
+                              <CheckCircle2 className="h-3.5 w-3.5" /> Terinstal
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-zinc-500">Siap diunduh</span>
+                          )}
+
+                          {!rec.installed ? (
+                            <button
+                              onClick={() => void downloadModel(rec.name)}
+                              disabled={!ollamaOnline || isPulling}
+                              className="inline-flex items-center gap-1.5 rounded-md bg-[#242429] border border-[#32323a] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:border-[#74a8b3] hover:text-[#74a8b3] disabled:opacity-40 transition"
+                            >
+                              {isPulling ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Download className="h-3.5 w-3.5" />
+                              )}
+                              Download Model
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => {
+                                if (rec.role === "Vision") {
+                                  setSelectedVisionModel(rec.name);
+                                } else {
+                                  setSelectedDirectorModel(rec.name);
+                                }
+                                setModelManagerOpen(false);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md bg-[#242429] border border-[#74a8b3]/40 px-3 py-1.5 text-xs font-medium text-[#74a8b3] hover:bg-[#5a9ca8]/10 transition"
+                            >
+                              Pakai Model
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  Model Terinstal di Mesin Ini ({installedModels.length})
+                </div>
+                {installedModels.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-[#2c2c32] py-6 text-center text-xs text-zinc-500">
+                    Belum ada model terinstal. Unduh minimal 1 Vision Model dan 1 Director Model di atas.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#24242a] rounded-lg border border-[#2c2c32] bg-[#141416]">
+                    {installedModels.map((m) => (
+                      <div
+                        key={m.name}
+                        className="flex items-center justify-between px-4 py-3 text-xs"
+                      >
+                        <div className="flex items-center gap-3">
+                          <span className="font-semibold text-zinc-100">{m.name}</span>
+                          <span className="rounded bg-[#242429] px-2 py-0.5 text-[11px] text-zinc-400">
+                            {m.sizeLabel}
+                          </span>
+                          {m.isVision && (
+                            <span className="rounded bg-[#5a9ca8]/15 px-2 py-0.5 text-[10px] font-medium text-[#74a8b3]">
+                              Vision
+                            </span>
+                          )}
+                          {m.isDirector && (
+                            <span className="rounded bg-zinc-700/50 px-2 py-0.5 text-[10px] font-medium text-zinc-200">
+                              Director
+                            </span>
+                          )}
+                        </div>
+
+                        <button
+                          onClick={() => void removeModel(m.name)}
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 transition"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Hapus
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : modelManagerTab === "openai" ? (
+            <>
+              <div className="rounded-lg border border-emerald-500/35 bg-[#121c18] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                    <Globe className="h-4 w-4" />
+                    <span>OpenAI-Compatible API (9router / OpenAI / OpenRouter / LM Studio)</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => setAiProvider("ollama")}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
+                        aiProvider === "ollama"
+                          ? "border-[#74a8b3]/60 bg-[#5a9ca8]/20 text-[#74a8b3]"
+                          : "border-[#2c2c32] bg-[#1a1a1f] text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      Ollama Lokal
+                    </button>
+                    <button
+                      onClick={() => setAiProvider("openai")}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
+                        aiProvider === "openai"
+                          ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                          : "border-[#2c2c32] bg-[#1a1a1f] text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {aiProvider === "openai" ? "Aktif: API OpenAI" : "Aktifkan API OpenAI"}
+                    </button>
+                  </div>
+                </div>
+                <p className="text-xs text-zinc-300 leading-relaxed">
+                  Gunakan AI router lokal seperti <strong>9router</strong> atau endpoint OpenAI-compatible lain untuk analisis frame Vision, penyusunan alur Director, serta verifikasi gambar Auto Visual &amp; SFX.
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-[#2c2c32] bg-[#141416] p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-medium text-zinc-400">Preset Cepat:</span>
+                  {[
+                    { label: "9router Lokal", url: "http://localhost:20128/v1" },
+                    { label: "OpenAI Resmi", url: "https://api.openai.com/v1" },
+                    { label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
+                    { label: "LM Studio", url: "http://localhost:1234/v1" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setOpenaiBaseUrl(preset.url)}
+                      className={`rounded border px-2.5 py-1 text-[11px] transition ${
+                        openaiBaseUrl.trim() === preset.url
+                          ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-200"
+                          : "border-[#2f2f38] bg-[#1b1b20] text-zinc-300 hover:border-zinc-500"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-zinc-300">
+                      Base URL Endpoint
+                    </label>
+                    <input
+                      type="text"
+                      value={openaiBaseUrl}
+                      onChange={(e) => setOpenaiBaseUrl(e.target.value)}
+                      placeholder="http://localhost:20128/v1"
+                      className="w-full rounded-md border border-[#2c2c32] bg-[#101013] px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-400 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                      <KeyRound className="h-3 w-3 text-zinc-400" />
+                      <span>API Key (opsional untuk router lokal)</span>
+                    </label>
+                    <div className="relative flex items-center">
+                      <input
+                        type={showApiKey ? "text" : "password"}
+                        value={openaiApiKey}
+                        onChange={(e) => setOpenaiApiKey(e.target.value)}
+                        placeholder="sk-..."
+                        className="w-full rounded-md border border-[#2c2c32] bg-[#101013] pl-3 pr-9 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-400 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKey((v) => !v)}
+                        title={showApiKey ? "Sembunyikan API Key" : "Lihat API Key"}
+                        className="absolute right-2 p-1 text-zinc-400 hover:text-zinc-200"
+                      >
+                        {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="text-[11px] text-zinc-400">
+                    {openaiModels.length > 0 ? (
+                      <span className="inline-flex items-center gap-1.5 text-emerald-400 font-medium">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {openaiModels.length} model tersedia dari endpoint
+                      </span>
+                    ) : (
+                      <span>Klik tombol di samping untuk mengambil daftar model (/models)</span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={autoSelectBestModels}
+                      disabled={openaiModels.length === 0}
+                      className="rounded-md border border-[#32464b] bg-[#1c2629] px-3 py-1.5 text-xs font-medium text-[#74a8b3] hover:bg-[#233135] disabled:opacity-40 transition"
+                    >
+                      Auto Pilih
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiProvider("openai");
+                        void fetchOpenAiModels(false);
+                      }}
+                      disabled={isLoadingOpenAiModels}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-[#08120e] hover:bg-emerald-400 disabled:opacity-50 transition"
+                    >
+                      {isLoadingOpenAiModels ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      {isLoadingOpenAiModels ? "Mengambil Model..." : "Ambil Daftar Model"}
+                    </button>
+                  </div>
+                </div>
+
+                {openaiError && (
+                  <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+                    {openaiError}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-[#2c2c32] bg-[#141416] p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Pilih Model AI dari Daftar ({filteredOpenAiModels.length})
+                  </div>
+                  <div className="relative w-full sm:w-64">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                    <input
+                      type="text"
+                      value={modelSearchQuery}
+                      onChange={(e) => setModelSearchQuery(e.target.value)}
+                      placeholder="Filter nama model..."
+                      className="w-full rounded-md border border-[#2c2c32] bg-[#101013] pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-[#74a8b3] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+                      <Eye className="h-3.5 w-3.5 text-[#74a8b3]" />
+                      <span>Vision Model (Analisis Frame &amp; Verifikasi Gambar)</span>
+                    </label>
+                    <select
+                      value={openaiVisionModel}
+                      onChange={(e) => {
+                        if (aiProvider !== "openai") setAiProvider("openai");
+                        setSelectedVisionModel(e.target.value);
+                      }}
+                      disabled={filteredOpenAiModels.length === 0 && !openaiVisionModel}
+                      className="w-full rounded-md border border-[#2f2f38] bg-[#101013] px-3 py-2 text-xs font-medium text-zinc-100 focus:border-emerald-400 focus:outline-none cursor-pointer disabled:opacity-50"
+                    >
+                      {filteredOpenAiModels.length === 0 && !openaiVisionModel ? (
+                        <option value="">Ambil daftar model terlebih dahulu</option>
+                      ) : (
+                        <>
+                          {openaiVisionModel &&
+                            !filteredOpenAiModels.some((m) => m.id === openaiVisionModel) && (
+                              <option value={openaiVisionModel}>{openaiVisionModel}</option>
+                            )}
+                          {filteredOpenAiModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.id} ({m.ownedBy})
+                            </option>
+                          ))}
+                        </>
+                      )}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+                      <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                      <span>Director Model (Naskah, Cut &amp; Kata Kunci)</span>
+                    </label>
+                    <select
+                      value={openaiDirectorModel}
+                      onChange={(e) => {
+                        if (aiProvider !== "openai") setAiProvider("openai");
+                        setSelectedDirectorModel(e.target.value);
+                      }}
+                      disabled={filteredOpenAiModels.length === 0 && !openaiDirectorModel}
+                      className="w-full rounded-md border border-[#2f2f38] bg-[#101013] px-3 py-2 text-xs font-medium text-zinc-100 focus:border-emerald-400 focus:outline-none cursor-pointer disabled:opacity-50"
+                    >
+                      {filteredOpenAiModels.length === 0 && !openaiDirectorModel ? (
+                        <option value="">Ambil daftar model terlebih dahulu</option>
+                      ) : (
+                        <>
+                          {openaiDirectorModel &&
+                            !filteredOpenAiModels.some((m) => m.id === openaiDirectorModel) && (
+                              <option value={openaiDirectorModel}>{openaiDirectorModel}</option>
+                            )}
+                          {filteredOpenAiModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.id} ({m.ownedBy})
+                            </option>
+                          ))}
+                        </>
+                      )}
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="rounded-lg border border-violet-500/35 bg-[#171522] p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-violet-300">
+                    <Captions className="h-4 w-4" />
+                    <span>Whisper Auto Caption • Presisi Penuh Float16</span>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium ${
+                      activeWhisper?.installed
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                        : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                    }`}
+                  >
+                    {activeWhisper?.installed ? (
+                      <>
+                        <CheckCircle2 className="h-3 w-3" />
+                        Model Aktif Siap
+                      </>
+                    ) : (
+                      "Perlu Diunduh"
+                    )}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="text-zinc-300">
+                    Model aktif saat ini:{" "}
+                    <strong className="text-white">{activeWhisper?.label}</strong>{" "}
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      ({activeWhisper?.sizeLabel})
+                    </span>
+                  </div>
+                  {envStatus && (
+                    <button
+                      onClick={() => void handleChangeModelsFolder()}
+                      disabled={checkingEnv || whisperBusy}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#32323a] bg-[#242429] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-violet-400 hover:text-violet-200 disabled:opacity-40 transition"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Ubah Lokasi Storage
+                    </button>
+                  )}
+                </div>
+
+                {envStatus && (
+                  <div className="flex items-center gap-2 text-[11px] text-zinc-400 pt-1 border-t border-violet-500/15">
+                    <HardDrive className="h-3.5 w-3.5 text-violet-400 shrink-0" />
+                    <span className="truncate font-mono">
+                      {envStatus.storageDir}\whisper-models
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {isDownloadingWhisperModel && subtitleProgress && (
+                <div className="rounded-lg border border-violet-500/40 bg-[#141416] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-white flex items-center gap-2">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />
+                      {subtitleProgress.message}
+                    </span>
+                    <span className="font-mono text-violet-300">
+                      {subtitleProgress.pct}%
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-[#242429]">
+                    <div
+                      className="h-full rounded-full bg-violet-400 transition-all duration-150"
+                      style={{ width: `${Math.min(100, Math.max(3, subtitleProgress.pct))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  Katalog Model Whisper (Float16)
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {whisperCatalog.map((wm) => {
+                    const meta = WHISPER_META[wm.id] ?? {
+                      role: "Float16",
+                      badge: "Model Speech-to-Text",
+                      desc: "Model Whisper Float16 presisi penuh untuk transkripsi audio.",
+                    };
+                    const isSelected = subtitleModelId === wm.id;
+
+                    return (
+                      <div
+                        key={wm.id}
+                        className={`flex flex-col justify-between rounded-lg border p-3.5 gap-3 transition ${
+                          isSelected
+                            ? "border-violet-400/60 bg-[#1a1724]"
+                            : "border-[#2c2c32] bg-[#141416]"
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-sm font-semibold text-white truncate">
+                                {wm.label}
+                              </span>
+                              {isSelected && (
+                                <span className="rounded bg-violet-500/25 border border-violet-400/40 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200 shrink-0">
+                                  Dipilih
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="rounded bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-300">
+                                {meta.role}
+                              </span>
+                              <span className="rounded bg-[#242429] px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                                {wm.sizeLabel}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="mt-1 text-[11px] font-medium text-emerald-400">
+                            {meta.badge}
+                          </div>
+                          <p className="mt-1.5 text-xs text-zinc-400 leading-relaxed">
+                            {meta.desc}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-2 border-t border-[#24242a] gap-2">
+                          {wm.installed ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
+                              <CheckCircle2 className="h-3.5 w-3.5" /> Terinstal
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-zinc-500">
+                              Format Float16 siap diunduh
+                            </span>
+                          )}
+
+                          <div className="flex items-center gap-1.5">
+                            {!wm.installed ? (
+                              <button
+                                onClick={() => void runDownloadWhisperModel(wm.id)}
+                                disabled={whisperBusy}
+                                className="inline-flex items-center gap-1.5 rounded-md bg-violet-600/80 hover:bg-violet-500 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40 transition"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Download Float16
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  onClick={() => {
+                                    setSubtitleModelId(wm.id);
+                                  }}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-3 py-1.5 text-xs font-medium transition ${
+                                    isSelected
+                                      ? "border-violet-400/60 bg-violet-500/20 text-violet-200"
+                                      : "border-violet-500/40 bg-[#242429] text-violet-300 hover:bg-violet-500/15"
+                                  }`}
+                                >
+                                  {isSelected ? "Aktif" : "Pakai Model"}
+                                </button>
+                                <button
+                                  onClick={() => void runDeleteWhisperModel(wm.id)}
+                                  disabled={whisperBusy}
+                                  title="Hapus file model Float16 lokal"
+                                  className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40 transition"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
