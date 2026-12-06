@@ -222,6 +222,8 @@ pub struct ExportVideoRequest {
     pub audio_duration: f64,
     pub output_path: String,
     pub scale_mode: String,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
     pub target_fps: Option<u32>,
     pub transition_mode: Option<String>,
     pub audio_clips: Option<Vec<AudioTimelineClip>>,
@@ -2403,6 +2405,25 @@ fn escape_drawtext_text(raw: &str) -> String {
         .replace('%', "\\%")
 }
 
+fn resolve_export_dimensions(aspect_ratio: Option<&str>) -> (u32, u32) {
+    match aspect_ratio.unwrap_or("9:16").trim() {
+        "16:9" => (1920, 1080),
+        "1:1" => (1080, 1080),
+        "4:5" => (1080, 1350),
+        _ => (1080, 1920),
+    }
+}
+
+fn resolve_xfade_name(transition_mode: Option<&str>) -> Option<&'static str> {
+    match transition_mode.unwrap_or("cut").trim() {
+        "fade" => Some("fade"),
+        "dissolve" => Some("dissolve"),
+        "slide" => Some("slideleft"),
+        "zoom" => Some("fadeblack"),
+        _ => None,
+    }
+}
+
 async fn run_ffmpeg_export_attempt(
     app: &AppHandle,
     state: &AppState,
@@ -2417,15 +2438,13 @@ async fn run_ffmpeg_export_attempt(
     let mut cmd = create_tokio_command(ffmpeg_bin);
     cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
 
-    let use_fade = request
-        .transition_mode
-        .as_deref()
-        .map(|m| m == "fade")
-        .unwrap_or(false)
+    let (out_w, out_h) = resolve_export_dimensions(request.aspect_ratio.as_deref());
+    let xfade_name = resolve_xfade_name(request.transition_mode.as_deref());
+    let use_fade = xfade_name.is_some()
         && request.clips.len() >= 2
         && request.clips.iter().all(|c| c.duration >= 0.6);
 
-    let fade_dur = if use_fade { 0.16_f64 } else { 0.0 };
+    let fade_dur = if use_fade { 0.18_f64 } else { 0.0 };
 
     let mut video_has_audio = Vec::with_capacity(request.clips.len());
     for (i, clip) in request.clips.iter().enumerate() {
@@ -2552,17 +2571,17 @@ async fn run_ffmpeg_export_attempt(
             _ => {}
         }
 
-        let target_w = (((1080.0 * zoom) / 2.0).round() as i32 * 2).max(1080);
-        let target_h = (((1920.0 * zoom) / 2.0).round() as i32 * 2).max(1920);
+        let target_w = ((((out_w as f64) * zoom) / 2.0).round() as i32 * 2).max(out_w as i32);
+        let target_h = ((((out_h as f64) * zoom) / 2.0).round() as i32 * 2).max(out_h as i32);
         let scale_filter = if request.scale_mode == "fit" && zoom <= 1.01 {
-            "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black".to_string()
+            format!("scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black")
         } else if request.scale_mode == "fit" {
             format!(
-                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad=max(iw\\,1080):max(ih\\,1920):(ow-iw)/2:(oh-ih)/2:color=black,crop=1080:1920:'max(0,min(iw-1080,(iw-1080)/2+({pan_x:.3})*(iw-1080)/2))':'max(0,min(ih-1920,(ih-1920)/2+({pan_y:.3})*(ih-1920)/2))'"
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad=max(iw\\,{out_w}):max(ih\\,{out_h}):(ow-iw)/2:(oh-ih)/2:color=black,crop={out_w}:{out_h}:'max(0,min(iw-{out_w},(iw-{out_w})/2+({pan_x:.3})*(iw-{out_w})/2))':'max(0,min(ih-{out_h},(ih-{out_h})/2+({pan_y:.3})*(ih-{out_h})/2))'"
             )
         } else {
             format!(
-                "scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop=1080:1920:'max(0,min(iw-1080,(iw-1080)/2+({pan_x:.3})*(iw-1080)/2))':'max(0,min(ih-1920,(ih-1920)/2+({pan_y:.3})*(ih-1920)/2))'"
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}:'max(0,min(iw-{out_w},(iw-{out_w})/2+({pan_x:.3})*(iw-{out_w})/2))':'max(0,min(ih-{out_h},(ih-{out_h})/2+({pan_y:.3})*(ih-{out_h})/2))'"
             )
         };
         xforms.push(scale_filter);
@@ -2602,7 +2621,7 @@ async fn run_ffmpeg_export_attempt(
         "[vbase]"
     };
 
-    if use_fade && request.clips.len() >= 2 {
+    if let (true, Some(xf_name)) = (use_fade && request.clips.len() >= 2, xfade_name) {
         let mut prev_label = "[v0]".to_string();
         let mut offset = request.clips[0].duration;
         for i in 1..request.clips.len() {
@@ -2613,7 +2632,7 @@ async fn run_ffmpeg_export_attempt(
                 format!("[xf{i}]")
             };
             filter_parts.push(format!(
-                "{prev_label}[v{i}]xfade=transition=fade:duration={fade_dur:.3}:offset={offset:.4}{out_label}"
+                "{prev_label}[v{i}]xfade=transition={xf_name}:duration={fade_dur:.3}:offset={offset:.4}{out_label}"
             ));
             prev_label = out_label;
             offset += request.clips[i].duration;
@@ -2638,8 +2657,9 @@ async fn run_ffmpeg_export_attempt(
     if has_visuals {
         for (vi, vc) in active_visuals.iter().enumerate() {
             let in_idx = visual_input_start + vi;
-            let raw_w = (1080.0 * (vc.width_pct.clamp(16.0, 88.0) / 100.0)).round() as u32;
+            let raw_w = ((out_w as f64) * (vc.width_pct.clamp(16.0, 88.0) / 100.0)).round() as u32;
             let target_w = ((raw_w / 2) * 2).max(160);
+            let max_vis_h = ((((out_h as f64) * 0.52) / 2.0).round() as u32 * 2).max(200);
             let x_ratio = (vc.x_pct / 100.0).clamp(0.1, 0.9);
             let y_ratio = (vc.y_pct / 100.0).clamp(0.1, 0.85);
             let ts = vc.timeline_start.max(0.0);
@@ -2652,11 +2672,11 @@ async fn run_ffmpeg_export_attempt(
 
             if anim == "none" {
                 filter_parts.push(format!(
-                    "[{in_idx}:v]scale={target_w}:960:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba{scaled_label}"
+                    "[{in_idx}:v]scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba{scaled_label}"
                 ));
             } else {
                 filter_parts.push(format!(
-                    "[{in_idx}:v]scale={target_w}:960:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,loop=loop=-1:size=1:start=0,fps={target_fps},trim=duration={vis_dur:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d={fade_d:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}:alpha=1,setpts=PTS+{ts:.4}/TB{scaled_label}"
+                    "[{in_idx}:v]scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,loop=loop=-1:size=1:start=0,fps={target_fps},trim=duration={vis_dur:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d={fade_d:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}:alpha=1,setpts=PTS+{ts:.4}/TB{scaled_label}"
                 ));
             }
 
@@ -2758,7 +2778,7 @@ async fn run_ffmpeg_export_attempt(
             color: "yellow".to_string(),
             bg_style: "outline".to_string(),
         });
-        let ass_doc = build_ass_subtitle_document(sub_cues, &style, 1080, 1920);
+        let ass_doc = build_ass_subtitle_document(sub_cues, &style, out_w, out_h);
         let ass_file = std::env::temp_dir().join(format!("autocut_subs_{}.ass", Uuid::new_v4()));
         fs::write(&ass_file, ass_doc)
             .map_err(|e| format!("Gagal menulis file subtitle sementara: {e}"))?;
@@ -3015,7 +3035,10 @@ async fn run_ffmpeg_export_attempt(
                         total_seconds,
                         encoder_used: encoder.to_string(),
                         fallback_triggered,
-                        message: format!("Merender video 9:16 menggunakan {encoder}..."),
+                        message: format!(
+            "Merender video {} ({out_w}x{out_h}) menggunakan {encoder}...",
+            request.aspect_ratio.as_deref().unwrap_or("9:16")
+        ),
                         done: false,
                     },
                 );
@@ -3075,6 +3098,7 @@ pub async fn export_vertical_video(
         .map(|g| g.clone())
         .unwrap_or_else(|_| "libx264".to_string());
 
+    let (out_w, out_h) = resolve_export_dimensions(request.aspect_ratio.as_deref());
     let _ = app.emit(
         "export-progress",
         ExportProgressEvent {
@@ -3083,7 +3107,7 @@ pub async fn export_vertical_video(
             total_seconds: request.audio_duration,
             encoder_used: primary_encoder.clone(),
             fallback_triggered: false,
-            message: format!("Memulai ekspor 1080x1920 {target_fps}fps dengan {primary_encoder}..."),
+            message: format!("Memulai ekspor {out_w}x{out_h} {target_fps}fps dengan {primary_encoder}..."),
             done: false,
         },
     );
@@ -3163,4 +3187,95 @@ pub async fn export_vertical_video(
         duration: request.audio_duration,
         fps: target_fps,
     })
+}
+
+#[tauri::command]
+pub async fn detect_speech_segments(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    source_start: f64,
+    duration: f64,
+) -> Result<Vec<(f64, f64)>, String> {
+    let media_path = Path::new(&path);
+    if !media_path.is_file() || duration <= 0.4 {
+        return Ok(Vec::new());
+    }
+    let (ffmpeg_bin, ffprobe_bin) = get_ffmpeg_and_ffprobe(&app, &state)?;
+    if !has_audio_stream(&ffprobe_bin, media_path) {
+        return Ok(Vec::new());
+    }
+
+    let ss = source_start.max(0.0);
+    let dur = duration.max(0.4);
+    let mut cmd = create_tokio_command(&ffmpeg_bin);
+    cmd.args(["-y", "-hide_banner", "-nostats", "-ss"])
+        .arg(format!("{ss:.4}"))
+        .args(["-t"])
+        .arg(format!("{dur:.4}"))
+        .args(["-i"])
+        .arg(media_path)
+        .args(["-vn", "-af", "silencedetect=n=-32dB:d=0.45", "-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Gagal mendeteksi jeda hening: {e}"))?;
+    let log_text = String::from_utf8_lossy(&output.stderr);
+
+    let mut silences: Vec<(f64, f64)> = Vec::new();
+    let mut open_start: Option<f64> = None;
+
+    for line in log_text.lines() {
+        if let Some(pos) = line.find("silence_start:") {
+            let num_str = line[pos + 14..].split_whitespace().next().unwrap_or("");
+            if let Ok(val) = num_str.parse::<f64>() {
+                open_start = Some(val.clamp(0.0, dur));
+            }
+        } else if let Some(pos) = line.find("silence_end:") {
+            let rest = &line[pos + 12..];
+            let num_str = rest.split(['|', ' ']).find(|s| !s.is_empty()).unwrap_or("");
+            if let Ok(val) = num_str.parse::<f64>() {
+                let s_t = open_start.take().unwrap_or(0.0);
+                let e_t = val.clamp(s_t, dur);
+                if e_t - s_t >= 0.42 {
+                    silences.push((s_t, e_t));
+                }
+            }
+        }
+    }
+    if let Some(s_t) = open_start {
+        if dur - s_t >= 0.42 {
+            silences.push((s_t, dur));
+        }
+    }
+
+    if silences.is_empty() {
+        return Ok(vec![(0.0, dur)]);
+    }
+
+    let pad = 0.08_f64;
+    let mut active: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = 0.0_f64;
+
+    for (sil_s, sil_e) in silences {
+        let seg_e = (sil_s + pad).min(dur);
+        if seg_e - cursor >= 0.30 {
+            active.push((
+                (cursor * 1000.0).round() / 1000.0,
+                (seg_e * 1000.0).round() / 1000.0,
+            ));
+        }
+        cursor = (sil_e - pad).max(cursor);
+    }
+    if dur - cursor >= 0.30 {
+        active.push((
+            (cursor * 1000.0).round() / 1000.0,
+            (dur * 1000.0).round() / 1000.0,
+        ));
+    }
+
+    Ok(active)
 }

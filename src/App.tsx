@@ -113,8 +113,8 @@ export function App() {
     }))
   );
 
-  const [leftWidth, setLeftWidth] = useState(320);
-  const [rightWidth, setRightWidth] = useState(270);
+  const [leftWidth, setLeftWidth] = useState(356);
+  const [rightWidth, setRightWidth] = useState(276);
   const [timelineHeight, setTimelineHeight] = useState(330);
 
   const startPaneResize = (

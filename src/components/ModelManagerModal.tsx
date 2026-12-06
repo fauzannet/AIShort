@@ -109,6 +109,9 @@ export const ModelManagerModal: React.FC = () => {
     runDownloadWhisperModel,
     cancelDownloadWhisperModel,
     runDeleteWhisperModel,
+    downloadCacheSizeBytes,
+    refreshDownloadCacheSize,
+    clearAppDownloadCache,
   } = useEditorStore(
     useShallow((s) => ({
       modelManagerOpen: s.modelManagerOpen,
@@ -157,6 +160,9 @@ export const ModelManagerModal: React.FC = () => {
       runDownloadWhisperModel: s.runDownloadWhisperModel,
       cancelDownloadWhisperModel: s.cancelDownloadWhisperModel,
       runDeleteWhisperModel: s.runDeleteWhisperModel,
+      downloadCacheSizeBytes: s.downloadCacheSizeBytes,
+      refreshDownloadCacheSize: s.refreshDownloadCacheSize,
+      clearAppDownloadCache: s.clearAppDownloadCache,
     }))
   );
 
@@ -169,8 +175,9 @@ export const ModelManagerModal: React.FC = () => {
     if (modelManagerOpen) {
       void refreshModels();
       void refreshWhisperModels();
+      void refreshDownloadCacheSize();
     }
-  }, [modelManagerOpen, refreshModels, refreshWhisperModels]);
+  }, [modelManagerOpen, refreshModels, refreshWhisperModels, refreshDownloadCacheSize]);
 
   if (!modelManagerOpen) return null;
 
@@ -426,26 +433,48 @@ export const ModelManagerModal: React.FC = () => {
               )}
 
               {envStatus && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#2c2c32] bg-[#141416] px-4 py-3 text-xs">
-                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                    <HardDrive className="h-4 w-4 text-[#74a8b3] shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-zinc-400">
-                        Lokasi Download Model AI (OLLAMA_MODELS &amp; Whisper)
-                      </div>
-                      <div className="font-mono text-zinc-200 truncate">
-                        {envStatus.modelsDir}
+                <div className="rounded-lg border border-[#2c2c32] bg-[#141416] px-4 py-3 text-xs space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <HardDrive className="h-4 w-4 text-[#74a8b3] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-zinc-400">
+                          Lokasi Download Model AI (OLLAMA_MODELS &amp; Whisper)
+                        </div>
+                        <div className="font-mono text-zinc-200 truncate">
+                          {envStatus.modelsDir}
+                        </div>
                       </div>
                     </div>
+                    <button
+                      onClick={() => void handleChangeModelsFolder()}
+                      disabled={checkingEnv || Object.keys(pullingModels).length > 0}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#32323a] bg-[#242429] px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-[#74a8b3] hover:text-[#74a8b3] disabled:opacity-40 transition shrink-0"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Ubah Lokasi...
+                    </button>
                   </div>
-                  <button
-                    onClick={() => void handleChangeModelsFolder()}
-                    disabled={checkingEnv || Object.keys(pullingModels).length > 0}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#32323a] bg-[#242429] px-3 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-[#74a8b3] hover:text-[#74a8b3] disabled:opacity-40 transition shrink-0"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    Ubah Lokasi...
-                  </button>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#242429] text-[11px]">
+                    <span className="text-zinc-400">
+                      Cache Unduhan Tertinggal (partial / gagal):{" "}
+                      <span className="font-mono text-zinc-200">
+                        {formatBytes(downloadCacheSizeBytes)}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void clearAppDownloadCache()}
+                      disabled={
+                        Object.keys(pullingModels).length > 0 || isDownloadingWhisperModel
+                      }
+                      className="inline-flex items-center gap-1.5 rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-40 transition"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Hapus Cache Download
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -994,11 +1023,32 @@ export const ModelManagerModal: React.FC = () => {
                 </div>
 
                 {envStatus && (
-                  <div className="flex items-center gap-2 text-[11px] text-zinc-400 pt-1 border-t border-violet-500/15">
-                    <HardDrive className="h-3.5 w-3.5 text-violet-400 shrink-0" />
-                    <span className="truncate font-mono">
-                      {envStatus.storageDir}\whisper-models
-                    </span>
+                  <div className="space-y-2 pt-1 border-t border-violet-500/15">
+                    <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                      <HardDrive className="h-3.5 w-3.5 text-violet-400 shrink-0" />
+                      <span className="truncate font-mono">
+                        {envStatus.storageDir}\whisper-models
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="text-zinc-400">
+                        Cache Unduhan Tertinggal:{" "}
+                        <span className="font-mono text-zinc-200">
+                          {formatBytes(downloadCacheSizeBytes)}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void clearAppDownloadCache()}
+                        disabled={
+                          Object.keys(pullingModels).length > 0 || isDownloadingWhisperModel
+                        }
+                        className="inline-flex items-center gap-1.5 rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-40 transition"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Hapus Cache Download
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

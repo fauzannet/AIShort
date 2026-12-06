@@ -1,5 +1,8 @@
 use crate::clip_scorer::{content_word_set, count_focus_hits, extract_focus_terms, jaccard_similarity};
-use crate::env_manager::{create_cancel_token, is_ollama_api_online, AppState, CancelToken, OLLAMA_BASE_URL};
+use crate::env_manager::{
+    create_cancel_token, get_storage_root, is_ollama_api_online, purge_ollama_partial_blobs,
+    AppState, CancelToken, OLLAMA_BASE_URL,
+};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use futures_util::StreamExt;
@@ -577,42 +580,58 @@ pub async fn pull_model(
     let mut stream = resp.bytes_stream();
     let mut line_buffer = String::new();
     let mut layer_start: HashMap<String, (Instant, u64)> = HashMap::new();
+    let mut seen_digests: HashSet<String> = HashSet::new();
     let mut last_emit = Instant::now();
+
+    let abort_and_clean = |app_ref: &AppHandle, st: &AppState, name: &str, digests: &HashSet<String>, is_cancel: bool, msg: String| {
+        let has_other_pulls = {
+            if let Ok(mut guard) = st.active_model_pulls.lock() {
+                guard.remove(name);
+                !guard.is_empty()
+            } else {
+                false
+            }
+        };
+        if let Ok(storage_root) = get_storage_root(app_ref, st) {
+            let filter_vec: Vec<String> = digests.iter().cloned().collect();
+            let filters = if has_other_pulls && !filter_vec.is_empty() {
+                Some(filter_vec.as_slice())
+            } else if !has_other_pulls {
+                None
+            } else {
+                Some(filter_vec.as_slice())
+            };
+            if !has_other_pulls || !filter_vec.is_empty() {
+                let _ = purge_ollama_partial_blobs(&storage_root, filters);
+            }
+        }
+        let _ = app_ref.emit(
+            "ollama-pull-progress",
+            ModelPullProgressEvent {
+                model_name: name.to_string(),
+                status: if is_cancel { "Dibatalkan" } else { "Error" }.to_string(),
+                percent: 0.0,
+                completed: 0,
+                total: 0,
+                speed_mbps: 0.0,
+                done: true,
+                error: Some(msg),
+            },
+        );
+    };
 
     loop {
         if cancel_tok.is_cancelled() {
-            cleanup_pull_map(&state, &trimmed);
-            let _ = app.emit(
-                "ollama-pull-progress",
-                ModelPullProgressEvent {
-                    model_name: trimmed.clone(),
-                    status: "Dibatalkan".to_string(),
-                    percent: 0.0,
-                    completed: 0,
-                    total: 0,
-                    speed_mbps: 0.0,
-                    done: true,
-                    error: Some("Unduhan model dibatalkan.".to_string()),
-                },
-            );
+            drop(stream);
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            abort_and_clean(&app, &state, &trimmed, &seen_digests, true, "Unduhan model dibatalkan.".to_string());
             return Err("Unduhan model dibatalkan.".to_string());
         }
         let next_chunk = tokio::select! {
             _ = cancel_tok.cancelled() => {
-                cleanup_pull_map(&state, &trimmed);
-                let _ = app.emit(
-                    "ollama-pull-progress",
-                    ModelPullProgressEvent {
-                        model_name: trimmed.clone(),
-                        status: "Dibatalkan".to_string(),
-                        percent: 0.0,
-                        completed: 0,
-                        total: 0,
-                        speed_mbps: 0.0,
-                        done: true,
-                        error: Some("Unduhan model dibatalkan.".to_string()),
-                    },
-                );
+                drop(stream);
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                abort_and_clean(&app, &state, &trimmed, &seen_digests, true, "Unduhan model dibatalkan.".to_string());
                 return Err("Unduhan model dibatalkan.".to_string());
             }
             item = stream.next() => item,
@@ -623,8 +642,11 @@ pub async fn pull_model(
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {
-                cleanup_pull_map(&state, &trimmed);
-                return Err(format!("Stream error saat pull model: {e}"));
+                drop(stream);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let msg = format!("Stream error saat pull model: {e}");
+                abort_and_clean(&app, &state, &trimmed, &seen_digests, false, msg.clone());
+                return Err(msg);
             }
         };
         let text = String::from_utf8_lossy(&chunk);
@@ -642,20 +664,9 @@ pub async fn pull_model(
             };
 
             if let Some(err_msg) = parsed.error {
-                cleanup_pull_map(&state, &trimmed);
-                let _ = app.emit(
-                    "ollama-pull-progress",
-                    ModelPullProgressEvent {
-                        model_name: trimmed.clone(),
-                        status: "Error".to_string(),
-                        percent: 0.0,
-                        completed: 0,
-                        total: 0,
-                        speed_mbps: 0.0,
-                        done: true,
-                        error: Some(err_msg.clone()),
-                    },
-                );
+                drop(stream);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                abort_and_clean(&app, &state, &trimmed, &seen_digests, false, err_msg.clone());
                 return Err(err_msg);
             }
 
@@ -663,6 +674,9 @@ pub async fn pull_model(
             let completed = parsed.completed.unwrap_or(0);
             let total = parsed.total.unwrap_or(0);
             let digest = parsed.digest.unwrap_or_else(|| "default".to_string());
+            if digest.starts_with("sha256:") {
+                seen_digests.insert(digest.clone());
+            }
 
             let speed_mbps = if total > 0 && completed > 0 {
                 let entry = layer_start

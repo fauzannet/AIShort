@@ -81,6 +81,7 @@ export const TopHeaderBar: React.FC = () => {
     visualSfxProgress,
     processStartedAt,
     runAutoGenerateCut,
+    runAutoGenerateSubtitles,
     runFullAutoEdit,
     cancelAllProcesses,
     saveProject,
@@ -127,6 +128,7 @@ export const TopHeaderBar: React.FC = () => {
       visualSfxProgress: s.visualSfxProgress,
       processStartedAt: s.processStartedAt,
       runAutoGenerateCut: s.runAutoGenerateCut,
+      runAutoGenerateSubtitles: s.runAutoGenerateSubtitles,
       runFullAutoEdit: s.runFullAutoEdit,
       cancelAllProcesses: s.cancelAllProcesses,
       saveProject: s.saveProject,
@@ -712,6 +714,21 @@ export const TopHeaderBar: React.FC = () => {
                     <div className="font-medium text-zinc-100">Auto-Generate Cut</div>
                     <div className="text-[10px] text-zinc-400">
                       Analisis adegan &amp; susun klip sesuai audio
+                    </div>
+                  </div>
+                </button>
+                <button
+                  onClick={() => {
+                    setAutoMenuOpen(false);
+                    void runAutoGenerateSubtitles();
+                  }}
+                  className="flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left text-zinc-200 hover:bg-[#25252d] transition"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-violet-300 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-medium text-violet-200">Auto-Caption Saja (Video)</div>
+                    <div className="text-[10px] text-zinc-400">
+                      Transkripsi suara video langsung ke subtitle
                     </div>
                   </div>
                 </button>

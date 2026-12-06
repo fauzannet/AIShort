@@ -43,6 +43,8 @@ export interface SetupProgressEvent {
 
 export type AiProviderMode = "ollama" | "openai";
 
+export type AspectRatioMode = "9:16" | "4:5" | "1:1" | "16:9";
+
 export type VisualStylePreset = "auto" | "editorial" | "food" | "history" | "cinematic";
 
 export interface OpenAiProviderConfig {
@@ -401,8 +403,9 @@ export interface SavedProjectPayload {
   autoIncludeVisualSfx?: boolean;
   candidateScenes: CandidateScene[];
   scaleMode: "crop" | "fit";
+  aspectRatio?: AspectRatioMode;
   exportFps: 30 | 60;
-  transitionMode: "fade" | "cut";
+  transitionMode: "fade" | "cut" | "dissolve" | "slide" | "zoom";
   beatSyncEnabled: boolean;
   lockedTracks?: Partial<LockedTracksState>;
   customSubtitlePresets?: SubtitleStylePreset[];

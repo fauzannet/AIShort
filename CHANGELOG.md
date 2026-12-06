@@ -2,6 +2,13 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.2.6] - 2026-12-06
+### Pembaruan Utama
+- **UI & Alur Modular ala CapCut**: Rail navigasi kiri baru (`Media`, `Audio`, `Caption`, `Gambar`, `AI Rules`), tombol `+` / klik-ganda tambah video langsung ke timeline, edit transkrip teks langsung, serta geser subtitle & resize teks/gambar langsung di kanvas preview.
+- **Auto Caption Langsung dari Video**: Whisper kini dapat mentranskripsi langsung suara dari klip video di Timeline atau Media Pool tanpa wajib menambahkan Master Audio atau Auto-Cut terlebih dahulu.
+- **Auto Remove Silence, Rasio Kanvas & Transisi**: Fitur potong jeda hening otomatis, pilihan rasio kanvas (`9:16`, `4:5`, `1:1`, `16:9`), dan transisi (`Cut`, `Fade`, `Dissolve`, `Slide`, `Fade Black`).
+- **Auto-Pilih Model Whisper & Bersihkan Cache Download**: Pilihan model Whisper tersimpan otomatis dan langsung memakai model yang tersedia, pembersihan file partial otomatis saat Cancel/Error, serta tombol **Hapus Cache Download** di AI Model Manager.
+
 ## [v1.2.5] - 2026-12-06
 ### Pembaruan
 - **Perbaikan Badge Versi Header**: Label versi di pojok kiri atas kini membaca versi aplikasi terpasang secara dinamis agar selalu sinkron setelah update.

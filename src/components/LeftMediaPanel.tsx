@@ -3,17 +3,22 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  Boxes,
+  Captions,
   CheckCircle2,
   Film,
+  Image as ImageIcon,
   LayoutGrid,
   List,
   Loader2,
   Mic,
   Music,
   Plus,
+  Scissors,
   Search,
   Sparkles,
   Trash2,
+  Type,
   Wand2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
@@ -82,6 +87,34 @@ export const LeftMediaPanel: React.FC = () => {
     setVisualStylePreset,
     aiImageGenFallback,
     setAiImageGenFallback,
+    addRawVideosToTimeline,
+    subtitleCues,
+    subtitleModelId,
+    setSubtitleModelId,
+    subtitleLanguage,
+    setSubtitleLanguage,
+    whisperModels,
+    isGeneratingSubtitles,
+    isDownloadingWhisperModel,
+    subtitleProgress,
+    runAutoGenerateSubtitles,
+    clearSubtitles,
+    updateSubtitleCue,
+    deleteSubtitleCue,
+    setSelectedSubtitleId,
+    addTextClip,
+    currentTime,
+    setCurrentTime,
+    setModelManagerOpen,
+    visualCues,
+    isGeneratingVisualSfx,
+    visualSfxProgress,
+    runAutoGenerateVisualSfx,
+    clearVisualCues,
+    setSelectedVisualId,
+    timelineClips,
+    runRemoveSilenceOnClip,
+    isRemovingSilence,
   } = useEditorStore(
     useShallow((s) => ({
       leftTab: s.leftTab,
@@ -113,6 +146,34 @@ export const LeftMediaPanel: React.FC = () => {
       setVisualStylePreset: s.setVisualStylePreset,
       aiImageGenFallback: s.aiImageGenFallback,
       setAiImageGenFallback: s.setAiImageGenFallback,
+      addRawVideosToTimeline: s.addRawVideosToTimeline,
+      subtitleCues: s.subtitleCues,
+      subtitleModelId: s.subtitleModelId,
+      setSubtitleModelId: s.setSubtitleModelId,
+      subtitleLanguage: s.subtitleLanguage,
+      setSubtitleLanguage: s.setSubtitleLanguage,
+      whisperModels: s.whisperModels,
+      isGeneratingSubtitles: s.isGeneratingSubtitles,
+      isDownloadingWhisperModel: s.isDownloadingWhisperModel,
+      subtitleProgress: s.subtitleProgress,
+      runAutoGenerateSubtitles: s.runAutoGenerateSubtitles,
+      clearSubtitles: s.clearSubtitles,
+      updateSubtitleCue: s.updateSubtitleCue,
+      deleteSubtitleCue: s.deleteSubtitleCue,
+      setSelectedSubtitleId: s.setSelectedSubtitleId,
+      addTextClip: s.addTextClip,
+      currentTime: s.currentTime,
+      setCurrentTime: s.setCurrentTime,
+      setModelManagerOpen: s.setModelManagerOpen,
+      visualCues: s.visualCues,
+      isGeneratingVisualSfx: s.isGeneratingVisualSfx,
+      visualSfxProgress: s.visualSfxProgress,
+      runAutoGenerateVisualSfx: s.runAutoGenerateVisualSfx,
+      clearVisualCues: s.clearVisualCues,
+      setSelectedVisualId: s.setSelectedVisualId,
+      timelineClips: s.timelineClips,
+      runRemoveSilenceOnClip: s.runRemoveSilenceOnClip,
+      isRemovingSilence: s.isRemovingSilence,
     }))
   );
 
@@ -240,49 +301,47 @@ export const LeftMediaPanel: React.FC = () => {
   return (
     <aside
       onContextMenu={openPanelContextMenu}
-      className={`relative flex h-full w-full flex-col border-r bg-[#18181b] overflow-hidden transition ${
+      className={`relative flex h-full w-full flex-row border-r bg-[#18181b] overflow-hidden transition ${
         isDraggingFiles ? "border-[#74a8b3] ring-1 ring-[#74a8b3] inset-0" : "border-[#26262b]"
       }`}
     >
-      <div className="grid grid-cols-3 border-b border-[#26262b] bg-[#141416] p-1 gap-1 shrink-0">
-        <button
-          onClick={() => setLeftTab("videos")}
-          className={`flex items-center justify-center gap-1.5 rounded py-1.5 text-xs font-medium transition ${
-            leftTab === "videos"
-              ? "bg-[#242429] text-[#74a8b3] border border-[#32323a]"
-              : "text-zinc-400 hover:text-zinc-200"
-          }`}
-        >
-          <Film className="h-3.5 w-3.5" />
-          <span>Media ({rawVideos.length})</span>
-        </button>
+      <nav className="flex w-14 shrink-0 flex-col items-center border-r border-[#26262b] bg-[#131316] py-2 gap-1.5 select-none">
+        {(
+          [
+            { id: "videos", label: "Media", icon: Film, badge: rawVideos.length > 0 ? String(rawVideos.length) : "" },
+            { id: "audio", label: "Audio", icon: Music, badge: "" },
+            { id: "captions", label: "Caption", icon: Captions, badge: subtitleCues.length > 0 ? String(subtitleCues.length) : "" },
+            { id: "visuals", label: "Gambar", icon: ImageIcon, badge: visualCues.length > 0 ? String(visualCues.length) : "" },
+            { id: "rules", label: "AI Rules", icon: Sparkles, badge: "" },
+          ] as const
+        ).map((tab) => {
+          const IconComp = tab.icon;
+          const active = leftTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setLeftTab(tab.id)}
+              className={`relative flex w-12 flex-col items-center justify-center gap-1 rounded-md py-2 text-[10px] font-medium transition ${
+                active
+                  ? "bg-[#22282d] text-[#74a8b3] border border-[#34494f]"
+                  : "text-zinc-400 hover:bg-[#1c1c21] hover:text-zinc-200 border border-transparent"
+              }`}
+            >
+              <IconComp className="h-4 w-4 shrink-0" />
+              <span className="leading-none">{tab.label}</span>
+              {tab.badge && (
+                <span className="absolute right-1 top-1 rounded-full bg-[#5a9ca8]/25 px-1 font-mono text-[8px] leading-tight text-[#8dbec7]">
+                  {tab.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
 
-        <button
-          onClick={() => setLeftTab("audio")}
-          className={`flex items-center justify-center gap-1.5 rounded py-1.5 text-xs font-medium transition ${
-            leftTab === "audio"
-              ? "bg-[#242429] text-[#74a8b3] border border-[#32323a]"
-              : "text-zinc-400 hover:text-zinc-200"
-          }`}
-        >
-          <Music className="h-3.5 w-3.5" />
-          <span>Audio</span>
-        </button>
-
-        <button
-          onClick={() => setLeftTab("rules")}
-          className={`flex items-center justify-center gap-1.5 rounded py-1.5 text-xs font-medium transition ${
-            leftTab === "rules"
-              ? "bg-[#242429] text-[#74a8b3] border border-[#32323a]"
-              : "text-zinc-400 hover:text-zinc-200"
-          }`}
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          <span>AI Rules</span>
-        </button>
-      </div>
-
-      {leftTab !== "rules" && (
+      <div className="flex flex-1 min-w-0 flex-col overflow-hidden">
+      {(leftTab === "videos" || leftTab === "audio") && (
         <div className="flex items-center gap-1.5 border-b border-[#26262b] bg-[#161618] px-2.5 py-2 shrink-0">
           {leftTab === "videos" ? (
             <button
@@ -350,13 +409,22 @@ export const LeftMediaPanel: React.FC = () => {
           <span className="font-medium text-[#7cb0ba]">
             {selectedRawVideoIds.length} video dipilih
           </span>
-          <button
-            onClick={() => removeSelectedRawVideos()}
-            className="inline-flex items-center gap-1 rounded bg-rose-500/20 border border-rose-500/40 px-2 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/30 transition"
-          >
-            <Trash2 className="h-3 w-3" />
-            Hapus ({selectedRawVideoIds.length})
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => addRawVideosToTimeline(selectedRawVideoIds)}
+              className="inline-flex items-center gap-1 rounded bg-[#5a9ca8]/20 border border-[#5a9ca8]/50 px-2 py-0.5 text-[10px] font-medium text-[#8dbec7] hover:bg-[#5a9ca8]/30 transition"
+            >
+              <Plus className="h-3 w-3" />
+              Timeline
+            </button>
+            <button
+              onClick={() => removeSelectedRawVideos()}
+              className="inline-flex items-center gap-1 rounded bg-rose-500/20 border border-rose-500/40 px-2 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/30 transition"
+            >
+              <Trash2 className="h-3 w-3" />
+              Hapus
+            </button>
+          </div>
         </div>
       )}
 
@@ -393,6 +461,10 @@ export const LeftMediaPanel: React.FC = () => {
                         if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
                           setPreviewRawVideo(video.id);
                         }
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        addRawVideosToTimeline([video.id]);
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -452,6 +524,16 @@ export const LeftMediaPanel: React.FC = () => {
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
+                            addRawVideosToTimeline([video.id]);
+                          }}
+                          title="Masukkan langsung ke Timeline (dengan suara asli)"
+                          className="absolute top-1 right-7 rounded bg-[#5a9ca8] p-1 text-[#0d1113] opacity-0 group-hover:opacity-100 hover:bg-[#74a8b3] transition shadow"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
                             removeRawVideo(video.id);
                           }}
                           title="Hapus video"
@@ -489,6 +571,10 @@ export const LeftMediaPanel: React.FC = () => {
                         if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
                           setPreviewRawVideo(video.id);
                         }
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        addRawVideosToTimeline([video.id]);
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -534,6 +620,17 @@ export const LeftMediaPanel: React.FC = () => {
                           {video.aiStatus === "analyzed" ? ` • ${video.sceneCount} adegan` : ""}
                         </div>
                       </div>
+
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addRawVideosToTimeline([video.id]);
+                        }}
+                        title="Masukkan ke Timeline"
+                        className="rounded bg-[#242429] border border-[#32323a] p-1 text-[#74a8b3] opacity-0 group-hover:opacity-100 hover:border-[#74a8b3] transition"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
 
                       <button
                         onClick={(e) => {
@@ -788,6 +885,278 @@ export const LeftMediaPanel: React.FC = () => {
             )}
           </div>
         )}
+
+        {leftTab === "captions" && (
+          <div className="space-y-3 p-0.5">
+            <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-violet-300">
+                  <Captions className="h-4 w-4" />
+                  Auto Caption (Whisper)
+                </span>
+                <button
+                  onClick={() => setModelManagerOpen(true, "whisper")}
+                  className="inline-flex items-center gap-1 text-[10px] font-medium text-violet-300 hover:underline"
+                >
+                  <Boxes className="h-3 w-3" />
+                  Kelola Model
+                </button>
+              </div>
+
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                Otomatis membaca suara dari <strong>Video di Timeline / Media Pool</strong> atau <strong>Master Audio</strong>.
+              </p>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <select
+                  value={subtitleModelId}
+                  onChange={(e) => setSubtitleModelId(e.target.value)}
+                  disabled={isGeneratingSubtitles || isDownloadingWhisperModel}
+                  className="w-full rounded border border-[#2c2c32] bg-[#1b1b20] px-2 py-1 text-[11px] text-zinc-100 focus:border-violet-400 focus:outline-none"
+                >
+                  {(whisperModels.length > 0
+                    ? whisperModels
+                    : [
+                        { id: "tiny", label: "Tiny Float16", sizeLabel: "~75 MB", installed: false },
+                        { id: "base", label: "Base Float16", sizeLabel: "~142 MB", installed: false },
+                        { id: "small", label: "Small Float16", sizeLabel: "~466 MB", installed: false },
+                        { id: "medium", label: "Medium Float16", sizeLabel: "~1.46 GB", installed: false },
+                        { id: "large-v3-turbo", label: "Large v3 Turbo", sizeLabel: "~1.55 GB", installed: false },
+                        { id: "large-v3", label: "Large v3", sizeLabel: "~2.95 GB", installed: false },
+                      ]
+                  ).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label} {m.installed ? "(Ready)" : `(${m.sizeLabel})`}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={subtitleLanguage}
+                  onChange={(e) => setSubtitleLanguage(e.target.value)}
+                  disabled={isGeneratingSubtitles || isDownloadingWhisperModel}
+                  className="w-full rounded border border-[#2c2c32] bg-[#1b1b20] px-2 py-1 text-[11px] text-zinc-100 focus:border-violet-400 focus:outline-none"
+                >
+                  <option value="id">Indonesia</option>
+                  <option value="en">English</option>
+                  <option value="auto">Auto Detect</option>
+                </select>
+              </div>
+
+              {(isGeneratingSubtitles || isDownloadingWhisperModel) && subtitleProgress && (
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[10px] text-violet-300">
+                    <span className="truncate">{subtitleProgress.message}</span>
+                    <span className="font-mono">{subtitleProgress.pct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#24242a]">
+                    <div
+                      className="h-full bg-violet-400 transition-all"
+                      style={{ width: `${subtitleProgress.pct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => void runAutoGenerateSubtitles()}
+                  disabled={isGeneratingSubtitles || isDownloadingWhisperModel}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md bg-violet-600/85 hover:bg-violet-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white transition"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>
+                    {isGeneratingSubtitles
+                      ? "Mentranskripsi..."
+                      : subtitleCues.length > 0
+                        ? "Regenerate Caption"
+                        : "Generate Auto-Caption"}
+                  </span>
+                </button>
+                {subtitleCues.length > 0 && (
+                  <button
+                    onClick={clearSubtitles}
+                    disabled={isGeneratingSubtitles}
+                    title="Hapus semua caption"
+                    className="rounded-md border border-[#2c2c32] bg-[#1b1b20] p-1.5 text-zinc-400 hover:text-rose-400 transition"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                onClick={() => addTextClip("Teks Baru", currentTime)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#2c2c32] bg-[#1b1b20] px-2.5 py-2 text-[11px] font-medium text-emerald-300 hover:border-emerald-500/50 transition"
+              >
+                <Type className="h-3.5 w-3.5" />
+                <span>+ Tambah Teks</span>
+              </button>
+              <button
+                onClick={() => void runRemoveSilenceOnClip()}
+                disabled={timelineClips.length === 0 || isRemovingSilence}
+                title="Potong jeda hening panjang (>0.45s) dari klip video aktif"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#2c2c32] bg-[#1b1b20] px-2.5 py-2 text-[11px] font-medium text-[#8dbec7] hover:border-[#74a8b3]/60 disabled:opacity-40 transition"
+              >
+                {isRemovingSilence ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Scissors className="h-3.5 w-3.5" />
+                )}
+                <span>Hapus Jeda</span>
+              </button>
+            </div>
+
+            {subtitleCues.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-400 px-0.5">
+                  <span>Edit Transkrip ({subtitleCues.length})</span>
+                  <button
+                    onClick={() => setSelectedSubtitleId(subtitleCues[0].id)}
+                    className="text-[10px] text-violet-300 hover:underline"
+                  >
+                    Atur Gaya →
+                  </button>
+                </div>
+                <div className="space-y-1 max-h-[340px] overflow-y-auto pr-0.5">
+                  {subtitleCues.map((cue) => (
+                    <div
+                      key={cue.id}
+                      onClick={() => {
+                        setCurrentTime(cue.timelineStart);
+                        setSelectedSubtitleId(cue.id);
+                      }}
+                      className="flex items-center gap-1.5 rounded border border-[#26262b] bg-[#141416] p-1.5 hover:border-violet-400/50 transition cursor-pointer"
+                    >
+                      <span className="font-mono text-[9px] text-violet-300 w-10 shrink-0">
+                        {cue.timelineStart.toFixed(1)}s
+                      </span>
+                      <input
+                        type="text"
+                        value={cue.text}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          updateSubtitleCue(cue.id, { text: e.target.value }, false)
+                        }
+                        className="flex-1 min-w-0 bg-transparent text-[11px] text-zinc-100 focus:outline-none border-b border-transparent focus:border-violet-400/60"
+                      />
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteSubtitleCue(cue.id);
+                        }}
+                        className="p-0.5 text-zinc-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {leftTab === "visuals" && (
+          <div className="space-y-3 p-0.5">
+            <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-[#8dbec7]">
+                  <ImageIcon className="h-4 w-4" />
+                  Auto Gambar &amp; SFX
+                </span>
+                {visualCues.length > 0 && (
+                  <span className="font-mono text-[10px] text-[#8dbec7]">
+                    {visualCues.length} item
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                Cari gambar referensi relevan (Wikimedia, Pexels/Unsplash, Web) + SFX berdasarkan caption.
+              </p>
+
+              {isGeneratingVisualSfx && visualSfxProgress && (
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[10px] text-[#8dbec7]">
+                    <span className="truncate">{visualSfxProgress.message}</span>
+                    <span className="font-mono">{visualSfxProgress.pct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#24242a]">
+                    <div
+                      className="h-full bg-[#5a9ca8] transition-all"
+                      style={{ width: `${visualSfxProgress.pct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => void runAutoGenerateVisualSfx()}
+                  disabled={isGeneratingVisualSfx || isGeneratingSubtitles}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md bg-[#5a9ca8] hover:bg-[#6cb0bd] disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-[#0b0d0e] transition"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>
+                    {isGeneratingVisualSfx
+                      ? "Mencari Gambar..."
+                      : visualCues.length > 0
+                        ? "Regenerate Gambar"
+                        : "Generate Gambar & SFX"}
+                  </span>
+                </button>
+                {visualCues.length > 0 && (
+                  <button
+                    onClick={clearVisualCues}
+                    disabled={isGeneratingVisualSfx}
+                    className="rounded-md border border-[#2c2c32] bg-[#1b1b20] p-1.5 text-zinc-400 hover:text-rose-400 transition"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {visualCues.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-zinc-400 px-0.5">
+                  Daftar Gambar Overlay ({visualCues.length})
+                </div>
+                <div className="space-y-1.5 max-h-[360px] overflow-y-auto pr-0.5">
+                  {visualCues.map((vc) => (
+                    <div
+                      key={vc.id}
+                      onClick={() => {
+                        setCurrentTime(vc.timelineStart);
+                        setSelectedVisualId(vc.id);
+                      }}
+                      className="flex items-center gap-2 rounded border border-[#26262b] bg-[#141416] p-1.5 hover:border-[#74a8b3]/60 cursor-pointer transition"
+                    >
+                      {vc.activePath && (
+                        <img
+                          src={convertFileSrc(vc.activePath)}
+                          alt={vc.keyword}
+                          className="h-9 w-9 rounded object-cover shrink-0 bg-black"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[11px] font-medium text-zinc-100">
+                          {vc.keyword}
+                        </div>
+                        <div className="text-[10px] font-mono text-zinc-400">
+                          {vc.timelineStart.toFixed(1)}s – {vc.timelineEnd.toFixed(1)}s
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
       </div>
 
       {contextMenu && (
@@ -798,6 +1167,15 @@ export const LeftMediaPanel: React.FC = () => {
         >
           {contextMenu.targetVideo ? (
             <>
+              <button
+                onClick={() => {
+                  addRawVideosToTimeline([contextMenu.targetVideo!.id]);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-medium text-[#74a8b3] hover:bg-[#2a2a32]"
+              >
+                + Tambahkan ke Timeline
+              </button>
               <button
                 onClick={() => {
                   setPreviewRawVideo(contextMenu.targetVideo!.id);

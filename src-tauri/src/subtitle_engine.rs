@@ -3,7 +3,7 @@ use crate::env_manager::{
     get_storage_root, kill_pid_tree, AppState, CancelToken,
 };
 use crate::ollama_manager::{proofread_subtitle_cues_with_ai, OpenAiProviderConfig};
-use crate::video_engine::AudioTimelineClip;
+use crate::video_engine::{AudioTimelineClip, TimelineClip};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -61,6 +61,8 @@ pub struct GenerateSubtitlesRequest {
     pub audio_path: String,
     pub audio_duration: f64,
     pub audio_clips: Option<Vec<AudioTimelineClip>>,
+    #[serde(default)]
+    pub video_clips: Option<Vec<TimelineClip>>,
     pub model_id: String,
     pub language: String,
     #[serde(default)]
@@ -358,10 +360,19 @@ async fn ensure_whisper_model(
         let Some(chunk_res) = next_chunk else {
             break;
         };
-        let chunk = chunk_res.map_err(|e| format!("Koneksi terputus saat mengunduh: {e}"))?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("Gagal menulis file model: {e}"))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(format!("Koneksi terputus saat mengunduh: {e}"));
+            }
+        };
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(format!("Gagal menulis file model: {e}"));
+        }
         downloaded += chunk.len() as u64;
 
         if last_emit.elapsed().as_millis() >= 150 {
@@ -680,34 +691,93 @@ pub async fn generate_auto_subtitles(
             .collect()
     };
 
-    let dur = request.audio_duration.max(1.0);
+    struct SpeechSourceChunk {
+        path: String,
+        source_start: f64,
+        duration: f64,
+        timeline_start: f64,
+        speed: f64,
+    }
 
-    if !speech_clips.is_empty() {
+    let mut speech_sources: Vec<SpeechSourceChunk> = speech_clips
+        .iter()
+        .map(|sc| SpeechSourceChunk {
+            path: sc.path.clone(),
+            source_start: sc.source_start,
+            duration: sc.duration,
+            timeline_start: sc.timeline_start,
+            speed: 1.0,
+        })
+        .collect();
+
+    if speech_sources.is_empty() {
+        if let Some(ref vclips) = request.video_clips {
+            let unmuted_videos: Vec<&TimelineClip> = vclips
+                .iter()
+                .filter(|c| !c.muted.unwrap_or(false) && c.duration > 0.1 && Path::new(&c.source_path).exists())
+                .collect();
+            let chosen_videos: Vec<&TimelineClip> = if !unmuted_videos.is_empty() {
+                unmuted_videos
+            } else {
+                vclips
+                    .iter()
+                    .filter(|c| c.duration > 0.1 && Path::new(&c.source_path).exists())
+                    .collect()
+            };
+            for vc in chosen_videos {
+                speech_sources.push(SpeechSourceChunk {
+                    path: vc.source_path.clone(),
+                    source_start: vc.source_start,
+                    duration: vc.duration,
+                    timeline_start: vc.timeline_start,
+                    speed: vc.speed.unwrap_or(1.0).clamp(0.5, 2.0),
+                });
+            }
+        }
+    }
+
+    let inferred_dur = speech_sources
+        .iter()
+        .map(|s| s.timeline_start + s.duration)
+        .fold(0.0_f64, f64::max);
+    let dur = request.audio_duration.max(inferred_dur).max(1.0);
+
+    if !speech_sources.is_empty() {
         let mut cmd = create_std_command(&ffmpeg_bin);
         cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
-        for sc in &speech_clips {
+        for sc in &speech_sources {
             cmd.arg("-ss")
                 .arg(format!("{:.4}", sc.source_start))
                 .arg("-t")
-                .arg(format!("{:.4}", sc.duration))
+                .arg(format!("{:.4}", sc.duration * sc.speed))
                 .arg("-i")
                 .arg(&sc.path);
         }
         let mut parts = Vec::new();
         let mut labels = String::new();
-        for (idx, sc) in speech_clips.iter().enumerate() {
+        for (idx, sc) in speech_sources.iter().enumerate() {
             let delay_ms = (sc.timeline_start.max(0.0) * 1000.0).round() as u64;
-            if delay_ms > 0 {
-                parts.push(format!("[{idx}:a]atrim=duration={:.4},asetpts=PTS-STARTPTS,adelay={delay_ms}|{delay_ms}[sa{idx}]", sc.duration));
+            let tempo = if (sc.speed - 1.0).abs() > 0.02 {
+                format!(",atempo={:.4}", sc.speed)
             } else {
-                parts.push(format!("[{idx}:a]atrim=duration={:.4},asetpts=PTS-STARTPTS[sa{idx}]", sc.duration));
-            }
+                String::new()
+            };
+            let delay = if delay_ms > 0 {
+                format!(",adelay={delay_ms}|{delay_ms}")
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "[{idx}:a]atrim=duration={:.4},asetpts=PTS-STARTPTS{tempo},atrim=duration={:.4}{delay}[sa{idx}]",
+                sc.duration * sc.speed,
+                sc.duration
+            ));
             labels.push_str(&format!("[sa{idx}]"));
         }
-        if speech_clips.len() == 1 {
+        if speech_sources.len() == 1 {
             parts.push(format!("[sa0]apad,atrim=duration={dur:.4},highpass=f=80,dynaudnorm=f=150:g=11,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]"));
         } else {
-            parts.push(format!("{labels}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,apad,atrim=duration={dur:.4},highpass=f=80,dynaudnorm=f=150:g=11,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]", speech_clips.len()));
+            parts.push(format!("{labels}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,apad,atrim=duration={dur:.4},highpass=f=80,dynaudnorm=f=150:g=11,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]", speech_sources.len()));
         }
         cmd.arg("-filter_complex")
             .arg(parts.join(";"))
@@ -748,7 +818,7 @@ pub async fn generate_auto_subtitles(
         }
     } else {
         let _ = fs::remove_dir_all(&work_dir);
-        return Err("Tambahkan Master Audio atau Backsound terlebih dahulu untuk membuat subtitle.".to_string());
+        return Err("Tambahkan Video ke Timeline atau Master Audio terlebih dahulu untuk Auto Caption.".to_string());
     }
 
     let out_prefix = work_dir.join("words_out");

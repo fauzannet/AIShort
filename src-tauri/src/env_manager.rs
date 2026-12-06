@@ -594,9 +594,19 @@ async fn download_file_with_progress(
         let Some(chunk_res) = next_chunk else {
             break;
         };
-        let chunk = chunk_res.map_err(|e| format!("Koneksi terputus saat mengunduh {label}: {e}"))?;
-        file.write_all(&chunk)
-            .map_err(|e| format!("Gagal menyimpan chunk {label}: {e}"))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(dest_path);
+                return Err(format!("Koneksi terputus saat mengunduh {label}: {e}"));
+            }
+        };
+        if let Err(e) = file.write_all(&chunk) {
+            drop(file);
+            let _ = fs::remove_file(dest_path);
+            return Err(format!("Gagal menyimpan chunk {label}: {e}"));
+        }
         downloaded += chunk.len() as u64;
 
         if last_emit.elapsed() >= Duration::from_millis(120) {
@@ -1647,6 +1657,214 @@ pub fn clear_cache(
     }
 
     Ok(dir_size_bytes(&cache_dir))
+}
+
+pub fn purge_ollama_partial_blobs(storage_root: &Path, digest_filters: Option<&[String]>) -> u64 {
+    let blobs_dir = storage_root.join("ollama-models").join("blobs");
+    if !blobs_dir.is_dir() {
+        return 0;
+    }
+    let mut freed: u64 = 0;
+    let normalized_filters: Vec<String> = digest_filters
+        .unwrap_or(&[])
+        .iter()
+        .map(|d| d.replace(':', "-").to_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+
+    if let Ok(entries) = fs::read_dir(&blobs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !name.contains("-partial") {
+                continue;
+            }
+            if !normalized_filters.is_empty()
+                && !normalized_filters.iter().any(|f| name.starts_with(f))
+            {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&p).is_ok() {
+                freed = freed.saturating_add(size);
+            }
+        }
+    }
+    freed
+}
+
+fn scan_or_clean_download_cache(
+    storage_root: &Path,
+    allow_ollama_partials: bool,
+    delete: bool,
+) -> u64 {
+    let mut total: u64 = 0;
+
+    if allow_ollama_partials {
+        let blobs_dir = storage_root.join("ollama-models").join("blobs");
+        if blobs_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&blobs_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if !name.contains("-partial") {
+                        continue;
+                    }
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if delete {
+                        if fs::remove_file(&p).is_err() {
+                            total = total.saturating_add(sz);
+                        }
+                    } else {
+                        total = total.saturating_add(sz);
+                    }
+                }
+            }
+        }
+    }
+
+    let whisper_dir = storage_root.join("whisper-models");
+    if whisper_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&whisper_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !name.ends_with(".part") {
+                    continue;
+                }
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if delete {
+                    if fs::remove_file(&p).is_err() {
+                        total = total.saturating_add(sz);
+                    }
+                } else {
+                    total = total.saturating_add(sz);
+                }
+            }
+        }
+    }
+
+    let ffmpeg_dir = storage_root.join("ffmpeg");
+    if ffmpeg_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&ffmpeg_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !name.starts_with("ffmpeg_download.") {
+                    continue;
+                }
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if delete {
+                    if fs::remove_file(&p).is_err() {
+                        total = total.saturating_add(sz);
+                    }
+                } else {
+                    total = total.saturating_add(sz);
+                }
+            }
+        }
+    }
+
+    let ollama_dir = storage_root.join("ollama");
+    if ollama_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&ollama_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !(name.ends_with(".zip") || name.ends_with(".tgz") || name.ends_with(".tar.gz")) {
+                    continue;
+                }
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if delete {
+                    if fs::remove_file(&p).is_err() {
+                        total = total.saturating_add(sz);
+                    }
+                } else {
+                    total = total.saturating_add(sz);
+                }
+            }
+        }
+    }
+
+    let updates_tmp = std::env::temp_dir().join("AIShort_Updates");
+    if updates_tmp.is_dir() {
+        let sz = dir_size_bytes(&updates_tmp);
+        if delete {
+            let _ = fs::remove_dir_all(&updates_tmp);
+            if updates_tmp.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&updates_tmp));
+            }
+        } else {
+            total = total.saturating_add(sz);
+        }
+    }
+
+    total
+}
+
+#[tauri::command]
+pub fn get_download_cache_size(app: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+    let storage_root = get_storage_root(&app, &state)?;
+    let has_active_pulls = state
+        .active_model_pulls
+        .lock()
+        .map(|g| !g.is_empty())
+        .unwrap_or(false);
+    Ok(scan_or_clean_download_cache(
+        &storage_root,
+        !has_active_pulls,
+        false,
+    ))
+}
+
+#[tauri::command]
+pub fn clear_download_cache(app: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+    let storage_root = get_storage_root(&app, &state)?;
+    let has_active_pulls = state
+        .active_model_pulls
+        .lock()
+        .map(|g| !g.is_empty())
+        .unwrap_or(false);
+    Ok(scan_or_clean_download_cache(
+        &storage_root,
+        !has_active_pulls,
+        true,
+    ))
 }
 
 #[tauri::command]

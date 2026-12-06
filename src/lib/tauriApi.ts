@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppUpdateInfo,
+  AspectRatioMode,
   AudioTimelineClip,
   AutoCutResponse,
   EnvironmentStatus,
@@ -79,6 +80,14 @@ export async function getCacheSize(): Promise<number> {
 
 export async function clearCache(keepPaths: string[]): Promise<number> {
   return invoke<number>("clear_cache", { keepPaths });
+}
+
+export async function getDownloadCacheSize(): Promise<number> {
+  return invoke<number>("get_download_cache_size");
+}
+
+export async function clearDownloadCache(): Promise<number> {
+  return invoke<number>("clear_download_cache");
 }
 
 export async function listInstalledModels(): Promise<ModelsInventoryResponse> {
@@ -187,6 +196,7 @@ export async function generateAutoSubtitles(payload: {
   audioPath: string;
   audioDuration: number;
   audioClips: Omit<AudioTimelineClip, "waveformPeaks">[];
+  videoClips?: TimelineClip[];
   modelId: string;
   language: string;
   directorRules?: string;
@@ -194,6 +204,18 @@ export async function generateAutoSubtitles(payload: {
   aiConfig?: OpenAiProviderConfig;
 }): Promise<GenerateSubtitlesResponse> {
   return invoke<GenerateSubtitlesResponse>("generate_auto_subtitles", { request: payload });
+}
+
+export async function detectSpeechSegments(
+  path: string,
+  sourceStart: number,
+  duration: number
+): Promise<[number, number][]> {
+  return invoke<[number, number][]>("detect_speech_segments", {
+    path,
+    sourceStart,
+    duration,
+  });
 }
 
 export async function getSfxPack(): Promise<SfxPackItem[]> {
@@ -243,8 +265,9 @@ export async function exportVerticalVideo(payload: {
   audioDuration: number;
   outputPath: string;
   scaleMode: "crop" | "fit";
+  aspectRatio?: AspectRatioMode;
   targetFps: 30 | 60;
-  transitionMode: "fade" | "cut";
+  transitionMode: "fade" | "cut" | "dissolve" | "slide" | "zoom";
   audioClips: Omit<AudioTimelineClip, "waveformPeaks">[];
   masterVolume: number;
   masterMuted: boolean;

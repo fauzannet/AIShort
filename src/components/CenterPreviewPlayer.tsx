@@ -10,7 +10,7 @@ import {
   Smartphone,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { getTimelineTotalDuration, useEditorStore, type SafeZoneMode } from "../store/useEditorStore";
+import { getTimelineTotalDuration, useEditorStore, type SafeZoneMode, type TransitionMode } from "../store/useEditorStore";
 import { formatTimecode } from "../lib/formatters";
 
 const SAFE_ZONE_CONFIG: Record<
@@ -23,6 +23,7 @@ const SAFE_ZONE_CONFIG: Record<
 };
 
 import type {
+  AspectRatioMode,
   ColorPreset,
   TextOverlayClip,
   TimelineClip,
@@ -83,6 +84,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     subtitleStyle,
     updateVisualCue,
     updateTextClip,
+    updateSubtitleStyle,
     pushUndoSnapshot,
     masterTrackVolume,
     masterTrackMuted,
@@ -95,6 +97,8 @@ export const CenterPreviewPlayer: React.FC = () => {
     setPreviewTimeline,
     scaleMode,
     setScaleMode,
+    aspectRatio,
+    setAspectRatio,
     exportFps,
     setExportFps,
     transitionMode,
@@ -125,6 +129,7 @@ export const CenterPreviewPlayer: React.FC = () => {
       subtitleStyle: s.subtitleStyle,
       updateVisualCue: s.updateVisualCue,
       updateTextClip: s.updateTextClip,
+      updateSubtitleStyle: s.updateSubtitleStyle,
       pushUndoSnapshot: s.pushUndoSnapshot,
       masterTrackVolume: s.masterTrackVolume,
       masterTrackMuted: s.masterTrackMuted,
@@ -137,6 +142,8 @@ export const CenterPreviewPlayer: React.FC = () => {
       setPreviewTimeline: s.setPreviewTimeline,
       scaleMode: s.scaleMode,
       setScaleMode: s.setScaleMode,
+      aspectRatio: s.aspectRatio,
+      setAspectRatio: s.setAspectRatio,
       exportFps: s.exportFps,
       setExportFps: s.setExportFps,
       transitionMode: s.transitionMode,
@@ -171,7 +178,15 @@ export const CenterPreviewPlayer: React.FC = () => {
     return () => ro.disconnect();
   }, []);
 
-  const previewScale = canvasHeight / 1920;
+  const exportHeightPx =
+    aspectRatio === "16:9"
+      ? 1080
+      : aspectRatio === "1:1"
+        ? 1080
+        : aspectRatio === "4:5"
+          ? 1350
+          : 1920;
+  const previewScale = canvasHeight / exportHeightPx;
 
   const [activeSlot, setActiveSlot] = useState<"A" | "B">("A");
   const slotClipIdRef = useRef<{ A: string | null; B: string | null }>({
@@ -691,6 +706,99 @@ export const CenterPreviewPlayer: React.FC = () => {
     window.addEventListener("mouseup", onUp);
   };
 
+  const handleVisualResizeDrag = (
+    e: React.MouseEvent,
+    vc: VisualOverlayCue
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedVisualId(vc.id);
+    if (lockedTracks.visual) return;
+    pushUndoSnapshot();
+    const frame = canvasFrameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    const startX = e.clientX;
+    const startW = vc.widthPct;
+
+    const onMove = (moveEvt: MouseEvent) => {
+      const dxPct = ((moveEvt.clientX - startX) / Math.max(120, rect.width)) * 180;
+      const nextW = Math.round(Math.max(16, Math.min(88, startW + dxPct)));
+      updateVisualCue(vc.id, { widthPct: nextW }, false);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const handleTextResizeDrag = (
+    e: React.MouseEvent,
+    tc: TextOverlayClip
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedTextClipId(tc.id);
+    if (lockedTracks.text) return;
+    pushUndoSnapshot();
+    const startY = e.clientY;
+    const startSize = tc.fontSize;
+
+    const onMove = (moveEvt: MouseEvent) => {
+      const dy = moveEvt.clientY - startY;
+      const nextSize = Math.round(Math.max(20, Math.min(96, startSize + dy * 0.35)));
+      updateTextClip(tc.id, { fontSize: nextSize }, false);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const handleSubtitleOverlayDrag = (
+    e: React.MouseEvent,
+    cueId: string
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedSubtitleId(cueId);
+    if (lockedTracks.subtitle) return;
+    pushUndoSnapshot();
+    const frame = canvasFrameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+
+    let rafId = 0;
+    let scheduled = false;
+    let latestEvt: MouseEvent | null = null;
+
+    const onMove = (moveEvt: MouseEvent) => {
+      latestEvt = moveEvt;
+      if (!scheduled) {
+        scheduled = true;
+        rafId = requestAnimationFrame(() => {
+          scheduled = false;
+          if (!latestEvt) return;
+          const yPct = Math.round(
+            Math.max(10, Math.min(92, ((latestEvt.clientY - rect.top) / rect.height) * 100))
+          );
+          updateSubtitleStyle({ yPct });
+        });
+      }
+    };
+    const onUp = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
   const activeVisualCues = useMemo(
     () =>
       previewMode === "timeline"
@@ -753,14 +861,22 @@ export const CenterPreviewPlayer: React.FC = () => {
                 onClick={setPreviewTimeline}
                 className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium text-[#8dbec7] hover:bg-[#242429] transition"
               >
-                ← Timeline 9:16
+                ← Timeline {aspectRatio}
               </button>
             </>
           ) : (
             <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
-              <span className="shrink-0 whitespace-nowrap text-[11px] text-zinc-300 font-medium">
-                Player 9:16
-              </span>
+              <select
+                value={aspectRatio}
+                onChange={(e) => setAspectRatio(e.target.value as AspectRatioMode)}
+                title="Rasio Kanvas & Export Video"
+                className="rounded border border-[#2c2c32] bg-[#1e1e22] px-1.5 py-0.5 text-[10px] font-semibold text-[#8dbec7] focus:outline-none cursor-pointer shrink-0"
+              >
+                <option value="9:16" className="bg-[#1b1b1e]">9:16</option>
+                <option value="4:5" className="bg-[#1b1b1e]">4:5</option>
+                <option value="1:1" className="bg-[#1b1b1e]">1:1</option>
+                <option value="16:9" className="bg-[#1b1b1e]">16:9</option>
+              </select>
               {activeClip && previewMode === "timeline" && (
                 <div className="flex items-center gap-1 min-w-0 overflow-hidden">
                   <span
@@ -785,27 +901,19 @@ export const CenterPreviewPlayer: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <div className="flex items-center gap-0.5 rounded-md border border-[#2c2c32] bg-[#1e1e22] p-0.5">
-            <button
-              onClick={() => setTransitionMode("fade")}
-              className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
-                transitionMode === "fade"
-                  ? "bg-[#2c2c34] text-[#8dbec7]"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
+          <div className="flex items-center rounded-md border border-[#2c2c32] bg-[#1e1e22] px-1.5 py-0.5">
+            <select
+              value={transitionMode}
+              onChange={(e) => setTransitionMode(e.target.value as TransitionMode)}
+              title="Efek transisi antar klip saat export"
+              className="bg-transparent text-[10px] font-medium text-[#8dbec7] focus:outline-none cursor-pointer"
             >
-              Fade
-            </button>
-            <button
-              onClick={() => setTransitionMode("cut")}
-              className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
-                transitionMode === "cut"
-                  ? "bg-[#2c2c34] text-[#8dbec7]"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              Cut
-            </button>
+              <option value="cut" className="bg-[#1b1b1e]">Cut</option>
+              <option value="fade" className="bg-[#1b1b1e]">Fade</option>
+              <option value="dissolve" className="bg-[#1b1b1e]">Dissolve</option>
+              <option value="slide" className="bg-[#1b1b1e]">Slide</option>
+              <option value="zoom" className="bg-[#1b1b1e]">Fade Black</option>
+            </select>
           </div>
 
           <div className="flex items-center gap-0.5 rounded-md border border-[#2c2c32] bg-[#1e1e22] p-0.5">
@@ -903,7 +1011,15 @@ export const CenterPreviewPlayer: React.FC = () => {
               clearTimelineSelection();
             }
           }}
-          className="relative h-full max-h-[430px] aspect-[9/16] rounded-lg border border-[#2c2c32] bg-black overflow-hidden flex items-center justify-center"
+          className={`relative rounded-lg border border-[#2c2c32] bg-black overflow-hidden flex items-center justify-center ${
+            aspectRatio === "16:9"
+              ? "w-full max-w-[640px] max-h-full aspect-video"
+              : aspectRatio === "1:1"
+                ? "h-full max-h-[430px] aspect-square"
+                : aspectRatio === "4:5"
+                  ? "h-full max-h-[430px] aspect-[4/5]"
+                  : "h-full max-h-[430px] aspect-[9/16]"
+          }`}
         >
           {(previewMode === "raw" && rawVideoSrc) ||
           (previewMode === "timeline" && activeClip) ? (
@@ -944,7 +1060,7 @@ export const CenterPreviewPlayer: React.FC = () => {
                   canvasHeight < 260 ? "text-[10px]" : "text-xs"
                 }`}
               >
-                Kanvas Vertikal 9:16 Siap
+                Kanvas {aspectRatio} Siap
               </div>
               {canvasHeight >= 235 && (
                 <p
@@ -952,8 +1068,9 @@ export const CenterPreviewPlayer: React.FC = () => {
                     canvasHeight < 330 ? "text-[9px]" : "text-[11px]"
                   }`}
                 >
-                  Impor video mentah &amp; Master Audio, lalu tekan{" "}
-                  <span className="text-[#8dbec7] font-medium">Auto-Generate Cut</span>.
+                  Klik <span className="text-[#8dbec7] font-medium">+</span> / ganda pada video untuk edit manual, atau langsung klik{" "}
+                  <span className="text-violet-300 font-medium">Auto Caption</span> /{" "}
+                  <span className="text-[#8dbec7] font-medium">Auto-Cut</span>.
                 </p>
               )}
             </div>
@@ -984,11 +1101,8 @@ export const CenterPreviewPlayer: React.FC = () => {
               }
             }
             return (
-              <img
+              <div
                 key={vc.id}
-                src={convertFileSrc(vc.activePath)}
-                alt={vc.keyword}
-                draggable={false}
                 onMouseDown={(e) => handleVisualOverlayDrag(e, vc)}
                 style={{
                   left: `${xPct}%`,
@@ -997,12 +1111,25 @@ export const CenterPreviewPlayer: React.FC = () => {
                   maxHeight: "50%",
                   opacity,
                   transform: `translate(calc(-50% + ${offsetX.toFixed(1)}px), calc(-50% + ${offsetY.toFixed(1)}px))`,
-                  objectFit: "contain",
                 }}
                 className={`absolute z-10 cursor-move select-none ${
-                  isVisSel ? "outline outline-1 outline-dashed outline-white/45" : ""
+                  isVisSel ? "outline outline-1 outline-dashed outline-[#8dbec7]" : ""
                 }`}
-              />
+              >
+                <img
+                  src={convertFileSrc(vc.activePath)}
+                  alt={vc.keyword}
+                  draggable={false}
+                  className="w-full h-full max-h-full object-contain pointer-events-none"
+                />
+                {isVisSel && (
+                  <div
+                    onMouseDown={(e) => handleVisualResizeDrag(e, vc)}
+                    title="Seret untuk ubah ukuran gambar"
+                    className="absolute -bottom-1.5 -right-1.5 h-3 w-3 rounded-full border border-[#0b0d0e] bg-[#8dbec7] cursor-nwse-resize shadow"
+                  />
+                )}
+              </div>
             );
           })}
 
@@ -1039,10 +1166,17 @@ export const CenterPreviewPlayer: React.FC = () => {
                   textShadow: txtShadowStyle,
                 }}
                 className={`absolute z-15 cursor-move select-none text-center max-w-[90%] whitespace-pre-wrap break-words ${
-                  isSel ? "outline outline-1 outline-dashed outline-white/40" : ""
+                  isSel ? "outline outline-1 outline-dashed outline-emerald-300/80" : ""
                 }`}
               >
                 {tc.text}
+                {isSel && (
+                  <div
+                    onMouseDown={(e) => handleTextResizeDrag(e, tc)}
+                    title="Seret naik/turun untuk ubah ukuran teks"
+                    className="absolute -bottom-1.5 -right-1.5 h-3 w-3 rounded-full border border-[#0b0d0e] bg-emerald-400 cursor-ns-resize shadow"
+                  />
+                )}
               </div>
             );
           })}
@@ -1099,10 +1233,8 @@ export const CenterPreviewPlayer: React.FC = () => {
 
             return (
               <div
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedSubtitleId(activeSubtitleCue.id);
-                }}
+                onMouseDown={(e) => handleSubtitleOverlayDrag(e, activeSubtitleCue.id)}
+                title="Klik & seret naik/turun untuk atur posisi subtitle"
                 style={{
                   left: "50%",
                   top: `${yPctClamped}%`,
@@ -1119,8 +1251,8 @@ export const CenterPreviewPlayer: React.FC = () => {
                       ? `${boxPadY.toFixed(2)}px ${boxPadX.toFixed(2)}px`
                       : undefined,
                 }}
-                className={`absolute z-15 cursor-pointer select-none text-center max-w-[92%] break-words ${
-                  isSubSel ? "outline outline-1 outline-dashed outline-white/35" : ""
+                className={`absolute z-15 cursor-ns-resize select-none text-center max-w-[92%] break-words ${
+                  isSubSel ? "outline outline-1 outline-dashed outline-violet-300/75" : ""
                 }`}
               >
                 {subtitleStyle.animMode === "karaoke" && words.length > 0 ? (

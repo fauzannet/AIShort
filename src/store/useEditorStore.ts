@@ -3,6 +3,7 @@ import type {
   AiProviderMode,
   AppUpdateInfo,
   AppUpdateProgressEvent,
+  AspectRatioMode,
   AudioTimelineClip,
   AudioTrackKind,
   AutoCutProgressEvent,
@@ -35,6 +36,7 @@ import type {
   WhisperModelStatus,
 } from "../types/editor";
 import {
+  formatBytes,
   formatProcessDurationId,
 } from "../lib/formatters";
 import {
@@ -48,14 +50,17 @@ import {
   checkEnvironment,
   clearAutosaveDraft,
   clearCache,
+  clearDownloadCache,
   deleteModel,
   deleteWhisperModel,
+  detectSpeechSegments,
   downloadAndInstallUpdate,
   downloadWhisperModel,
   exportVerticalVideo,
   generateAutoSubtitles,
   generateVisualSfxOverlays,
   getCacheSize,
+  getDownloadCacheSize,
   getSfxPack,
   importMasterAudio,
   importRawVideos,
@@ -73,11 +78,11 @@ import {
   snapTimelineToBeats,
 } from "../lib/tauriApi";
 
-export type LeftTab = "videos" | "audio" | "rules";
+export type LeftTab = "videos" | "audio" | "captions" | "visuals" | "rules";
 export type ModelManagerTab = "ollama" | "openai" | "whisper";
 export type ScaleMode = "crop" | "fit";
 export type PreviewMode = "timeline" | "raw";
-export type TransitionMode = "fade" | "cut";
+export type TransitionMode = "fade" | "cut" | "dissolve" | "slide" | "zoom";
 export type TimelineTool = "select" | "blade" | "slip";
 export type SafeZoneMode = "none" | "tiktok" | "reels" | "shorts";
 
@@ -202,8 +207,10 @@ interface EditorState {
   previewMode: PreviewMode;
   activeRawPreviewId: string | null;
   scaleMode: ScaleMode;
+  aspectRatio: AspectRatioMode;
   exportFps: 30 | 60;
   transitionMode: TransitionMode;
+  isRemovingSilence: boolean;
   beatSyncEnabled: boolean;
   magneticSnapEnabled: boolean;
   safeZoneMode: SafeZoneMode;
@@ -215,6 +222,7 @@ interface EditorState {
   lockedTracks: LockedTracksState;
 
   cacheSizeBytes: number;
+  downloadCacheSizeBytes: number;
   processEpoch: number;
   processStartedAt: number | null;
   isGeneratingCut: boolean;
@@ -257,6 +265,7 @@ interface EditorState {
   fetchOpenAiModels: (silent?: boolean) => Promise<void>;
   setDirectorRules: (rules: string) => void;
   setScaleMode: (mode: ScaleMode) => void;
+  setAspectRatio: (ratio: AspectRatioMode) => void;
   setExportFps: (fps: 30 | 60) => void;
   setTransitionMode: (mode: TransitionMode) => void;
   setBeatSyncEnabled: (enabled: boolean) => void;
@@ -357,8 +366,12 @@ interface EditorState {
   removeModel: (modelName: string) => Promise<void>;
   refreshCacheSize: () => Promise<void>;
   clearAppCache: () => Promise<void>;
+  refreshDownloadCacheSize: () => Promise<void>;
+  clearAppDownloadCache: () => Promise<void>;
 
   addRawVideos: (paths: string[]) => Promise<void>;
+  addRawVideosToTimeline: (videoIds: string[]) => void;
+  runRemoveSilenceOnClip: (clipId?: string) => Promise<void>;
   selectRawVideo: (
     videoId: string,
     opts?: { shiftKey?: boolean; ctrlKey?: boolean; orderedIds?: string[] }
@@ -545,6 +558,8 @@ interface SavedAiProviderSettings {
   unsplashAccessKey: string;
   visualStylePreset: VisualStylePreset;
   aiImageGenFallback: boolean;
+  subtitleModelId: string;
+  subtitleLanguage: string;
 }
 
 const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
@@ -558,7 +573,33 @@ const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
   unsplashAccessKey: "",
   visualStylePreset: "auto",
   aiImageGenFallback: false,
+  subtitleModelId: "small",
+  subtitleLanguage: "id",
 };
+
+const WHISPER_QUALITY_ORDER = [
+  "large-v3-turbo",
+  "large-v3",
+  "medium",
+  "small",
+  "base",
+  "tiny",
+];
+
+function pickPreferredInstalledWhisperModel(
+  list: WhisperModelStatus[],
+  currentId: string
+): string {
+  if (list.some((m) => m.id === currentId && m.installed)) {
+    return currentId;
+  }
+  for (const id of WHISPER_QUALITY_ORDER) {
+    if (list.some((m) => m.id === id && m.installed)) {
+      return id;
+    }
+  }
+  return currentId || "small";
+}
 
 function loadSavedAiProviderSettings(): SavedAiProviderSettings {
   try {
@@ -588,6 +629,14 @@ function loadSavedAiProviderSettings(): SavedAiProviderSettings {
       unsplashAccessKey: typeof parsed.unsplashAccessKey === "string" ? parsed.unsplashAccessKey : "",
       visualStylePreset: validStyle,
       aiImageGenFallback: parsed.aiImageGenFallback === true,
+      subtitleModelId:
+        typeof parsed.subtitleModelId === "string" && parsed.subtitleModelId.trim()
+          ? parsed.subtitleModelId
+          : DEFAULT_AI_PROVIDER_SETTINGS.subtitleModelId,
+      subtitleLanguage:
+        typeof parsed.subtitleLanguage === "string" && parsed.subtitleLanguage.trim()
+          ? parsed.subtitleLanguage
+          : DEFAULT_AI_PROVIDER_SETTINGS.subtitleLanguage,
     };
   } catch {
     return DEFAULT_AI_PROVIDER_SETTINGS;
@@ -889,8 +938,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     bgStyle: "outline",
   },
   subtitlePresets: loadSavedSubtitlePresets(),
-  subtitleModelId: "small",
-  subtitleLanguage: "id",
+  subtitleModelId: initialAiSettings.subtitleModelId,
+  subtitleLanguage: initialAiSettings.subtitleLanguage,
   whisperModels: [],
   isGeneratingSubtitles: false,
   isDownloadingWhisperModel: false,
@@ -926,8 +975,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   previewMode: "timeline",
   activeRawPreviewId: null,
   scaleMode: "crop",
+  aspectRatio: "9:16",
   exportFps: 60,
   transitionMode: "cut",
+  isRemovingSilence: false,
   beatSyncEnabled: true,
   magneticSnapEnabled: true,
   safeZoneMode: "none",
@@ -947,6 +998,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   cacheSizeBytes: 0,
+  downloadCacheSizeBytes: 0,
   processEpoch: 0,
   processStartedAt: null,
   isGeneratingCut: false,
@@ -1217,6 +1269,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
   setDirectorRules: (rules) => set({ directorRules: rules }),
   setScaleMode: (mode) => set({ scaleMode: mode }),
+  setAspectRatio: (ratio) => set({ aspectRatio: ratio }),
   setExportFps: (fps) => set({ exportFps: fps }),
   setTransitionMode: (mode) => set({ transitionMode: mode }),
   setBeatSyncEnabled: (enabled) => set({ beatSyncEnabled: enabled }),
@@ -1428,8 +1481,16 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       }
       return { visualSfxProgress: evt };
     }),
-  setSubtitleModelId: (modelId) => set({ subtitleModelId: modelId }),
-  setSubtitleLanguage: (lang) => set({ subtitleLanguage: lang }),
+  setSubtitleModelId: (modelId) =>
+    set(() => {
+      persistAiProviderSettings({ subtitleModelId: modelId });
+      return { subtitleModelId: modelId };
+    }),
+  setSubtitleLanguage: (lang) =>
+    set(() => {
+      persistAiProviderSettings({ subtitleLanguage: lang });
+      return { subtitleLanguage: lang };
+    }),
   setSubtitleProgress: (evt) =>
     set((state) => {
       if (evt !== null && !state.isGeneratingSubtitles && !state.isDownloadingWhisperModel) {
@@ -1497,6 +1558,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ollamaOnline: status.ollamaRunning,
       });
       await get().refreshCacheSize();
+      await get().refreshDownloadCacheSize();
       await get().refreshWhisperModels();
       if (status.ollamaRunning) {
         await get().refreshModels();
@@ -1525,6 +1587,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ),
       }));
       await get().refreshCacheSize();
+      await get().refreshDownloadCacheSize();
       await get().refreshWhisperModels();
       if (status.ollamaRunning) {
         await get().refreshModels();
@@ -1751,6 +1814,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
               ),
         };
       });
+    } finally {
+      void get().refreshDownloadCacheSize();
     }
   },
 
@@ -1768,6 +1833,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     });
     try {
       await cancelModelPull(clean);
+      setTimeout(() => {
+        void get().refreshDownloadCacheSize();
+      }, 450);
     } catch {
     }
   },
@@ -1830,6 +1898,40 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
   },
 
+  refreshDownloadCacheSize: async () => {
+    try {
+      const size = await getDownloadCacheSize();
+      set({ downloadCacheSizeBytes: size });
+    } catch {
+    }
+  },
+
+  clearAppDownloadCache: async () => {
+    try {
+      const prevSize = get().downloadCacheSizeBytes;
+      const remaining = await clearDownloadCache();
+      const freed = Math.max(0, prevSize - remaining);
+      set((state) => ({
+        downloadCacheSizeBytes: remaining,
+        notifications: appendNotification(
+          state.notifications,
+          "success",
+          freed > 0
+            ? `Cache unduhan dibersihkan (${formatBytes(freed)} dibebaskan).`
+            : "Cache unduhan bersih."
+        ),
+      }));
+    } catch (err) {
+      set((state) => ({
+        notifications: appendNotification(
+          state.notifications,
+          "error",
+          `Gagal menghapus cache unduhan: ${String(err)}`
+        ),
+      }));
+    }
+  },
+
   addRawVideos: async (paths) => {
     const existing = new Set(get().rawVideos.map((v) => v.path));
     const uniquePaths = paths.filter((p) => p && !existing.has(p));
@@ -1847,6 +1949,172 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           state.notifications,
           "error",
           `Gagal mengimpor video: ${String(err)}`
+        ),
+      }));
+    }
+  },
+
+  addRawVideosToTimeline: (videoIds) => {
+    const state = get();
+    if (state.lockedTracks.video) {
+      set((s) => ({
+        notifications: appendNotification(s.notifications, "error", "Track Video sedang dikunci."),
+      }));
+      return;
+    }
+    const targets = state.rawVideos.filter((v) => videoIds.includes(v.id));
+    if (targets.length === 0) return;
+
+    get().pushUndoSnapshot();
+    const existingClips = state.timelineClips.map((c) => ({ ...c }));
+    const additions: TimelineClip[] = targets.map((v, idx) => {
+      const dur = Math.max(0.5, Math.round(v.duration * 1000) / 1000);
+      return {
+        id: crypto.randomUUID ? crypto.randomUUID() : `clip_${Date.now()}_${Math.random()}`,
+        videoId: v.id,
+        videoName: v.name,
+        sourcePath: v.path,
+        thumbnailPath: v.thumbnailPath,
+        role: existingClips.length === 0 && idx === 0 ? "HOOK" : "BODY",
+        label: v.name.replace(/\.[^.]+$/, "").slice(0, 22),
+        actionDescription: v.name,
+        visualScore: 8,
+        hookPotential: 8,
+        sourceStart: 0,
+        duration: dur,
+        maxDuration: dur,
+        timelineStart: 0,
+        timelineEnd: dur,
+        speed: 1,
+        volume: 1,
+        muted: false,
+        flipH: false,
+        rotation: 0,
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+        colorPreset: "none",
+      };
+    });
+
+    const nextClips = recalculateTimeline([...existingClips, ...additions], 0, false);
+    const firstNewId = additions[0]?.id ?? null;
+    set((s) => ({
+      timelineClips: nextClips,
+      selectedClipId: firstNewId,
+      selectedClipIds: firstNewId ? [firstNewId] : [],
+      selectedAudioClipId: null,
+      selectedVisualId: null,
+      selectedTextClipId: null,
+      selectedSubtitleId: null,
+      previewMode: "timeline",
+      notifications: appendNotification(
+        s.notifications,
+        "success",
+        `${targets.length} video dimasukkan ke Timeline dengan audio aktif.`
+      ),
+    }));
+  },
+
+  runRemoveSilenceOnClip: async (clipId) => {
+    const state = get();
+    if (state.lockedTracks.video || state.isRemovingSilence) return;
+    const target =
+      (clipId ? state.timelineClips.find((c) => c.id === clipId) : null) ??
+      state.timelineClips.find((c) => c.id === state.selectedClipId) ??
+      state.timelineClips[0];
+    if (!target) {
+      set((s) => ({
+        notifications: appendNotification(
+          s.notifications,
+          "error",
+          "Pilih atau masukkan klip video ke Timeline terlebih dahulu."
+        ),
+      }));
+      return;
+    }
+
+    set({ isRemovingSilence: true });
+    try {
+      const segs = await detectSpeechSegments(
+        target.sourcePath,
+        target.sourceStart,
+        target.duration
+      );
+      if (segs.length === 0) {
+        set((s) => ({
+          isRemovingSilence: false,
+          notifications: appendNotification(
+            s.notifications,
+            "info",
+            "Klip tidak memiliki track suara untuk dipotong jeda diam."
+          ),
+        }));
+        return;
+      }
+      if (segs.length === 1 && segs[0][1] - segs[0][0] >= target.duration - 0.35) {
+        set((s) => ({
+          isRemovingSilence: false,
+          notifications: appendNotification(
+            s.notifications,
+            "info",
+            "Tidak ditemukan jeda hening panjang (>0.45s) pada klip ini."
+          ),
+        }));
+        return;
+      }
+
+      get().pushUndoSnapshot();
+      const idx = get().timelineClips.findIndex((c) => c.id === target.id);
+      if (idx < 0) {
+        set({ isRemovingSilence: false });
+        return;
+      }
+
+      const speed = target.speed ?? 1;
+      const replacements: TimelineClip[] = segs.map(([relS, relE], si) => {
+        const subDur = Math.max(0.3, Math.round(((relE - relS) / speed) * 1000) / 1000);
+        const subSrcStart = Math.round((target.sourceStart + relS) * 1000) / 1000;
+        return {
+          ...target,
+          id:
+            si === 0
+              ? target.id
+              : crypto.randomUUID
+                ? crypto.randomUUID()
+                : `clip_${Date.now()}_${si}_${Math.random()}`,
+          sourceStart: subSrcStart,
+          duration: subDur,
+          maxDuration: Math.max(target.maxDuration, subDur),
+        };
+      });
+
+      const currentList = get().timelineClips;
+      const merged = [
+        ...currentList.slice(0, idx),
+        ...replacements,
+        ...currentList.slice(idx + 1),
+      ];
+      const nextClips = recalculateTimeline(merged, 0, false);
+
+      set((s) => ({
+        isRemovingSilence: false,
+        timelineClips: nextClips,
+        selectedClipId: replacements[0]?.id ?? null,
+        selectedClipIds: replacements[0] ? [replacements[0].id] : [],
+        notifications: appendNotification(
+          s.notifications,
+          "success",
+          `Jeda diam dihapus! Klip dipecah menjadi ${replacements.length} bagian bicara.`
+        ),
+      }));
+    } catch (err) {
+      set((s) => ({
+        isRemovingSilence: false,
+        notifications: appendNotification(
+          s.notifications,
+          "error",
+          `Gagal memotong jeda diam: ${String(err)}`
         ),
       }));
     }
@@ -2505,7 +2773,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   refreshWhisperModels: async () => {
     try {
       const list = await listWhisperModels();
-      set({ whisperModels: list });
+      const nextModelId = pickPreferredInstalledWhisperModel(list, get().subtitleModelId);
+      if (nextModelId !== get().subtitleModelId) {
+        persistAiProviderSettings({ subtitleModelId: nextModelId });
+      }
+      set({
+        whisperModels: list,
+        subtitleModelId: nextModelId,
+      });
     } catch {
     }
   },
@@ -2531,8 +2806,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const list = await downloadWhisperModel(modelId);
       if (get().processEpoch !== runEpoch) return;
       const elapsedText = formatProcessDurationId((Date.now() - stepStartedAt) / 1000);
+      const nextModelId = list.some((m) => m.id === modelId && m.installed)
+        ? modelId
+        : pickPreferredInstalledWhisperModel(list, get().subtitleModelId);
+      persistAiProviderSettings({ subtitleModelId: nextModelId });
       set((state) => ({
         whisperModels: list,
+        subtitleModelId: nextModelId,
         isDownloadingWhisperModel: false,
         downloadingWhisperModelId: null,
         processStartedAt: state.isRunningFullAutoEdit ? state.processStartedAt : null,
@@ -2560,6 +2840,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
               `Gagal mengunduh model Whisper ${modelId}: ${errText}`
             ),
       }));
+    } finally {
+      void get().refreshDownloadCacheSize();
     }
   },
 
@@ -2579,6 +2861,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }));
     try {
       await cancelWhisperDownload();
+      setTimeout(() => {
+        void get().refreshDownloadCacheSize();
+      }, 350);
     } catch {
     }
   },
@@ -2586,8 +2871,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   runDeleteWhisperModel: async (modelId) => {
     try {
       const list = await deleteWhisperModel(modelId);
+      const nextModelId = pickPreferredInstalledWhisperModel(list, get().subtitleModelId);
+      if (nextModelId !== get().subtitleModelId) {
+        persistAiProviderSettings({ subtitleModelId: nextModelId });
+      }
       set({
         whisperModels: list,
+        subtitleModelId: nextModelId,
       });
     } catch (err) {
       set((state) => ({
@@ -2611,25 +2901,39 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       }));
       return false;
     }
-    const {
+    let {
       masterAudio,
       audioClips,
       timelineClips,
+      rawVideos,
+      selectedRawVideoIds,
+      activeRawPreviewId,
       subtitleModelId,
       subtitleLanguage,
     } = get();
+
+    if (!masterAudio && audioClips.length === 0 && timelineClips.length === 0 && rawVideos.length > 0) {
+      const targetVidId =
+        selectedRawVideoIds[0] ?? activeRawPreviewId ?? rawVideos[0].id;
+      get().addRawVideosToTimeline([targetVidId]);
+      timelineClips = get().timelineClips;
+    }
+
     const effectiveDuration = getEffectiveMasterDuration(
       masterAudio,
       audioClips,
       timelineClips
     );
-    if (effectiveDuration <= 0.5 || (!masterAudio && audioClips.length === 0)) {
+    if (
+      effectiveDuration <= 0.5 ||
+      (!masterAudio && audioClips.length === 0 && timelineClips.length === 0)
+    ) {
       set((state) => ({
-        leftTab: "audio",
+        leftTab: "videos",
         notifications: appendNotification(
           state.notifications,
           "error",
-          "Tambahkan Master Audio atau audio di timeline terlebih dahulu untuk Auto Caption."
+          "Tambahkan Video atau Master Audio terlebih dahulu untuk Auto Caption."
         ),
       }));
       return false;
@@ -2656,6 +2960,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         audioPath: masterAudio?.path ?? audioClips[0]?.path ?? "",
         audioDuration: effectiveDuration,
         audioClips: audioClips.map(({ waveformPeaks: _wp, ...rest }) => rest),
+        videoClips: timelineClips,
         modelId: subtitleModelId,
         language: subtitleLanguage,
         directorRules: directorRules || undefined,
@@ -4465,6 +4770,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       autoIncludeVisualSfx: state.autoIncludeVisualSfx,
       candidateScenes: state.candidateScenes,
       scaleMode: state.scaleMode,
+      aspectRatio: state.aspectRatio,
       exportFps: state.exportFps,
       transitionMode: state.transitionMode,
       beatSyncEnabled: state.beatSyncEnabled,
@@ -4523,6 +4829,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         autoIncludeVisualSfx: parsed.autoIncludeVisualSfx ?? true,
         candidateScenes: parsed.candidateScenes ?? [],
         scaleMode: parsed.scaleMode ?? "crop",
+        aspectRatio: parsed.aspectRatio ?? "9:16",
         exportFps: parsed.exportFps ?? 60,
         transitionMode: parsed.transitionMode ?? "cut",
         beatSyncEnabled: parsed.beatSyncEnabled ?? true,
@@ -4626,6 +4933,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       autoIncludeVisualSfx: state.autoIncludeVisualSfx,
       candidateScenes: state.candidateScenes,
       scaleMode: state.scaleMode,
+      aspectRatio: state.aspectRatio,
       exportFps: state.exportFps,
       transitionMode: state.transitionMode,
       beatSyncEnabled: state.beatSyncEnabled,
@@ -4669,6 +4977,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         autoIncludeVisualSfx: parsed.autoIncludeVisualSfx ?? true,
         candidateScenes: parsed.candidateScenes ?? [],
         scaleMode: parsed.scaleMode ?? "crop",
+        aspectRatio: parsed.aspectRatio ?? "9:16",
         exportFps: parsed.exportFps ?? 60,
         transitionMode: parsed.transitionMode ?? "cut",
         beatSyncEnabled: parsed.beatSyncEnabled ?? true,
@@ -4734,6 +5043,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       masterAudio,
       audioClips,
       scaleMode,
+      aspectRatio,
       exportFps,
       transitionMode,
       masterTrackVolume,
@@ -4779,6 +5089,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         audioDuration: totalDuration,
         outputPath,
         scaleMode,
+        aspectRatio,
         targetFps: exportFps,
         transitionMode,
         audioClips: audioClips.map(({ waveformPeaks: _wp, ...rest }) => rest),
@@ -4796,7 +5107,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         notifications: appendNotification(
           state.notifications,
           "success",
-          `Ekspor 9:16 ${result.fps}fps selesai (${result.encoderUsed}) -> ${result.outputPath} • Waktu render: ${elapsedText}.`
+          `Ekspor ${aspectRatio} ${result.fps}fps selesai (${result.encoderUsed}) -> ${result.outputPath} • Waktu render: ${elapsedText}.`
         ),
       }));
     } catch (err) {

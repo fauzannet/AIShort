@@ -20,6 +20,7 @@ import {
   Palette,
   RefreshCw,
   RotateCw,
+  Scissors,
   Search,
   Sparkles,
   Trash2,
@@ -29,8 +30,9 @@ import {
   X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { getTimelineTotalDuration, useEditorStore } from "../store/useEditorStore";
+import { getTimelineTotalDuration, useEditorStore, type TransitionMode } from "../store/useEditorStore";
 import type {
+  AspectRatioMode,
   ColorPreset,
   SfxKind,
   SubtitleAnimMode,
@@ -92,10 +94,14 @@ export const RightDetailsPanel: React.FC = () => {
     clearSubtitles,
     setReplaceTargetClipId,
     scaleMode,
+    aspectRatio,
+    setAspectRatio,
     exportFps,
     setExportFps,
     transitionMode,
     setTransitionMode,
+    isRemovingSilence,
+    runRemoveSilenceOnClip,
     storylineSummary,
     autoSyncAudioLock,
     cacheSizeBytes,
@@ -180,10 +186,14 @@ export const RightDetailsPanel: React.FC = () => {
       clearSubtitles: s.clearSubtitles,
       setReplaceTargetClipId: s.setReplaceTargetClipId,
       scaleMode: s.scaleMode,
+      aspectRatio: s.aspectRatio,
+      setAspectRatio: s.setAspectRatio,
       exportFps: s.exportFps,
       setExportFps: s.setExportFps,
       transitionMode: s.transitionMode,
       setTransitionMode: s.setTransitionMode,
+      isRemovingSilence: s.isRemovingSilence,
+      runRemoveSilenceOnClip: s.runRemoveSilenceOnClip,
       storylineSummary: s.storylineSummary,
       autoSyncAudioLock: s.autoSyncAudioLock,
       cacheSizeBytes: s.cacheSizeBytes,
@@ -298,11 +308,33 @@ export const RightDetailsPanel: React.FC = () => {
             <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">Aspect ratio</span>
-            <span className="font-medium text-zinc-200">9:16</span>
+            <div className="flex items-center gap-0.5 rounded border border-[#2c2c32] bg-[#141416] p-0.5">
+              {(["9:16", "4:5", "1:1", "16:9"] as AspectRatioMode[]).map((ar) => (
+                <button
+                  key={ar}
+                  onClick={() => setAspectRatio(ar)}
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                    aspectRatio === ar
+                      ? "bg-[#2c2c34] text-[#74a8b3]"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {ar}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">Resolution</span>
-            <span className="font-medium text-zinc-200">1080×1920</span>
+            <span className="font-mono text-[11px] font-medium text-zinc-200">
+              {aspectRatio === "16:9"
+                ? "1920×1080"
+                : aspectRatio === "1:1"
+                  ? "1080×1080"
+                  : aspectRatio === "4:5"
+                    ? "1080×1350"
+                    : "1080×1920"}
+            </span>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">Frame rate</span>
@@ -331,28 +363,17 @@ export const RightDetailsPanel: React.FC = () => {
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">Transition</span>
-            <div className="flex items-center gap-1 rounded border border-[#2c2c32] bg-[#141416] p-0.5">
-              <button
-                onClick={() => setTransitionMode("fade")}
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
-                  transitionMode === "fade"
-                    ? "bg-[#2c2c34] text-[#74a8b3]"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                Fade
-              </button>
-              <button
-                onClick={() => setTransitionMode("cut")}
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
-                  transitionMode === "cut"
-                    ? "bg-[#2c2c34] text-[#74a8b3]"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                Cut
-              </button>
-            </div>
+            <select
+              value={transitionMode}
+              onChange={(e) => setTransitionMode(e.target.value as TransitionMode)}
+              className="rounded border border-[#2c2c32] bg-[#141416] px-2 py-0.5 text-[10px] font-medium text-[#74a8b3] focus:outline-none cursor-pointer"
+            >
+              <option value="cut">Cut (Hard)</option>
+              <option value="fade">Fade</option>
+              <option value="dissolve">Dissolve</option>
+              <option value="slide">Slide</option>
+              <option value="zoom">Fade Black</option>
+            </select>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">Scale mode</span>
@@ -1176,6 +1197,16 @@ export const RightDetailsPanel: React.FC = () => {
                   }}
                   className="w-full accent-emerald-400 cursor-pointer"
                 />
+                <button
+                  onClick={() => void runRemoveSilenceOnClip(selectedClip.id)}
+                  disabled={lockedTracks.video || isRemovingSilence}
+                  className="w-full mt-1.5 inline-flex items-center justify-center gap-1.5 rounded border border-[#2c383d] bg-[#192124] py-1 text-[10px] font-medium text-[#8dbec7] hover:border-[#74a8b3]/60 disabled:opacity-40 transition"
+                >
+                  <Scissors className="h-3 w-3" />
+                  <span>
+                    {isRemovingSilence ? "Mendeteksi Hening..." : "Hapus Jeda Diam Otomatis"}
+                  </span>
+                </button>
               </div>
 
               <div className="pt-2 border-t border-[#24242a] space-y-2">
