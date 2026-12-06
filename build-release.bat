@@ -25,7 +25,7 @@ if ($parts.Length -eq 3 -and $parts[2] -match '^\d+$') {
 
 Clear-Host
 Write-Host '============================================================' -ForegroundColor Cyan
-Write-Host '  AutoCut AI Shorts - Release Builder (Installer & Portable)' -ForegroundColor Cyan
+Write-Host '  AIShort - Release Builder (Installer & Portable)' -ForegroundColor Cyan
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host ''
 Write-Host "  Current Version : $curVer" -ForegroundColor Yellow
@@ -113,7 +113,7 @@ if (Test-Path $msiDir) {
 }
 
 $releaseExe = Join-Path $root 'src-tauri\target\release\auto_short_editor.exe'
-$portableExe = Join-Path $distPortable 'AutoCut AI Shorts.exe'
+$portableExe = Join-Path $distPortable 'AIShort.exe'
 if (-not (Test-Path $releaseExe)) {
     Write-Host "[ERROR] Executable release tidak ditemukan: $releaseExe" -ForegroundColor Red
     Read-Host 'Tekan Enter untuk keluar'
@@ -128,7 +128,7 @@ if (Test-Path $whisperSrc) {
     Copy-Item (Join-Path $whisperSrc '*') -Destination $whisperDst -Recurse -Force
 }
 
-$zipPath = Join-Path $distDir "AutoCut-AI-Shorts_${newVer}_Portable.zip"
+$zipPath = Join-Path $distDir "AIShort_${newVer}_Portable.zip"
 Compress-Archive -Path (Join-Path $distPortable '*') -DestinationPath $zipPath -Force
 
 Write-Host ''
@@ -141,7 +141,7 @@ Get-ChildItem $distInstaller -File | ForEach-Object {
     Write-Host "    - $($_.Name) ($mb MB)" -ForegroundColor Gray
 }
 Write-Host "  Portable  : $distPortable" -ForegroundColor White
-Write-Host "    - AutoCut AI Shorts.exe + whisper-runtime" -ForegroundColor Gray
+Write-Host "    - AIShort.exe + whisper-runtime" -ForegroundColor Gray
 $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
 Write-Host "  Zip Port. : $zipPath ($zipMb MB)" -ForegroundColor White
 Write-Host ''

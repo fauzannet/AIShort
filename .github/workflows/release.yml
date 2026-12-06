@@ -129,12 +129,12 @@ jobs:
           }
 
           $releaseExe = Join-Path $PWD "src-tauri\target\release\auto_short_editor.exe"
-          Copy-Item $releaseExe -Destination (Join-Path $portableDir "AutoCut AI Shorts.exe") -Force
+          Copy-Item $releaseExe -Destination (Join-Path $portableDir "AIShort.exe") -Force
           $whisperDst = Join-Path $portableDir "whisper-runtime"
           New-Item -ItemType Directory -Path $whisperDst -Force | Out-Null
           Copy-Item (Join-Path $PWD "src-tauri\whisper-runtime\*") -Destination $whisperDst -Recurse -Force
 
-          $zipOut = Join-Path $assetsDir "AutoCut-AI-Shorts_${ver}_Portable.zip"
+          $zipOut = Join-Path $assetsDir "AIShort_${ver}_Portable.zip"
           Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath $zipOut -Force
 
           $notes = New-Object System.Collections.Generic.List[string]
@@ -182,7 +182,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: AutoCut AI Shorts ${{ steps.meta.outputs.tag }}
+          name: AIShort ${{ steps.meta.outputs.tag }}
           body_path: release-notes.md
           make_latest: true
           files: release-assets/*

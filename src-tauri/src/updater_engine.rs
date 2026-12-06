@@ -82,7 +82,7 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 
 fn build_github_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("AutoCut-AI-Shorts-Updater/1.2")
+        .user_agent("AIShort-Updater/1.2")
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs))
         .build()
@@ -265,7 +265,7 @@ pub async fn download_and_install_update(
     let safe_name: String = PathBuf::from(&file_name)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("AutoCut_Update_Setup.exe")
+        .unwrap_or("AIShort_Update_Setup.exe")
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ' ' {
@@ -280,10 +280,10 @@ pub async fn download_and_install_update(
     {
         safe_name
     } else {
-        "AutoCut_Update_Setup.exe".to_string()
+        "AIShort_Update_Setup.exe".to_string()
     };
 
-    let updates_dir = std::env::temp_dir().join("AutoCut_Updates");
+    let updates_dir = std::env::temp_dir().join("AIShort_Updates");
     fs::create_dir_all(&updates_dir)
         .map_err(|e| format!("Gagal membuat folder sementara update: {e}"))?;
     let target_path = updates_dir.join(&final_name);

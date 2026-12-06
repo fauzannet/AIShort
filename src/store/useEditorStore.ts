@@ -948,7 +948,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           ? appendNotification(
               state.notifications,
               "info",
-              `Pembaruan tersedia: AutoCut 9:16 v${info.latestVersion}. Klik tombol Update untuk memasang.`
+              `Pembaruan tersedia: AIShort v${info.latestVersion}. Klik tombol Update untuk memasang.`
             )
           : state.notifications,
       }));
@@ -984,7 +984,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     try {
       await downloadAndInstallUpdate(
         info.installerUrl,
-        info.installerName || `AutoCut_AI_Shorts_${info.latestVersion}_x64-setup.exe`
+        info.installerName || `AIShort_${info.latestVersion}_x64-setup.exe`
       );
     } catch (err) {
       set({

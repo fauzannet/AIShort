@@ -1,6 +1,10 @@
-# Changelog AutoCut 9:16 (AIShort)
+# Changelog AIShort
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
+
+## [v1.2.1] - 2026-12-06
+### Pembaruan
+- -
 
 ## [v1.2.0] - 2026-12-06
 ### Fitur Baru & Peningkatan Utama

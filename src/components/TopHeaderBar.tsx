@@ -190,7 +190,7 @@ export const TopHeaderBar: React.FC = () => {
   const handleExportClick = async () => {
     const selected = await save({
       title: "Simpan Video Vertikal 9:16",
-      defaultPath: "autocut_shorts_9x16.mp4",
+      defaultPath: "aishort_9x16.mp4",
       filters: [{ name: "MP4 Video", extensions: ["mp4"] }],
     });
     if (selected) {
@@ -200,9 +200,9 @@ export const TopHeaderBar: React.FC = () => {
 
   const handleSaveProject = async () => {
     const selected = await save({
-      title: "Simpan Project AutoCut",
+      title: "Simpan Project AIShort",
       defaultPath: "proyek_shorts.autocut.json",
-      filters: [{ name: "AutoCut Project", extensions: ["autocut.json", "json"] }],
+      filters: [{ name: "AIShort Project", extensions: ["autocut.json", "json"] }],
     });
     if (selected) {
       await saveProject(selected);
@@ -212,8 +212,8 @@ export const TopHeaderBar: React.FC = () => {
   const handleOpenProject = async () => {
     const selected = await open({
       multiple: false,
-      title: "Buka Project AutoCut (.autocut.json)",
-      filters: [{ name: "AutoCut Project", extensions: ["json"] }],
+      title: "Buka Project AIShort (.autocut.json)",
+      filters: [{ name: "AIShort Project", extensions: ["json"] }],
     });
     if (typeof selected === "string") {
       await loadProject(selected);
@@ -229,7 +229,7 @@ export const TopHeaderBar: React.FC = () => {
           </div>
           <div className="flex items-center gap-1.5 whitespace-nowrap">
             <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
-              AutoCut <span className="text-[#74a8b3]">9:16</span>
+              AI<span className="text-[#74a8b3]">Short</span>
             </span>
             <button
               type="button"
@@ -252,7 +252,7 @@ export const TopHeaderBar: React.FC = () => {
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
               ) : null}
               <span>
-                {updateInfo?.hasUpdate ? `Update v${updateInfo.latestVersion}` : "v1.2.0"}
+                {updateInfo?.hasUpdate ? `Update v${updateInfo.latestVersion}` : "v1.2.1"}
               </span>
             </button>
           </div>

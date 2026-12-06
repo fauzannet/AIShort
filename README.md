@@ -2,7 +2,7 @@
 
 # AIShort-Form Video Editor
 
-**Desktop Video Auto-Editor AI untuk TikTok, Instagram Reels, dan YouTube Shorts (`1080×1920`).**
+**Desktop Video Auto-Editor AI untuk TikTok, Instagram Reels, dan YouTube Shorts.**
 
 Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisper Float16**.
 
