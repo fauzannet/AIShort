@@ -1,8 +1,8 @@
 <div align="center">
 
-# AutoCut 9:16 — Zero-Config Local AI Short-Form Video Editor
+# AIShort-Form Video Editor
 
-**Desktop Video Auto-Editor bertenaga AI Lokal 100% untuk TikTok, Instagram Reels, dan YouTube Shorts (`1080×1920`).**
+**Desktop Video Auto-Editor AI untuk TikTok, Instagram Reels, dan YouTube Shorts (`1080×1920`).**
 
 Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisper Float16**.
 
@@ -14,7 +14,7 @@ Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisp
 
 ## Ringkasan & Core Updates Terbaru
 
-**AutoCut 9:16 (`v1.2.0`)** dirancang agar kreator bisa mengubah rekaman video mentah dan narasi *voiceover* menjadi video pendek vertikal siap upload secara otomatis di PC sendiri (baik 100% lokal dengan **Ollama & Whisper Float16** maupun lewat **OpenAI-Compatible API / 9router**).
+**AIShort (`v1.2.0`)** dirancang agar kreator bisa mengubah rekaman video mentah dan narasi *voiceover* menjadi video pendek vertikal siap upload secara otomatis di PC sendiri (baik 100% lokal dengan **Ollama & Whisper Float16** maupun lewat **OpenAI-Compatible API / 9router**).
 
 ### Fitur & Update Inti
 
@@ -44,13 +44,13 @@ Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisp
 ### 1. Zero-Config Environment & Hardware Setup
 ![Zero-Config Setup Modal](docs/screenshots/setup-wizard.jpg)
 
-### 2. Multi-Track Timeline (7 Track + Scroll Vertikal ala CapCut)
+### 2. Multi-Track Timeline
 ![Multi-Track Magnetic Timeline](docs/screenshots/timeline-multitrack.png)
 
 ### 3. AI Model Manager — Vision & Director (Ollama)
 ![AI Model Manager Ollama](docs/screenshots/model-manager-ollama.jpg)
 
-### 4. AI Model Manager — Auto Caption (Whisper Float16)
+### 4. AI Model Manager — Auto Caption
 ![AI Model Manager Whisper Float16](docs/screenshots/model-manager-whisper.jpg)
 
 ---
@@ -59,7 +59,7 @@ Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisp
 
 | Layer | Teknologi | Versi / Keterangan |
 | :--- | :--- | :--- |
-| **Desktop Shell & IPC** | Tauri | `^2.2.0` (Dialog & FS Plugins, Asset Protocol) |
+| **Desktop Shell & IPC** | Tauri | `^2.2.0`|
 | **Backend Core** | Rust | Edition `2021` (`tokio`, `reqwest`, `serde`, `serde_json`, `sysinfo`, `uuid`) |
 | **Frontend Framework** | React + TypeScript | React `^18.3.1`, TypeScript `~5.6.2` |
 | **State Management** | Zustand | `^4.5.5` (`useShallow`, 40-step Undo/Redo timeline snapshot) |
@@ -67,7 +67,7 @@ Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisp
 | **Bundler** | Vite | `^6.0.3` |
 | **Video & Audio Engine** | FFmpeg & FFprobe | `ffmpeg-sidecar ^2.0` (NVENC / AMF / QSV / libx264, `libass` subtitle burn, `drawtext`, `amix`, `lavfi` SFX synth) |
 | **Local LLM & Vision** | Ollama REST API | Daemon lokal `127.0.0.1:11434` (`/api/chat`, `/api/generate`, `/api/pull`) |
-| **Speech-to-Text** | whisper.cpp (`whisper-cli`) | Model GGML **Float16** dengan dukungan akselerasi Vulkan GPU / CPU |
+| **Speech-to-Text** | whisper.cpp (`whisper-cli`) | Model GGML dengan dukungan akselerasi Vulkan GPU / CPU |
 | **Image Reference Search** | Keyless Multi-Source HTTP | Wikimedia Commons API, Wikipedia PageImages (EN/ID), Bing Images, DuckDuckGo Images |
 
 ---
@@ -113,23 +113,3 @@ Selain memasukkan nama model Ollama custom apa pun secara manual, aplikasi menye
 - **Rust Toolchain** (`rustup`, `cargo`, MSVC Build Tools di Windows)
 - **Whisper CLI Runtime**: letakkan biner `whisper-cli.exe`, `whisper.dll`, dan `ggml-*.dll` (dari rilis `whisper.cpp` Windows Vulkan/CPU) ke dalam `src-tauri/whisper-runtime/` sebelum build.
 - **FFmpeg & Ollama**: akan dideteksi/diunduh otomatis melalui **Zero-Config Environment Setup** saat aplikasi pertama kali dijalankan.
-
-### Mode Development
-
-```bash
-npm install
-npm run tauri dev
-```
-
-### Build Production & Release Otomatis ke GitHub
-
-Aplikasi terhubung ke GitHub Releases (`Fauzannet/AIShort`) dengan pemeriksaan pembaruan otomatis saat dibuka (**Auto-Update In-App** + tampilan **LOG Release** langsung di dalam aplikasi).
-
-1. **Rilis Otomatis via `git push` (`push-update.bat`)**
-   Jalankan `push-update.bat`, masukkan versi baru (misal `1.2.1`) dan catatan pembaruan (LOG). Skrip akan memperbarui versi & `CHANGELOG.md` lalu `git push` ke `main`. **GitHub Actions** (`.github/workflows/release.yml`) otomatis mem-build installer `.exe` / `.msi` dan `Portable.zip`, menerbitkan GitHub Release terbaru beserta LOG, sehingga seluruh laptop pengguna langsung menerima notifikasi update saat membuka aplikasi.
-2. **Build Manual Lokal (`build-release.bat`)**
-   Untuk mem-build installer dan versi portable secara lokal di PC sendiri ke folder `dist-release/`, jalankan:
-
-```bat
-build-release.bat
-```
