@@ -8,6 +8,7 @@ Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otom
 - **Model Whisper Kuantisasi (`q5_0` / `q8_0`) & Cache Transkripsi**: Menambahkan katalog `small-q8_0`, `medium-q5_0`, `large-v3-turbo-q5_0` (~574 MB, optimal untuk GPU 4 GB VRAM), `large-v3-turbo-q8_0`, dan `large-v3-q5_0` beserta cache hasil transkripsi Whisper berbasis hash audio + model di `cache/whisper`.
 - **1-Pass Ekstraksi Frame FFmpeg, Hardware Decode Export & Proxy Preview**: Menggabungkan ekstraksi thumbnail + filmstrip 3×256×256 + pengecekan luma menjadi 1 perintah FFmpeg, mengaktifkan hardware decode (`cuda`/`qsv`/`d3d11va`/`videotoolbox`) dengan retry aman saat export, serta menghasilkan proxy preview 540p ringan secara asinkron untuk video besar.
 - **Code-Splitting Modal & Uji Benchmark Cepat**: Memecah modal berat memakai `React.lazy` + `manualChunks` Vite dan menambahkan tombol **Uji Benchmark Cepat** untuk masing-masing model Ollama maupun Whisper di **AI Model Manager**.
+- **Auto Image Lebih Selektif & Bebas Gambar di 10 Detik Pertama**: Menolak penempatan gambar referensi di `< 10.0s` (zona intro), memblokir kata generik/imbuhan kata kerja/duplikat akar kata, serta menaikkan ambang relevansi AI (`>= 7.2`) agar hanya konsep penting yang ditampilkan.
 
 ## [v1.3.0] - 2026-12-07
 ### Pembaruan Utama

@@ -470,6 +470,38 @@ fn concept_tokens(text: &str) -> HashSet<String> {
         .collect()
 }
 
+fn is_generic_everyday_word(word: &str) -> bool {
+    matches!(
+        word,
+        "tangan" | "kaki" | "jari" | "kepala" | "mata" | "wajah" | "muka" | "mulut" | "kulit"
+            | "akar" | "berakar" | "daun" | "batang" | "biji" | "tumbuh" | "mengalir"
+            | "blender" | "pisau" | "sendok" | "garpu" | "panci" | "wajan" | "kompor"
+            | "piring" | "mangkok" | "mangkuk" | "gelas" | "botol" | "meja" | "kursi" | "dapur"
+            | "air" | "api" | "asap" | "uap" | "bau" | "suara" | "bunyi" | "warna"
+            | "sambal" | "bumbu" | "garam" | "gula" | "minyak" | "tepung" | "airnya"
+            | "video" | "klip" | "gambar" | "foto" | "layar" | "kamera" | "teks"
+            | "benda" | "barang" | "alat" | "tempat" | "bagian" | "hasil" | "kegiatan"
+            | "hand" | "hands" | "finger" | "face" | "water" | "fire" | "table" | "kitchen"
+    )
+}
+
+fn is_indonesian_verb_or_abstract(w: &str) -> bool {
+    if map_country_to_english(w).is_some() {
+        return false;
+    }
+    (w.starts_with("ber") && w.len() >= 6)
+        || (w.starts_with("ter") && w.len() >= 6)
+        || (w.starts_with("di") && w.len() >= 6)
+        || (w.starts_with("meng") && w.len() >= 7)
+        || (w.starts_with("meny") && w.len() >= 7)
+        || (w.starts_with("mem") && w.len() >= 7)
+        || (w.starts_with("men") && w.len() >= 7)
+        || (w.starts_with("pe") && w.ends_with("an") && w.len() >= 8)
+        || (w.starts_with("ke") && w.ends_with("an") && w.len() >= 7)
+        || (w.ends_with("nya") && w.len() >= 6)
+        || (w.ends_with("kan") && w.len() >= 7)
+}
+
 fn is_non_visual_keyword(keyword: &str) -> bool {
     let tokens: Vec<String> = keyword
         .split_whitespace()
@@ -479,7 +511,10 @@ fn is_non_visual_keyword(keyword: &str) -> bool {
     if tokens.is_empty() {
         return true;
     }
-    if tokens.iter().all(|t| t.chars().count() < 3 || is_stopword(t)) {
+    if tokens
+        .iter()
+        .all(|t| t.chars().count() < 3 || is_stopword(t) || is_generic_everyday_word(t))
+    {
         return true;
     }
     if tokens.len() == 1 {
@@ -487,12 +522,10 @@ fn is_non_visual_keyword(keyword: &str) -> bool {
         if map_country_to_english(w).is_some() {
             return false;
         }
-        if is_stopword(w) || w.chars().count() < 4 {
-            return true;
-        }
-        if (w.starts_with("di") && w.len() >= 6)
-            || (w.starts_with("meng") && w.len() >= 7)
-            || (w.ends_with("nya") && w.len() >= 6)
+        if is_stopword(w)
+            || is_generic_everyday_word(w)
+            || w.chars().count() < 4
+            || is_indonesian_verb_or_abstract(w)
         {
             return true;
         }
@@ -637,7 +670,7 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                             duration: 2.2,
                             importance: if plans.is_empty() { 8.5 } else { 6.5 },
                         });
-                        if plans.len() >= 10 {
+                        if plans.len() >= 5 {
                             return plans;
                         }
                         word_pos += 2;
@@ -662,7 +695,7 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                     .map(|c| c.is_uppercase())
                     .unwrap_or(false);
             let country_en = map_country_to_english(trimmed);
-            if !is_mid_capital && country_en.is_none() && trimmed.chars().count() < 6 {
+            if !is_mid_capital && country_en.is_none() {
                 word_pos += 1;
                 continue;
             }
@@ -683,10 +716,10 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                 category,
                 sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
                 duration: 2.2,
-                importance: if plans.is_empty() { 8.0 } else { 6.0 },
+                importance: if country_en.is_some() { 8.5 } else { 7.5 },
             });
 
-            if plans.len() >= 10 {
+            if plans.len() >= 5 {
                 return plans;
             }
             word_pos += 1;
@@ -746,7 +779,10 @@ async fn pick_available_vision_model(preferred: Option<&str>) -> Option<String> 
     None
 }
 
-fn build_sentence_context_blocks(cues: &[SubtitleCue]) -> (String, HashMap<usize, String>) {
+fn build_sentence_context_blocks(
+    cues: &[SubtitleCue],
+    min_start_sec: f64,
+) -> (String, HashMap<usize, String>) {
     let mut sentence_lines = Vec::new();
     let mut cue_sentences = HashMap::new();
     let cap = cues.len().min(120);
@@ -774,11 +810,17 @@ fn build_sentence_context_blocks(cues: &[SubtitleCue]) -> (String, HashMap<usize
         for &ci in indices.iter() {
             map.insert(ci, plain_sentence.clone());
         }
+        let zone_tag = if last_e < min_start_sec {
+            " [INTRO <10s - JANGAN PILIH GAMBAR]"
+        } else {
+            ""
+        };
         out_lines.push(format!(
-            "S{} ({:.2}s-{:.2}s): {}",
+            "S{} ({:.2}s-{:.2}s){}: {}",
             *s_idx,
             first_s,
             last_e,
+            zone_tag,
             marked.join(" ")
         ));
         *s_idx += 1;
@@ -873,7 +915,7 @@ async fn extract_keywords_with_ollama(
     cancel: Option<&CancelToken>,
     telemetry_app: Option<&AppHandle>,
 ) -> Option<ExtractionPlanResult> {
-    let (transcript_block, cue_sentences) = build_sentence_context_blocks(cues);
+    let (transcript_block, cue_sentences) = build_sentence_context_blocks(cues, min_start_sec);
     if transcript_block.is_empty() {
         return None;
     }
@@ -891,33 +933,34 @@ async fn extract_keywords_with_ollama(
     };
     let scene_block = build_scene_context_block(video_clips);
     let active_span = (max_tl_end - min_start_sec).max(6.0);
-    let max_suggestions = ((active_span / 4.0).round() as usize).clamp(3, 12);
+    let max_suggestions = ((active_span / 8.0).round() as usize).clamp(2, 6);
     let time_rule = if min_start_sec > 0.5 {
         format!(
-            "Rentang waktu valid: pilih segmen dari detik {min_start_sec:.1}s sampai {max_tl_end:.1}s."
+            "DILARANG KERAS memilih segmen di {min_start_sec:.0} detik pertama (< {min_start_sec:.1}s / zona INTRO). HANYA pilih anchor pada detik >= {min_start_sec:.1}s sampai {max_tl_end:.1}s!"
         )
     } else {
         format!(
-            "Nilai seluruh transkrip Whisper secara adil dari awal hingga akhir (0.0s - {max_tl_end:.1}s)."
+            "Nilai seluruh transkrip Whisper dari 0.0s sampai {max_tl_end:.1}s."
         )
     };
 
     let prompt = format!(
-        "Kamu adalah AI Editor Lokal yang menilai hasil transkrip Whisper kata-per-kata untuk menentukan bagian mana SAJA yang layak dan cocok ditambahkan GAMBAR KONTEKS / REFERENSI.\n\
+        "Kamu adalah AI Editor Lokal yang sangat selektif untuk menentukan bagian PENTING SAJA pada hasil transkrip Whisper yang layak diberi GAMBAR REFERENSI / KONTEKS.\n\
         Tugas utamamu:\n\
-        A. Baca seluruh kalimat S1..Sn dari hasil Whisper secara menyeluruh untuk memahami TOPIK UTAMA dan alur cerita video.\n\
-        B. Evaluasi setiap kalimat/frasa di Whisper: HANYA pilih bagian yang benar-benar menyebut hal nyata/spesifik yang butuh visual pendukung (misal: benda/alat, makanan/bahan, tokoh/orang, hewan, gedung/lokasi, kota/negara/peta, atau peristiwa/istilah penting).\n\
-        C. JANGAN memaksakan jumlah gambar: jika dari transkrip hanya ada 2 atau 3 momen yang memang relevan diberi gambar referensi, pilih 2 atau 3 itu saja (maksimal {max_suggestions}). LEWATI kalimat basa-basi, opini umum, angka abstrak, atau kata penghubung yang tidak punya wujud gambar jelas!\n\
-        D. Kenali bila Whisper salah eja/salah dengar dari konteks kalimatnya (contoh: \"balot\" -> sebenarnya makanan \"balut\", \"borobudor\" -> \"Borobudur\"). Pertahankan kata persis dari Whisper di \"keyword\" (agar sinkron waktu), tetapi tulis makna BENAR-nya di \"searchQuery\"!\n\
-        E. {time_rule}\n\n\
+        A. Baca seluruh kalimat S1..Sn untuk memahami TOPIK UTAMA video.\n\
+        B. BERSIKAP SANGAT SELEKTIF: HANYA pilih konsep/entitas PENTING yang benar-benar memperjelas isi informasi dan tidak cukup dijelaskan lewat video biasa — contohnya: tokoh terkenal, negara/kota/peta lokasi, monumen/bangunan bersejarah, spesies/makanan khas spesifik, peristiwa sejarah, atau istilah/produk khusus.\n\
+        C. DILARANG KERAS memilih kata kerja/kiasan/abstrak (seperti \"akar\", \"berakar\", \"tumbuh\", \"proses\"), bagian tubuh umum (\"tangan\", \"wajah\", \"mata\"), alat dapur/benda generik sehari-hari yang sudah biasa atau terlihat di rekaman video (\"blender\", \"pisau\", \"panci\", \"meja\", \"sambal\"), maupun basa-basi.\n\
+        D. Lebih baik memilih 2-4 gambar yang benar-benar penting daripada banyak gambar tidak penting (maksimal {max_suggestions} item; jika tidak ada yang layak, kembalikan items kosong []).\n\
+        E. Kenali bila Whisper salah eja dari konteksnya (misal \"balot\" -> \"balut\", \"borobudor\" -> \"Borobudur\"). Pertahankan kata di Whisper pada \"keyword\", dan tulis makna BENAR dalam Bahasa Inggris di \"searchQuery\".\n\
+        F. {time_rule}\n\n\
         ATURAN WAJIB:\n\
-        1. \"cueIndex\" HARUS nomor anchor [index] dari segmen Whisper tempat frasa tersebut diucapkan.\n\
-        2. \"keyword\" HARUS potongan kata persis (1-3 kata berurutan) yang tertulis pada segmen [cueIndex] (atau tepat sebelahnya) agar waktu kemunculan gambar presisi dengan suara.\n\
-        3. \"searchQuery\" HARUS 2-4 kata benda Bahasa Inggris yang spesifik pada objek + konteks topik agar pencarian gambar tepat sasaran (contoh: \"balut duck egg\", \"Borobudur temple Indonesia\", \"Spanish colonial soldiers\", \"Philippines location map\"). Hindari kata klise seperti \"cinematic ultra hd dramatic\".\n\
+        1. \"cueIndex\" HARUS nomor anchor [index] dengan waktu >= {min_start_sec:.1}s.\n\
+        2. \"keyword\" HARUS potongan kata persis (1-3 kata berurutan) pada segmen [cueIndex].\n\
+        3. \"searchQuery\" HARUS 2-4 kata benda Bahasa Inggris yang spesifik pada objek + konteks topik (contoh: \"balut duck egg\", \"Borobudur temple Indonesia\", \"Philippines location map\"). Hindari kata klise.\n\
         4. \"fallbackQuery\": 1-3 kata Bahasa Inggris inti sebagai cadangan pencarian.\n\
-        5. \"category\": pilih \"map\" HANYA bila menyebut lokasi negara/kota/wilayah geografis; selain itu pilih \"food\", \"place\", \"history\", atau \"object\".\n\
-        6. \"importance\" (1-10): nilai >= 7 hanya jika gambar benar-benar memperjelas isi ucapan Whisper. Jangan beri nilai tinggi untuk kata umum (\"fakta\", \"sejarah\", \"proses\", \"menarik\", \"zaman\", \"cara\").\n\
-        7. Sertakan \"contextSentence\" (ringkasan kalimat Whisper tersebut) agar tahap verifikasi gambar tahu konteks persisnya.\n\n\
+        5. \"category\": \"map\" HANYA untuk negara/kota/wilayah; lainnya pilih \"food\", \"place\", \"history\", atau \"object\".\n\
+        6. \"importance\" (1-10): berikan >= 8 HANYA untuk momen sangat penting/spesifik; beri <= 5 untuk benda umum/kata biasa agar tersaring.\n\
+        7. Sertakan \"contextSentence\" (ringkasan kalimat Whisper tersebut).\n\n\
         Format output HARUS JSON valid:\n\
         {{\"topic\":\"topik utama video 3-8 kata\",\"items\":[{{\"cueIndex\":18,\"keyword\":\"Telur Bebek\",\"contextSentence\":\"Makanan ini dibuat dari telur bebek yang dierami\",\"searchQuery\":\"balut duck egg\",\"fallbackQuery\":\"balut egg\",\"category\":\"food\",\"sfx\":\"pop\",\"importance\":9}}]}}\n\
         Nilai sfx: \"pop\", \"ding\", \"whoosh\", \"swing\".{rules_hint}{style_hint}{scene_block}\n\n\
@@ -1069,7 +1112,7 @@ async fn extract_keywords_with_ollama(
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
             })
             .unwrap_or(0) as usize;
-        if cue_index >= cues.len() {
+        if cue_index >= cues.len() || cues[cue_index].timeline_end <= min_start_sec {
             continue;
         }
         let keyword = item
@@ -1154,9 +1197,9 @@ async fn extract_keywords_with_ollama(
         let importance = item
             .get("importance")
             .and_then(|v| v.as_f64())
-            .unwrap_or(if cue_index <= 3 { 8.5 } else { 7.0 })
+            .unwrap_or(6.5)
             .clamp(1.0, 10.0);
-        if importance < 5.5 {
+        if importance < 7.2 {
             continue;
         }
 
@@ -2862,7 +2905,7 @@ pub async fn generate_visual_sfx_overlays(
                 .unwrap_or(60.0)
         })
         .max(1.0);
-    let min_start_sec = 0.0;
+    let min_start_sec = if max_tl_end >= 12.0 { 10.0 } else { 0.0 };
 
     let style_preset = request
         .visual_style_preset
@@ -2996,9 +3039,16 @@ pub async fn generate_visual_sfx_overlays(
                 if toks == *prev_toks {
                     return true;
                 }
+                let stem_overlap = toks.iter().any(|t1| {
+                    prev_toks.iter().any(|t2| {
+                        t1 == t2
+                            || (t1.len() >= 4 && t2.contains(t1.as_str()))
+                            || (t2.len() >= 4 && t1.contains(t2.as_str()))
+                    })
+                });
                 let inter = toks.intersection(prev_toks).count();
                 let min_len = toks.len().min(prev_toks.len());
-                prev_cat == &item.category && inter > 0 && inter == min_len
+                stem_overlap || (prev_cat == &item.category && inter > 0 && inter == min_len)
             })
         } else {
             false
@@ -3008,13 +3058,13 @@ pub async fn generate_visual_sfx_overlays(
         }
 
         if let Some(prev) = matched.last() {
-            let min_spacing = if item.importance >= 8.5 && prev.importance >= 8.5 {
-                1.35
+            let min_spacing = if item.importance >= 9.0 && prev.importance >= 9.0 {
+                3.5
             } else {
-                2.10
+                4.8
             };
             if (item.timeline_start - prev.timeline_start).abs() < min_spacing {
-                if item.importance > prev.importance + 1.5 && prev.timeline_start > min_start_sec + 3.0 {
+                if item.importance > prev.importance + 1.2 && prev.timeline_start > min_start_sec + 2.0 {
                     matched.pop();
                     seen_concepts.pop();
                 } else {
@@ -3329,7 +3379,7 @@ pub async fn generate_visual_sfx_overlays(
                 }
             }
 
-            if eval_ok && (!final_best_rel || final_best_score < 4.8) {
+            if eval_ok && (!final_best_rel || final_best_score < 5.8) {
                 continue;
             }
         } else if let Some(ref text_m) = chosen_model {
@@ -3353,7 +3403,7 @@ pub async fn generate_visual_sfx_overlays(
             let mut final_best_score = best_score;
             let mut final_best_rel = best_rel;
 
-            if eval_ok && (!best_rel || best_score < 4.8) && !tried_fallback {
+            if eval_ok && (!best_rel || best_score < 5.8) && !tried_fallback {
                 let retry_q = plan
                     .fallback_query
                     .as_deref()
