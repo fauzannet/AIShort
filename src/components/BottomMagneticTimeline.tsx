@@ -283,6 +283,7 @@ export const BottomMagneticTimeline: React.FC = () => {
     undoTimeline,
     redoTimeline,
     pushUndoSnapshot,
+    addRawVideosToTimeline,
     reorderClips,
     deleteClip,
     duplicateClip,
@@ -380,6 +381,7 @@ export const BottomMagneticTimeline: React.FC = () => {
       undoTimeline: s.undoTimeline,
       redoTimeline: s.redoTimeline,
       pushUndoSnapshot: s.pushUndoSnapshot,
+      addRawVideosToTimeline: s.addRawVideosToTimeline,
       reorderClips: s.reorderClips,
       deleteClip: s.deleteClip,
       duplicateClip: s.duplicateClip,
@@ -2453,6 +2455,24 @@ export const BottomMagneticTimeline: React.FC = () => {
           >
             <div
               ref={trackContainerRef}
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes("application/x-aishort-video-ids")) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "copy";
+                }
+              }}
+              onDrop={(e) => {
+                const raw = e.dataTransfer.getData("application/x-aishort-video-ids");
+                if (!raw) return;
+                e.preventDefault();
+                try {
+                  const ids = JSON.parse(raw);
+                  if (Array.isArray(ids) && ids.length > 0) {
+                    addRawVideosToTimeline(ids.filter((x): x is string => typeof x === "string"));
+                  }
+                } catch {
+                }
+              }}
               style={{ width: `${trackWidth}px` }}
               className="relative flex flex-col min-h-full"
             >

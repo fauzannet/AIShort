@@ -44,12 +44,91 @@ export const UpdateModal: React.FC = () => {
     !downloadingUpdate &&
     !checkingUpdate;
   const useDirectZip = Boolean(updateInfo?.canDirectUpdate !== false && updateInfo?.portableUrl);
-  const pkgName = useDirectZip
-    ? updateInfo?.portableName || (updateInfo ? `AIShort_${updateInfo.latestVersion}_Portable.zip` : "")
-    : updateInfo?.installerName;
   const pkgBytes = useDirectZip
     ? updateInfo?.portableSizeBytes ?? 0
     : updateInfo?.installerSizeBytes ?? 0;
+
+  const formatPublishedDate = (iso?: string) => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleDateString("id-ID", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    });
+  };
+
+  const renderInlineTokens = (text: string) => {
+    const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+    return parts.map((part, idx) => {
+      if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+        return (
+          <strong key={idx} className="font-semibold text-zinc-100">
+            {part.slice(2, -2)}
+          </strong>
+        );
+      }
+      if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+        return (
+          <span
+            key={idx}
+            className="mx-0.5 inline-block rounded border border-[#2d323b] bg-[#1e2229] px-1.5 py-0.5 font-mono text-[10px] text-[#8dbec7]"
+          >
+            {part.slice(1, -1)}
+          </span>
+        );
+      }
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    });
+  };
+
+  const renderReleaseNotesBody = (raw: string) => {
+    const lines = raw.replace(/\r\n/g, "\n").split("\n");
+    const blocks: React.ReactNode[] = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      if (/^#{1,3}\s*commit log$/i.test(line)) {
+        break;
+      }
+      if (line.startsWith("### ") || line.startsWith("## ")) {
+        const heading = line.replace(/^#{2,3}\s+/, "");
+        blocks.push(
+          <div
+            key={`h-${i}`}
+            className="pt-2 first:pt-0 text-[11px] font-semibold uppercase tracking-wider text-[#74a8b3]"
+          >
+            {heading}
+          </div>
+        );
+        continue;
+      }
+      if (line.startsWith("- ") || line.startsWith("* ")) {
+        const content = line.slice(2).trim();
+        blocks.push(
+          <div
+            key={`b-${i}`}
+            className="flex items-start gap-2 rounded-md border border-[#222228] bg-[#16161a] px-3 py-2 text-xs text-zinc-300 leading-relaxed"
+          >
+            <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[#5a9ca8] shrink-0" />
+            <div className="min-w-0 flex-1">{renderInlineTokens(content)}</div>
+          </div>
+        );
+        continue;
+      }
+      blocks.push(
+        <p key={`p-${i}`} className="text-xs text-zinc-300 leading-relaxed">
+          {renderInlineTokens(line)}
+        </p>
+      );
+    }
+
+    return blocks;
+  };
+
+  const publishedDateLabel = formatPublishedDate(updateInfo?.publishedAt);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
@@ -61,10 +140,10 @@ export const UpdateModal: React.FC = () => {
             </div>
             <div>
               <h2 className="text-sm font-semibold text-zinc-100">
-                Pembaruan Aplikasi (GitHub Releases)
+                Pembaruan Aplikasi
               </h2>
               <p className="text-xs text-zinc-400">
-                Fauzannet/AIShort • Sinkronisasi versi otomatis
+                AIShort • Sinkronisasi versi otomatis
               </p>
             </div>
           </div>
@@ -82,13 +161,13 @@ export const UpdateModal: React.FC = () => {
           {checkingUpdate && !updateInfo ? (
             <div className="flex flex-col items-center justify-center py-8 gap-3 text-zinc-400">
               <Loader2 className="h-6 w-6 animate-spin text-[#74a8b3]" />
-              <span className="text-xs">Memeriksa pembaruan terbaru di GitHub...</span>
+              <span className="text-xs">Memeriksa pembaruan terbaru...</span>
             </div>
           ) : (
             <>
               {updateInfo && (
                 <div
-                  className={`rounded-lg border p-4 space-y-2 ${
+                  className={`rounded-lg border p-4 space-y-1.5 ${
                     hasUpdate
                       ? "border-emerald-500/40 bg-emerald-500/10"
                       : "border-[#2c2c32] bg-[#141416]"
@@ -108,37 +187,34 @@ export const UpdateModal: React.FC = () => {
                       </span>
                     </div>
                     <span className="rounded bg-[#222228] border border-[#32323a] px-2 py-0.5 font-mono text-[10px] text-zinc-300">
-                      Terpasang: v{updateInfo.currentVersion} → GitHub: v{updateInfo.latestVersion}
+                      Terpasang: v{updateInfo.currentVersion} → Terbaru: v{updateInfo.latestVersion}
                     </span>
                   </div>
 
-                  {pkgName && (
+                  {hasUpdate && pkgBytes > 0 && (
                     <div className="text-[11px] text-zinc-400">
-                      {useDirectZip ? "Update Langsung (Tanpa Setup):" : "Paket Installer:"}{" "}
-                      <span className="font-mono text-zinc-200">{pkgName}</span>
-                      {pkgBytes > 0 ? ` (${formatBytes(pkgBytes)})` : ""}
+                      Ukuran paket pembaruan:{" "}
+                      <span className="font-mono text-zinc-200">{formatBytes(pkgBytes)}</span>
                     </div>
                   )}
                 </div>
               )}
 
               {updateInfo?.releaseNotes && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Catatan Pembaruan / LOG ({updateInfo.releaseTitle})
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Catatan Pembaruan • v{updateInfo.latestVersion}
+                    </span>
+                    {publishedDateLabel && (
+                      <span className="text-[11px] text-zinc-500">
+                        {publishedDateLabel}
+                      </span>
+                    )}
                   </div>
-                  <div className="max-h-56 overflow-y-auto rounded-lg border border-[#2a2a31] bg-[#131316] p-3.5 text-xs text-zinc-200 whitespace-pre-wrap leading-relaxed font-sans">
-                    {updateInfo.releaseNotes}
+                  <div className="max-h-64 overflow-y-auto rounded-lg border border-[#2a2a31] bg-[#131316] p-3 space-y-2">
+                    {renderReleaseNotesBody(updateInfo.releaseNotes)}
                   </div>
-                </div>
-              )}
-
-              {updateInfo?.releaseUrl && (
-                <div className="rounded-md border border-[#282830] bg-[#141417] px-3 py-2 text-[11px] text-zinc-400 flex items-center justify-between gap-2">
-                  <span>Halaman Release:</span>
-                  <span className="font-mono text-[10px] text-zinc-300 select-all truncate">
-                    {updateInfo.releaseUrl}
-                  </span>
                 </div>
               )}
 

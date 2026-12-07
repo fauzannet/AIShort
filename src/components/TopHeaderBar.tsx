@@ -757,9 +757,7 @@ export const TopHeaderBar: React.FC = () => {
           disabled={
             isExporting ||
             isGeneratingCut ||
-            timelineClips.length === 0 ||
-            (!masterAudio && audioClips.length === 0) ||
-            rawVideos.length === 0
+            timelineClips.length === 0
           }
           className="inline-flex items-center gap-1.5 rounded-md bg-[#5a9ca8] px-3 py-1 text-[11px] font-semibold text-[#0b0c0e] hover:bg-[#6cb0bd] disabled:opacity-40 whitespace-nowrap transition"
         >

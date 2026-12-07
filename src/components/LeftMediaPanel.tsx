@@ -443,7 +443,10 @@ export const LeftMediaPanel: React.FC = () => {
                 </span>
               </div>
             ) : viewMode === "grid" ? (
-              <div className="grid grid-cols-2 gap-2">
+              <div
+                className="grid gap-2"
+                style={{ gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))" }}
+              >
                 {filteredVideos.map((video) => {
                   const isPreviewing =
                     previewMode === "raw" && activeRawPreviewId === video.id;
@@ -451,6 +454,18 @@ export const LeftMediaPanel: React.FC = () => {
                   return (
                     <div
                       key={video.id}
+                      draggable
+                      onDragStart={(e) => {
+                        const dragIds =
+                          isSelected && selectedRawVideoIds.length > 0
+                            ? selectedRawVideoIds
+                            : [video.id];
+                        e.dataTransfer.effectAllowed = "copy";
+                        e.dataTransfer.setData(
+                          "application/x-aishort-video-ids",
+                          JSON.stringify(dragIds)
+                        );
+                      }}
                       onClick={(e) => {
                         const orderedIds = filteredVideos.map((v) => v.id);
                         selectRawVideo(video.id, {
@@ -561,6 +576,18 @@ export const LeftMediaPanel: React.FC = () => {
                   return (
                     <div
                       key={video.id}
+                      draggable
+                      onDragStart={(e) => {
+                        const dragIds =
+                          isSelected && selectedRawVideoIds.length > 0
+                            ? selectedRawVideoIds
+                            : [video.id];
+                        e.dataTransfer.effectAllowed = "copy";
+                        e.dataTransfer.setData(
+                          "application/x-aishort-video-ids",
+                          JSON.stringify(dragIds)
+                        );
+                      }}
                       onClick={(e) => {
                         const orderedIds = filteredVideos.map((v) => v.id);
                         selectRawVideo(video.id, {

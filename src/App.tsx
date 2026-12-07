@@ -391,9 +391,9 @@ export function App() {
         </div>
         <div
           onMouseDown={(e) =>
-            startPaneResize(e, "x", leftWidth, 1, 220, 540, setLeftWidth)
+            startPaneResize(e, "x", leftWidth, 1, 240, 860, setLeftWidth)
           }
-          onDoubleClick={() => setLeftWidth(320)}
+          onDoubleClick={() => setLeftWidth(356)}
           title="Seret kiri/kanan untuk ubah lebar panel Media (klik 2x untuk reset)"
           className="w-1 shrink-0 cursor-col-resize bg-[#26262b] hover:bg-[#5a9ca8] active:bg-[#5a9ca8] transition-colors"
         />

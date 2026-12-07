@@ -65,6 +65,26 @@ interface AudioElementHandle {
   gainNode?: GainNode;
 }
 
+function resolveActiveKaraokeWordIndex(
+  words: { word: string; start: number; end: number }[],
+  t: number
+): number {
+  if (words.length === 0) return -1;
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    const next = words[i + 1];
+    const effectiveEnd =
+      next && next.start > w.end && next.start - w.end <= 0.14
+        ? next.start
+        : w.end;
+    const isLast = i === words.length - 1;
+    if (t >= w.start && (t < effectiveEnd || (isLast && t <= effectiveEnd + 0.04))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 export const CenterPreviewPlayer: React.FC = () => {
   const {
     rawVideos,
@@ -411,7 +431,7 @@ export const CenterPreviewPlayer: React.FC = () => {
       const targetOffset =
         clip.sourceStart + Math.max(0, currentTime - clip.timelineStart);
       const drift = Math.abs(handle.el.currentTime - targetOffset);
-      const maxDrift = isPlaying ? (clip.track === "sfx" ? 0.08 : 0.28) : 0.05;
+      const maxDrift = isPlaying ? (clip.track === "sfx" ? 0.06 : 0.14) : 0.04;
       if (handle.el.readyState >= 1 && !handle.el.seeking && (handle.el.ended || drift > maxDrift)) {
         handle.el.currentTime = targetOffset;
       }
@@ -477,7 +497,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     const targetOffset =
       activeClip.sourceStart +
       Math.max(0, currentTime - activeClip.timelineStart) * activeSpeed;
-    const threshold = isPlaying ? 0.28 : 0.04;
+    const threshold = isPlaying ? 0.14 : 0.04;
     if (
       activeEl.readyState >= 1 &&
       !activeEl.seeking &&
@@ -572,7 +592,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     lastFrameRef.current = performance.now();
 
     const tick = (now: number) => {
-      const dt = (now - lastFrameRef.current) / 1000;
+      const dt = Math.min(0.1, (now - lastFrameRef.current) / 1000);
       lastFrameRef.current = now;
 
       const state = useEditorStore.getState();
@@ -580,6 +600,61 @@ export const CenterPreviewPlayer: React.FC = () => {
 
       if (state.previewMode === "raw" && videoARef.current && !videoARef.current.paused) {
         nextTime = videoARef.current.currentTime;
+      } else if (state.previewMode === "timeline") {
+        let syncedFromClock = false;
+        const pool = audioPoolRef.current;
+        const masterAud = state.audioClips.find(
+          (c) =>
+            c.track === "master" &&
+            !c.muted &&
+            !state.masterTrackMuted &&
+            state.currentTime >= c.timelineStart &&
+            state.currentTime < c.timelineEnd
+        );
+        if (masterAud) {
+          const handle = pool.get(masterAud.id);
+          if (
+            handle &&
+            !handle.el.paused &&
+            !handle.el.ended &&
+            !handle.el.seeking &&
+            handle.el.readyState >= 2
+          ) {
+            const clockT =
+              masterAud.timelineStart + (handle.el.currentTime - masterAud.sourceStart);
+            if (Math.abs(clockT - state.currentTime) < 0.35 && clockT >= state.currentTime - 0.15) {
+              nextTime =
+                clockT >= state.currentTime
+                  ? clockT
+                  : state.currentTime + Math.max(-0.015, (clockT - state.currentTime) * 0.4);
+              syncedFromClock = true;
+            }
+          }
+        }
+        if (!syncedFromClock) {
+          const curClip = state.timelineClips.find(
+            (c) => state.currentTime >= c.timelineStart && state.currentTime < c.timelineEnd
+          );
+          if (curClip && !(curClip.muted ?? true)) {
+            const vEl =
+              slotClipIdRef.current.A === curClip.id
+                ? videoARef.current
+                : slotClipIdRef.current.B === curClip.id
+                  ? videoBRef.current
+                  : null;
+            if (vEl && !vEl.paused && !vEl.ended && !vEl.seeking && vEl.readyState >= 2) {
+              const spd = curClip.speed ?? 1;
+              const clockT =
+                curClip.timelineStart + (vEl.currentTime - curClip.sourceStart) / spd;
+              if (Math.abs(clockT - state.currentTime) < 0.35 && clockT >= state.currentTime - 0.15) {
+                nextTime =
+                  clockT >= state.currentTime
+                    ? clockT
+                    : state.currentTime + Math.max(-0.015, (clockT - state.currentTime) * 0.4);
+              }
+            }
+          }
+        }
       }
 
       if (totalDuration > 0 && nextTime >= totalDuration) {
@@ -825,9 +900,13 @@ export const CenterPreviewPlayer: React.FC = () => {
   const activeSubtitleCue = useMemo(
     () =>
       previewMode === "timeline"
-        ? subtitleCues.find(
-            (c) => currentTime >= c.timelineStart && currentTime <= c.timelineEnd
-          ) ?? null
+        ? subtitleCues.find((c, i) => {
+            const isLast = i === subtitleCues.length - 1;
+            return (
+              currentTime >= c.timelineStart &&
+              (currentTime < c.timelineEnd || (isLast && currentTime <= c.timelineEnd))
+            );
+          }) ?? null
         : null,
     [previewMode, subtitleCues, currentTime]
   );
@@ -1218,12 +1297,11 @@ export const CenterPreviewPlayer: React.FC = () => {
                 : undefined;
 
             const words = activeSubtitleCue.words ?? [];
+            const activeWordIdx = resolveActiveKaraokeWordIndex(words, currentTime);
             let singleWord = activeSubtitleCue.text;
             if (subtitleStyle.animMode === "single" && words.length > 0) {
               const hit =
-                words.find(
-                  (w) => currentTime >= w.start && currentTime <= w.end
-                ) ??
+                (activeWordIdx >= 0 ? words[activeWordIdx] : null) ??
                 words.find((w) => currentTime < w.start) ??
                 words[words.length - 1];
               singleWord = hit?.word ?? activeSubtitleCue.text;
@@ -1258,8 +1336,7 @@ export const CenterPreviewPlayer: React.FC = () => {
                 {subtitleStyle.animMode === "karaoke" && words.length > 0 ? (
                   <>
                     {words.map((w, wi) => {
-                      const isWordActive =
-                        currentTime >= w.start && currentTime <= w.end;
+                      const isWordActive = wi === activeWordIdx;
                       return (
                         <React.Fragment key={`${activeSubtitleCue.id}-${wi}`}>
                           {wi > 0 ? " " : ""}

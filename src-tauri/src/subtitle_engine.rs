@@ -106,9 +106,20 @@ struct WhisperCliOffsets {
 }
 
 #[derive(Debug, Deserialize)]
+struct WhisperCliToken {
+    #[serde(default)]
+    text: String,
+    offsets: Option<WhisperCliOffsets>,
+    #[serde(default)]
+    t_dtw: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct WhisperCliSegment {
     offsets: WhisperCliOffsets,
     text: String,
+    #[serde(default)]
+    tokens: Vec<WhisperCliToken>,
 }
 
 fn resolve_float16_model(model_id: &str) -> (&'static str, &'static str, &'static str) {
@@ -453,6 +464,589 @@ fn parse_whisper_progress_pct(line: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
+fn round_ms(sec: f64) -> f64 {
+    (sec * 1000.0).round() / 1000.0
+}
+
+fn word_speech_weight(word: &str) -> f64 {
+    let mut alnum = 0usize;
+    let mut vowel_groups = 0usize;
+    let mut prev_vowel = false;
+    for ch in word.chars() {
+        if ch.is_alphanumeric() {
+            alnum += 1;
+            let low = ch.to_ascii_lowercase();
+            let is_v = matches!(low, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+            if is_v && !prev_vowel {
+                vowel_groups += 1;
+            }
+            prev_vowel = is_v;
+        } else {
+            prev_vowel = false;
+        }
+    }
+    ((vowel_groups as f64) * 1.45 + (alnum as f64) * 0.55).max(1.5)
+}
+
+fn split_words_weighted(words: &[&str], start: f64, end: f64) -> Vec<SubtitleWord> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let safe_start = start.max(0.0);
+    let safe_end = end.max(safe_start + 0.06 * (words.len() as f64));
+    let span = safe_end - safe_start;
+    let weights: Vec<f64> = words.iter().map(|w| word_speech_weight(w)).collect();
+    let total_w: f64 = weights.iter().sum::<f64>().max(1.0);
+    let mut out = Vec::with_capacity(words.len());
+    let mut acc = 0.0;
+    for (idx, (&w_str, &wt)) in words.iter().zip(weights.iter()).enumerate() {
+        let ws = safe_start + span * (acc / total_w);
+        acc += wt;
+        let we = if idx + 1 == words.len() {
+            safe_end
+        } else {
+            safe_start + span * (acc / total_w)
+        };
+        out.push(SubtitleWord {
+            word: w_str.to_string(),
+            start: round_ms(ws),
+            end: round_ms(we.max(ws + 0.05)),
+        });
+    }
+    out
+}
+
+fn normalize_monotonic_words(words: &mut [SubtitleWord]) {
+    let n = words.len();
+    for i in 0..n {
+        if !words[i].start.is_finite() {
+            words[i].start = 0.0;
+        }
+        if !words[i].end.is_finite() {
+            words[i].end = words[i].start + 0.08;
+        }
+        words[i].start = words[i].start.max(0.0);
+        if i > 0 && words[i].start < words[i - 1].end {
+            let prev = &mut words[i - 1];
+            let next_s = words[i].start;
+            let overlap = prev.end - next_s;
+            if overlap <= 0.14 && prev.end - prev.start >= 0.12 && words[i].end - next_s >= 0.12 {
+                let mid = round_ms((prev.end + next_s) * 0.5);
+                let clamped_mid = mid.max(prev.start + 0.06).min(words[i].end - 0.06);
+                prev.end = clamped_mid;
+                words[i].start = clamped_mid;
+            } else {
+                words[i].start = prev.end;
+            }
+        }
+        if words[i].end < words[i].start + 0.06 {
+            words[i].end = round_ms(words[i].start + 0.06);
+        } else {
+            words[i].start = round_ms(words[i].start);
+            words[i].end = round_ms(words[i].end);
+        }
+    }
+}
+
+struct AlignedWordItem {
+    word: SubtitleWord,
+    break_after_sentence: bool,
+    break_after_comma: bool,
+}
+
+fn classify_trailing_punctuation(raw: &str) -> (bool, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (false, false);
+    }
+    let last = trimmed.chars().last().unwrap_or(' ');
+    let sentence_end = matches!(last, '.' | '!' | '?' | ';' | ':');
+    let comma_end = last == ',';
+    (sentence_end, comma_end)
+}
+
+fn is_special_whisper_token(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty() || (t.starts_with('[') && t.ends_with(']'))
+}
+
+fn extract_aligned_words_from_whisper(doc: &WhisperCliOutput) -> Vec<AlignedWordItem> {
+    let mut all_words: Vec<AlignedWordItem> = Vec::new();
+    for seg in &doc.transcription {
+        if is_noise_hallucination(&seg.text) {
+            continue;
+        }
+        let (seg_sent_end, seg_comma_end) = classify_trailing_punctuation(&seg.text);
+        let cleaned = clean_subtitle_text(&seg.text);
+        if cleaned.is_empty() {
+            if let Some(prev) = all_words.last_mut() {
+                if seg_sent_end {
+                    prev.break_after_sentence = true;
+                } else if seg_comma_end {
+                    prev.break_after_comma = true;
+                }
+            }
+            continue;
+        }
+        let seg_start = (seg.offsets.from.max(0) as f64) / 1000.0;
+        let seg_end = (seg.offsets.to.max(seg.offsets.from + 60) as f64) / 1000.0;
+
+        if (cleaned == "!" || cleaned == "?") && !all_words.is_empty() {
+            if let Some(prev) = all_words.last_mut() {
+                if !prev.word.word.ends_with('!') && !prev.word.word.ends_with('?') {
+                    prev.word.word.push_str(&cleaned);
+                }
+                prev.break_after_sentence = true;
+            }
+            continue;
+        }
+
+        let mut token_groups: Vec<(String, f64, f64, Option<f64>, Option<f64>, bool, bool)> = Vec::new();
+        for tok in &seg.tokens {
+            if is_special_whisper_token(&tok.text) {
+                continue;
+            }
+            let (tok_sent_end, tok_comma_end) = classify_trailing_punctuation(&tok.text);
+            let starts_new = tok.text.starts_with(char::is_whitespace) || token_groups.is_empty();
+            let piece_clean = clean_subtitle_text(&tok.text);
+            if piece_clean.is_empty() {
+                if let Some(last) = token_groups.last_mut() {
+                    if tok_sent_end {
+                        last.5 = true;
+                    } else if tok_comma_end {
+                        last.6 = true;
+                    }
+                } else if let Some(prev) = all_words.last_mut() {
+                    if tok_sent_end {
+                        prev.break_after_sentence = true;
+                    } else if tok_comma_end {
+                        prev.break_after_comma = true;
+                    }
+                }
+                continue;
+            }
+            let tok_s = tok
+                .offsets
+                .as_ref()
+                .map(|o| (o.from.max(0) as f64) / 1000.0)
+                .unwrap_or(seg_start);
+            let tok_e = tok
+                .offsets
+                .as_ref()
+                .map(|o| (o.to.max(o.from + 20) as f64) / 1000.0)
+                .unwrap_or(seg_end);
+            let dtw_sec = tok.t_dtw.filter(|&v| v > 0).map(|v| (v as f64) * 0.01);
+
+            if (piece_clean == "!" || piece_clean == "?") && !token_groups.is_empty() {
+                if let Some(last) = token_groups.last_mut() {
+                    if !last.0.ends_with('!') && !last.0.ends_with('?') {
+                        last.0.push_str(&piece_clean);
+                    }
+                    last.5 = true;
+                }
+                continue;
+            }
+
+            if starts_new {
+                token_groups.push((
+                    piece_clean,
+                    tok_s,
+                    tok_e,
+                    dtw_sec,
+                    dtw_sec,
+                    tok_sent_end,
+                    tok_comma_end,
+                ));
+            } else if let Some(last) = token_groups.last_mut() {
+                last.0.push_str(&piece_clean);
+                last.2 = last.2.max(tok_e);
+                if last.3.is_none() {
+                    last.3 = dtw_sec;
+                }
+                if let Some(ds) = dtw_sec {
+                    last.4 = Some(last.4.map(|p| p.max(ds)).unwrap_or(ds));
+                }
+                if tok_sent_end {
+                    last.5 = true;
+                }
+                if tok_comma_end {
+                    last.6 = true;
+                }
+            }
+        }
+
+        if !token_groups.is_empty() {
+            let group_count = token_groups.len();
+            for (gi, (w_text, raw_s, raw_e, dtw_first, dtw_last, g_sent, g_comma)) in
+                token_groups.into_iter().enumerate()
+            {
+                let is_last_group = gi + 1 == group_count;
+                let sent_flag = g_sent || (is_last_group && seg_sent_end);
+                let comma_flag = g_comma || (is_last_group && seg_comma_end);
+                let mut w_start = raw_s.clamp(seg_start, seg_end);
+                let mut w_end = raw_e.clamp(w_start, seg_end);
+                if let (Some(df), Some(dl)) = (dtw_first, dtw_last) {
+                    let dtw_s = (df - 0.04).clamp(seg_start, seg_end);
+                    let dtw_e = (dl + 0.14).clamp(dtw_s + 0.07, seg_end);
+                    if group_count > 1 || (dtw_s - w_start).abs() <= 0.65 {
+                        w_start = (w_start * 0.35 + dtw_s * 0.65).clamp(seg_start, seg_end);
+                        w_end = (w_end * 0.35 + dtw_e * 0.65).clamp(w_start + 0.06, seg_end);
+                    }
+                }
+                let sub_words: Vec<&str> = w_text.split_whitespace().collect();
+                if sub_words.len() == 1 {
+                    all_words.push(AlignedWordItem {
+                        word: SubtitleWord {
+                            word: sub_words[0].to_string(),
+                            start: round_ms(w_start),
+                            end: round_ms(w_end.max(w_start + 0.06)),
+                        },
+                        break_after_sentence: sent_flag,
+                        break_after_comma: comma_flag,
+                    });
+                } else if sub_words.len() > 1 {
+                    let split = split_words_weighted(&sub_words, w_start, w_end);
+                    let sn = split.len();
+                    for (si, sw) in split.into_iter().enumerate() {
+                        let is_last_sub = si + 1 == sn;
+                        all_words.push(AlignedWordItem {
+                            word: sw,
+                            break_after_sentence: is_last_sub && sent_flag,
+                            break_after_comma: is_last_sub && comma_flag,
+                        });
+                    }
+                } else if is_last_group && all_words.is_empty() {
+                    let fallback: Vec<&str> = cleaned.split_whitespace().collect();
+                    let split = split_words_weighted(&fallback, seg_start, seg_end);
+                    let sn = split.len();
+                    for (si, sw) in split.into_iter().enumerate() {
+                        let is_last_sub = si + 1 == sn;
+                        all_words.push(AlignedWordItem {
+                            word: sw,
+                            break_after_sentence: is_last_sub && seg_sent_end,
+                            break_after_comma: is_last_sub && seg_comma_end,
+                        });
+                    }
+                }
+            }
+        } else {
+            let split_words: Vec<&str> = cleaned.split_whitespace().collect();
+            if split_words.len() == 1 {
+                all_words.push(AlignedWordItem {
+                    word: SubtitleWord {
+                        word: split_words[0].to_string(),
+                        start: round_ms(seg_start),
+                        end: round_ms(seg_end.max(seg_start + 0.06)),
+                    },
+                    break_after_sentence: seg_sent_end,
+                    break_after_comma: seg_comma_end,
+                });
+            } else if split_words.len() > 1 {
+                let split = split_words_weighted(&split_words, seg_start, seg_end);
+                let sn = split.len();
+                for (si, sw) in split.into_iter().enumerate() {
+                    let is_last_sub = si + 1 == sn;
+                    all_words.push(AlignedWordItem {
+                        word: sw,
+                        break_after_sentence: is_last_sub && seg_sent_end,
+                        break_after_comma: is_last_sub && seg_comma_end,
+                    });
+                }
+            }
+        }
+    }
+    all_words
+}
+
+fn read_wav_rms_10ms(wav_path: &Path) -> Vec<f32> {
+    let Ok(bytes) = fs::read(wav_path) else {
+        return Vec::new();
+    };
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Vec::new();
+    }
+    let mut pos = 12usize;
+    let mut data_slice: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(chunk_size).min(bytes.len());
+        if chunk_id == b"data" {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+            break;
+        }
+        let step = chunk_size + (chunk_size & 1);
+        pos = payload_start.saturating_add(step);
+    }
+    let Some(pcm) = data_slice else {
+        return Vec::new();
+    };
+    let sample_count = pcm.len() / 2;
+    let frame_samples = 160usize;
+    let num_frames = sample_count / frame_samples;
+    if num_frames == 0 {
+        return Vec::new();
+    }
+    let mut rms = Vec::with_capacity(num_frames);
+    for f in 0..num_frames {
+        let base = f * frame_samples * 2;
+        let mut sum_sq = 0.0f64;
+        for s in 0..frame_samples {
+            let idx = base + s * 2;
+            let sample = i16::from_le_bytes([pcm[idx], pcm[idx + 1]]) as f64 / 32768.0;
+            sum_sq += sample * sample;
+        }
+        rms.push((sum_sq / frame_samples as f64).sqrt() as f32);
+    }
+    rms
+}
+
+fn estimate_speech_threshold(rms_10ms: &[f32]) -> f32 {
+    let mut sorted_rms: Vec<f32> = rms_10ms.iter().copied().filter(|&v| v > 0.0005).collect();
+    if sorted_rms.is_empty() {
+        return 0.014;
+    }
+    sorted_rms.sort_by(|a, b| a.total_cmp(b));
+    let p20 = sorted_rms[(sorted_rms.len() * 20) / 100];
+    let p90 = sorted_rms[((sorted_rms.len() * 90) / 100).min(sorted_rms.len() - 1)];
+    let mut speech_thresh = (p20 * 2.55).clamp(0.014, 0.075);
+    speech_thresh = speech_thresh.min(p90 * 0.26).max(0.007);
+    speech_thresh
+}
+
+fn has_acoustic_silence_gap(rms_10ms: &[f32], speech_thresh: f32, start_sec: f64, end_sec: f64) -> bool {
+    if rms_10ms.is_empty() || end_sec <= start_sec + 0.14 {
+        return false;
+    }
+    let max_f = rms_10ms.len() - 1;
+    let f_lo = ((start_sec.max(0.0) * 100.0).floor() as usize).min(max_f);
+    let f_hi = ((end_sec.max(0.0) * 100.0).ceil() as usize).min(max_f);
+    let mut silent_run = 0usize;
+    let mut max_run = 0usize;
+    for f in f_lo..=f_hi {
+        if rms_10ms[f] < speech_thresh * 0.88 {
+            silent_run += 1;
+            if silent_run > max_run {
+                max_run = silent_run;
+            }
+        } else {
+            silent_run = 0;
+        }
+    }
+    max_run >= 16
+}
+
+fn align_words_to_speech_envelope(words: &mut [SubtitleWord], rms_10ms: &[f32]) {
+    if words.is_empty() || rms_10ms.len() < 10 {
+        normalize_monotonic_words(words);
+        return;
+    }
+    let speech_thresh = estimate_speech_threshold(rms_10ms);
+    let max_frame = rms_10ms.len() - 1;
+    let sec_to_frame = |sec: f64| -> usize {
+        ((sec.max(0.0) * 100.0).round() as usize).min(max_frame)
+    };
+
+    let n = words.len();
+    for i in 0..n {
+        let w_s = words[i].start.max(0.0);
+        let w_e = words[i].end.max(w_s + 0.06);
+        let prev_end = if i > 0 { words[i - 1].end } else { 0.0 };
+        let next_start = if i + 1 < n { words[i + 1].start } else { f64::INFINITY };
+
+        let sf = sec_to_frame(w_s);
+        let ef = sec_to_frame(w_e);
+
+        if rms_10ms[sf] < speech_thresh {
+            let max_scan = sec_to_frame(w_s + (w_e - w_s) * 0.80).min(ef);
+            let mut found_onset = None;
+            for f in sf..=max_scan {
+                let next_ok = f + 1 <= max_frame && rms_10ms[f + 1] >= speech_thresh * 0.85;
+                if rms_10ms[f] >= speech_thresh && (next_ok || f == max_scan) {
+                    found_onset = Some(f);
+                    break;
+                }
+            }
+            if let Some(on_f) = found_onset {
+                let new_s = ((on_f as f64) * 0.01 - 0.015).max(w_s);
+                if w_e - new_s >= 0.070 {
+                    words[i].start = new_s;
+                }
+            }
+        } else if w_s - prev_end > 0.04 && w_s - prev_end <= 0.14 {
+            let early_floor = sec_to_frame((w_s - 0.09).max(prev_end + 0.015));
+            let mut earliest = sf;
+            let mut f = sf;
+            while f > early_floor {
+                f -= 1;
+                if rms_10ms[f] >= speech_thresh {
+                    earliest = f;
+                } else {
+                    break;
+                }
+            }
+            if sf - earliest >= 2 {
+                let new_s = ((earliest as f64) * 0.01 - 0.010).max(prev_end + 0.01);
+                words[i].start = new_s;
+            }
+        }
+
+        let cur_s = words[i].start;
+        let cur_sf = sec_to_frame(cur_s);
+        let max_tail_ef = ef;
+        let mut last_active = cur_sf;
+        for f in cur_sf..=max_tail_ef {
+            if rms_10ms[f] >= speech_thresh * 0.85 {
+                last_active = f;
+            }
+        }
+        let trailing_silence = w_e - ((last_active as f64) * 0.01);
+        let gap_after = next_start - w_e;
+        if trailing_silence >= 0.06 && (gap_after >= 0.08 || i + 1 == n || trailing_silence >= 0.12) {
+            let trimmed_end = ((last_active as f64) * 0.01 + 0.045).max(cur_s + 0.075).min(w_e);
+            words[i].end = trimmed_end;
+        }
+    }
+
+    for i in 0..n.saturating_sub(1) {
+        let gap = words[i + 1].start - words[i].end;
+        if gap.abs() <= 0.08 {
+            let boundary = (words[i].end + words[i + 1].start) * 0.5;
+            let win_lo = (boundary - 0.12).max(words[i].start + 0.06);
+            let win_hi = (boundary + 0.12).min(words[i + 1].end - 0.06);
+            if win_hi > win_lo + 0.03 {
+                let f_lo = sec_to_frame(win_lo);
+                let f_hi = sec_to_frame(win_hi);
+                let mut quiet_first: Option<usize> = None;
+                let mut quiet_last: Option<usize> = None;
+                let mut run = 0usize;
+                let mut best_f = sec_to_frame(boundary);
+                let mut min_val = rms_10ms[best_f];
+                for f in f_lo..=f_hi {
+                    if rms_10ms[f] < min_val {
+                        min_val = rms_10ms[f];
+                        best_f = f;
+                    }
+                    if rms_10ms[f] < speech_thresh * 0.85 {
+                        if quiet_first.is_none() {
+                            quiet_first = Some(f);
+                        }
+                        quiet_last = Some(f);
+                        run += 1;
+                    } else if run < 6 {
+                        quiet_first = None;
+                        quiet_last = None;
+                        run = 0;
+                    } else {
+                        break;
+                    }
+                }
+                if run >= 6 {
+                    if let (Some(qf), Some(ql)) = (quiet_first, quiet_last) {
+                        let pause_s = (qf as f64) * 0.01 + 0.02;
+                        let pause_e = (ql as f64) * 0.01 - 0.01;
+                        if pause_e > pause_s
+                            && pause_s >= words[i].start + 0.06
+                            && words[i + 1].end >= pause_e + 0.06
+                        {
+                            words[i].end = pause_s;
+                            words[i + 1].start = pause_e;
+                            continue;
+                        }
+                    }
+                }
+                if min_val < speech_thresh * 1.25 {
+                    let valley_t = (best_f as f64) * 0.01;
+                    if (valley_t - boundary).abs() >= 0.02 {
+                        words[i].end = valley_t;
+                        words[i + 1].start = valley_t;
+                    }
+                }
+            }
+        }
+    }
+
+    normalize_monotonic_words(words);
+}
+
+fn redistribute_proofread_words(
+    orig_words: &[SubtitleWord],
+    new_tokens: &[String],
+    cue_start: f64,
+    cue_end: f64,
+) -> Vec<SubtitleWord> {
+    if new_tokens.is_empty() {
+        return Vec::new();
+    }
+    if orig_words.is_empty() {
+        let refs: Vec<&str> = new_tokens.iter().map(|s| s.as_str()).collect();
+        return split_words_weighted(&refs, cue_start, cue_end);
+    }
+    let anchor_start = orig_words.first().map(|w| w.start).unwrap_or(cue_start);
+    let anchor_end = orig_words.last().map(|w| w.end).unwrap_or(cue_end).max(anchor_start + 0.1);
+    let total_orig_wt: f64 = orig_words
+        .iter()
+        .map(|w| word_speech_weight(&w.word))
+        .sum::<f64>()
+        .max(1.0);
+    let mut orig_cum_wt = Vec::with_capacity(orig_words.len() + 1);
+    let mut orig_times = Vec::with_capacity(orig_words.len() + 1);
+    orig_cum_wt.push(0.0);
+    orig_times.push(anchor_start);
+    let mut acc_o = 0.0;
+    for (i, w) in orig_words.iter().enumerate() {
+        acc_o += word_speech_weight(&w.word);
+        orig_cum_wt.push(acc_o / total_orig_wt);
+        let t = if i + 1 == orig_words.len() {
+            w.end.max(anchor_start)
+        } else {
+            (w.end + orig_words[i + 1].start) * 0.5
+        };
+        orig_times.push(t.clamp(anchor_start, anchor_end));
+    }
+
+    let sample_at = |frac: f64| -> f64 {
+        let f = frac.clamp(0.0, 1.0);
+        for k in 0..orig_cum_wt.len() - 1 {
+            let u0 = orig_cum_wt[k];
+            let u1 = orig_cum_wt[k + 1];
+            if f <= u1 || k + 2 == orig_cum_wt.len() {
+                let span_u = (u1 - u0).max(1e-6);
+                let local = ((f - u0) / span_u).clamp(0.0, 1.0);
+                return orig_times[k] + local * (orig_times[k + 1] - orig_times[k]);
+            }
+        }
+        anchor_end
+    };
+
+    let new_weights: Vec<f64> = new_tokens.iter().map(|t| word_speech_weight(t)).collect();
+    let total_n: f64 = new_weights.iter().sum::<f64>().max(1.0);
+    let mut acc_n = 0.0;
+    let mut out = Vec::with_capacity(new_tokens.len());
+    for (i, (tok, wt)) in new_tokens.iter().zip(new_weights.iter()).enumerate() {
+        let s = sample_at(acc_n / total_n);
+        acc_n += wt;
+        let e = if i + 1 == new_tokens.len() {
+            anchor_end
+        } else {
+            sample_at(acc_n / total_n)
+        };
+        out.push(SubtitleWord {
+            word: tok.clone(),
+            start: round_ms(s),
+            end: round_ms(e.max(s + 0.05)),
+        });
+    }
+    normalize_monotonic_words(&mut out);
+    out
+}
+
 fn build_whisper_initial_prompt(language: &str, director_rules: Option<&str>) -> String {
     let base_prompt = match language {
         "en" => "Short vertical narration with clear English spelling, proper nouns, and natural punctuation.",
@@ -472,6 +1066,34 @@ fn build_whisper_initial_prompt(language: &str, director_rules: Option<&str>) ->
     }
 }
 
+fn resolve_whisper_dtw_preset(model_path: &Path) -> Option<&'static str> {
+    let fname = model_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let is_en = fname.contains(".en");
+    if fname.contains("turbo") {
+        Some("large.v3.turbo")
+    } else if fname.contains("large-v3") || fname.contains("large.v3") {
+        Some("large.v3")
+    } else if fname.contains("large-v2") || fname.contains("large.v2") {
+        Some("large.v2")
+    } else if fname.contains("large") {
+        Some("large.v1")
+    } else if fname.contains("medium") {
+        Some(if is_en { "medium.en" } else { "medium" })
+    } else if fname.contains("small") {
+        Some(if is_en { "small.en" } else { "small" })
+    } else if fname.contains("base") {
+        Some(if is_en { "base.en" } else { "base" })
+    } else if fname.contains("tiny") {
+        Some(if is_en { "tiny.en" } else { "tiny" })
+    } else {
+        None
+    }
+}
+
 async fn run_whisper_cli(
     app: &AppHandle,
     whisper_cli: &Path,
@@ -481,6 +1103,7 @@ async fn run_whisper_cli(
     language: &str,
     initial_prompt: &str,
     use_gpu: bool,
+    dtw_preset: Option<&str>,
     total_duration: f64,
     cancel: &CancelToken,
 ) -> Result<(), String> {
@@ -527,10 +1150,16 @@ async fn run_whisper_cli(
         "-sow".into(),
         "-sns".into(),
         "-pp".into(),
-        "-oj".into(),
+        "-ojf".into(),
         "-of".into(),
         out_prefix.to_string_lossy().into_owned(),
     ];
+
+    if let Some(preset) = dtw_preset {
+        args.push("-dtw".into());
+        args.push(preset.into());
+        args.push("-nfa".into());
+    }
 
     if !initial_prompt.trim().is_empty() {
         args.push("--prompt".into());
@@ -775,9 +1404,9 @@ pub async fn generate_auto_subtitles(
             labels.push_str(&format!("[sa{idx}]"));
         }
         if speech_sources.len() == 1 {
-            parts.push(format!("[sa0]apad,atrim=duration={dur:.4},highpass=f=80,dynaudnorm=f=150:g=11,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]"));
+            parts.push(format!("[sa0]apad,atrim=duration={dur:.4},highpass=f=80,acompressor=threshold=-24dB:ratio=2.2:attack=10:release=100:makeup=2dB,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]"));
         } else {
-            parts.push(format!("{labels}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,apad,atrim=duration={dur:.4},highpass=f=80,dynaudnorm=f=150:g=11,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]", speech_sources.len()));
+            parts.push(format!("{labels}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,apad,atrim=duration={dur:.4},highpass=f=80,acompressor=threshold=-24dB:ratio=2.2:attack=10:release=100:makeup=2dB,aresample=16000,aformat=sample_fmts=s16:channel_layouts=mono[sout]", speech_sources.len()));
         }
         cmd.arg("-filter_complex")
             .arg(parts.join(";"))
@@ -799,7 +1428,7 @@ pub async fn generate_auto_subtitles(
             .args([
                 "-vn",
                 "-af",
-                "highpass=f=80,dynaudnorm=f=150:g=11",
+                "highpass=f=80,acompressor=threshold=-24dB:ratio=2.2:attack=10:release=100:makeup=2dB",
                 "-acodec",
                 "pcm_s16le",
                 "-ar",
@@ -826,10 +1455,11 @@ pub async fn generate_auto_subtitles(
         .parent()
         .map(|d| d.join("ggml-vulkan.dll").is_file())
         .unwrap_or(false);
+    let dtw_preset = resolve_whisper_dtw_preset(&model_path);
 
     let whisper_prompt = build_whisper_initial_prompt(&request.language, request.director_rules.as_deref());
     let mut device_used = if use_vulkan { "GPU Vulkan" } else { "CPU" };
-    let res = run_whisper_cli(
+    let mut res = run_whisper_cli(
         &app,
         &whisper_cli,
         &model_path,
@@ -838,10 +1468,33 @@ pub async fn generate_auto_subtitles(
         &request.language,
         &whisper_prompt,
         use_vulkan,
+        dtw_preset,
         dur,
         &cancel_tok,
     )
     .await;
+
+    if cancel_tok.is_cancelled() {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err("Proses Auto Caption dibatalkan.".to_string());
+    }
+
+    if res.is_err() && dtw_preset.is_some() {
+        res = run_whisper_cli(
+            &app,
+            &whisper_cli,
+            &model_path,
+            &wav_path,
+            &out_prefix,
+            &request.language,
+            &whisper_prompt,
+            use_vulkan,
+            None,
+            dur,
+            &cancel_tok,
+        )
+        .await;
+    }
 
     if cancel_tok.is_cancelled() {
         let _ = fs::remove_dir_all(&work_dir);
@@ -862,7 +1515,7 @@ pub async fn generate_auto_subtitles(
                 error: None,
             },
         );
-        if let Err(err) = run_whisper_cli(
+        let cpu_res = run_whisper_cli(
             &app,
             &whisper_cli,
             &model_path,
@@ -871,13 +1524,35 @@ pub async fn generate_auto_subtitles(
             &request.language,
             &whisper_prompt,
             false,
+            dtw_preset,
             dur,
             &cancel_tok,
         )
-        .await
-        {
-            let _ = fs::remove_dir_all(&work_dir);
-            return Err(err);
+        .await;
+        if let Err(err) = cpu_res {
+            if dtw_preset.is_some() && !cancel_tok.is_cancelled() {
+                if let Err(err2) = run_whisper_cli(
+                    &app,
+                    &whisper_cli,
+                    &model_path,
+                    &wav_path,
+                    &out_prefix,
+                    &request.language,
+                    &whisper_prompt,
+                    false,
+                    None,
+                    dur,
+                    &cancel_tok,
+                )
+                .await
+                {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    return Err(err2);
+                }
+            } else {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(err);
+            }
         }
     } else if let Err(err) = res {
         let _ = fs::remove_dir_all(&work_dir);
@@ -888,72 +1563,67 @@ pub async fn generate_auto_subtitles(
     let raw_json = tokio::fs::read_to_string(&json_path)
         .await
         .map_err(|_| "Hasil transkripsi Whisper tidak ditemukan.".to_string())?;
+    let rms_10ms = read_wav_rms_10ms(&wav_path);
     let _ = fs::remove_dir_all(&work_dir);
 
     let parsed_doc: WhisperCliOutput = serde_json::from_str(&raw_json)
         .map_err(|e| format!("Gagal membaca JSON transkripsi: {e}"))?;
 
-    let mut all_words: Vec<SubtitleWord> = Vec::new();
-    for seg in parsed_doc.transcription {
-        if is_noise_hallucination(&seg.text) {
-            continue;
-        }
-        let cleaned = clean_subtitle_text(&seg.text);
-        if cleaned.is_empty() {
-            continue;
-        }
-        let seg_start = (seg.offsets.from.max(0) as f64) / 1000.0;
-        let seg_end = (seg.offsets.to.max(seg.offsets.from + 60) as f64) / 1000.0;
-
-        if (cleaned == "!" || cleaned == "?") && !all_words.is_empty() {
-            if let Some(prev) = all_words.last_mut() {
-                if !prev.word.ends_with('!') && !prev.word.ends_with('?') {
-                    prev.word.push_str(&cleaned);
-                    prev.end = prev.end.max(seg_end);
-                }
-            }
-            continue;
-        }
-
-        let split_words: Vec<&str> = cleaned.split_whitespace().collect();
-        if split_words.len() == 1 {
-            all_words.push(SubtitleWord {
-                word: split_words[0].to_string(),
-                start: (seg_start * 1000.0).round() / 1000.0,
-                end: (seg_end * 1000.0).round() / 1000.0,
-            });
-        } else if split_words.len() > 1 {
-            let step = (seg_end - seg_start) / (split_words.len() as f64);
-            for (i, w) in split_words.iter().enumerate() {
-                all_words.push(SubtitleWord {
-                    word: (*w).to_string(),
-                    start: ((seg_start + (i as f64) * step) * 1000.0).round() / 1000.0,
-                    end: ((seg_start + ((i + 1) as f64) * step) * 1000.0).round() / 1000.0,
-                });
-            }
-        }
+    let word_items = extract_aligned_words_from_whisper(&parsed_doc);
+    let mut all_words: Vec<SubtitleWord> = word_items.iter().map(|it| it.word.clone()).collect();
+    if !all_words.is_empty() && !rms_10ms.is_empty() {
+        align_words_to_speech_envelope(&mut all_words, &rms_10ms);
+    } else {
+        normalize_monotonic_words(&mut all_words);
     }
 
     if all_words.is_empty() {
         return Err("Tidak ada ucapan suara yang terdeteksi di dalam audio.".to_string());
     }
 
+    let speech_thresh = if rms_10ms.len() >= 10 {
+        estimate_speech_threshold(&rms_10ms)
+    } else {
+        0.014
+    };
     let mut cues: Vec<SubtitleCue> = Vec::new();
     let mut curr_chunk: Vec<SubtitleWord> = Vec::new();
     for idx in 0..all_words.len() {
         let item = all_words[idx].clone();
+        let meta = &word_items[idx];
         let is_last = idx + 1 == all_words.len();
-        let ends_punct = item.word.ends_with('!') || item.word.ends_with('?') || item.word.ends_with('.');
-        let has_pause = if !is_last {
-            (all_words[idx + 1].start - item.end) > 0.45
+        let ends_punct = meta.break_after_sentence
+            || item.word.ends_with('!')
+            || item.word.ends_with('?')
+            || item.word.ends_with('.');
+        let gap_to_next = if !is_last {
+            all_words[idx + 1].start - item.end
+        } else {
+            0.0
+        };
+        let acoustic_pause = if !is_last && !rms_10ms.is_empty() {
+            has_acoustic_silence_gap(
+                &rms_10ms,
+                speech_thresh,
+                item.end - 0.04,
+                all_words[idx + 1].start + 0.04,
+            )
         } else {
             false
         };
+        let has_pause = gap_to_next >= 0.20 || acoustic_pause;
         curr_chunk.push(item);
         let char_len: usize = curr_chunk.iter().map(|w| w.word.chars().count() + 1).sum();
-        if curr_chunk.len() >= 3 || (char_len >= 18 && curr_chunk.len() >= 2) || ends_punct || has_pause || is_last {
+        let ends_comma_break = meta.break_after_comma && (curr_chunk.len() >= 2 || gap_to_next >= 0.12);
+        if curr_chunk.len() >= 3
+            || (char_len >= 18 && curr_chunk.len() >= 2)
+            || ends_punct
+            || ends_comma_break
+            || has_pause
+            || is_last
+        {
             let t_start = curr_chunk.first().map(|w| w.start).unwrap_or(0.0);
-            let t_end = curr_chunk.last().map(|w| w.end).unwrap_or(t_start + 0.5);
+            let t_end = curr_chunk.last().map(|w| w.end).unwrap_or(t_start + 0.25);
             let text = curr_chunk
                 .iter()
                 .map(|w| w.word.as_str())
@@ -963,9 +1633,15 @@ pub async fn generate_auto_subtitles(
                 id: Uuid::new_v4().to_string(),
                 text,
                 timeline_start: t_start,
-                timeline_end: t_end.max(t_start + 0.25),
+                timeline_end: t_end.max(t_start + 0.14),
                 words: std::mem::take(&mut curr_chunk),
             });
+        }
+    }
+    for ci in 0..cues.len().saturating_sub(1) {
+        let next_start = cues[ci + 1].timeline_start;
+        if cues[ci].timeline_end > next_start {
+            cues[ci].timeline_end = next_start.max(cues[ci].timeline_start + 0.06);
         }
     }
 
@@ -1012,16 +1688,12 @@ pub async fn generate_auto_subtitles(
                                 w.word = new_tok.clone();
                             }
                         } else {
-                            let step = (cue.timeline_end - cue.timeline_start) / tokens.len().max(1) as f64;
-                            cue.words = tokens
-                                .iter()
-                                .enumerate()
-                                .map(|(wi, wt)| SubtitleWord {
-                                    word: wt.clone(),
-                                    start: ((cue.timeline_start + wi as f64 * step) * 1000.0).round() / 1000.0,
-                                    end: ((cue.timeline_start + (wi + 1) as f64 * step) * 1000.0).round() / 1000.0,
-                                })
-                                .collect();
+                            cue.words = redistribute_proofread_words(
+                                &cue.words,
+                                &tokens,
+                                cue.timeline_start,
+                                cue.timeline_end,
+                            );
                         }
                         cue.text = tokens.join(" ");
                     }
@@ -1150,8 +1822,7 @@ pub fn build_ass_subtitle_document(
             continue;
         }
 
-        let words: Vec<SubtitleWord> = if !cue.words.is_empty() {
-            let cue_dur = (safe_cue_end - safe_cue_start).max(0.1);
+        let mut words: Vec<SubtitleWord> = if !cue.words.is_empty() {
             let split: Vec<&str> = cue_txt.split_whitespace().collect();
             if split.len() == cue.words.len() {
                 cue.words
@@ -1164,55 +1835,42 @@ pub fn build_ass_subtitle_document(
                     })
                     .collect()
             } else {
-                let step = cue_dur / split.len().max(1) as f64;
-                split
-                    .iter()
-                    .enumerate()
-                    .map(|(i, w)| SubtitleWord {
-                        word: (*w).to_string(),
-                        start: safe_cue_start + i as f64 * step,
-                        end: safe_cue_start + (i + 1) as f64 * step,
-                    })
-                    .collect()
+                let owned: Vec<String> = split.iter().map(|s| (*s).to_string()).collect();
+                redistribute_proofread_words(&cue.words, &owned, safe_cue_start, safe_cue_end)
             }
         } else {
             let split: Vec<&str> = cue_txt.split_whitespace().collect();
-            let step = (safe_cue_end - safe_cue_start) / split.len().max(1) as f64;
-            split
-                .iter()
-                .enumerate()
-                .map(|(i, w)| SubtitleWord {
-                    word: (*w).to_string(),
-                    start: safe_cue_start + i as f64 * step,
-                    end: safe_cue_start + (i + 1) as f64 * step,
-                })
-                .collect()
+            split_words_weighted(&split, safe_cue_start, safe_cue_end)
         };
+        normalize_monotonic_words(&mut words);
 
         if style.anim_mode == "single" {
             let cue_end_cs = (safe_cue_end * 100.0).round() as u64;
             let mut cursor_cs = (safe_cue_start * 100.0).round().max(last_emitted_end_cs as f64) as u64;
             let n = words.len();
             for (i, w) in words.iter().enumerate() {
+                let w_start_cs = ((w.start * 100.0).round() as u64).max(cursor_cs);
+                let mut w_end_cs = ((w.end * 100.0).round() as u64).max(w_start_cs + 4);
                 let next_s_cs = if i + 1 < n {
                     (words[i + 1].start * 100.0).round() as u64
                 } else {
                     cue_end_cs
                 };
-                let e_cs = next_s_cs.max(cursor_cs + 2).min(cue_end_cs);
-                if e_cs <= cursor_cs {
+                if next_s_cs > w_end_cs && next_s_cs - w_end_cs <= 14 {
+                    w_end_cs = next_s_cs;
+                }
+                w_end_cs = w_end_cs.min(cue_end_cs);
+                if w_end_cs <= w_start_cs {
                     continue;
                 }
-                let s_sec = cursor_cs as f64 / 100.0;
-                let e_sec = e_cs as f64 / 100.0;
                 ass.push_str(&format!(
                     "Dialogue: 0,{},{},Default,,0,0,0,,{{{pos_tag}\\c{hi_color}}}{}\n",
-                    format_ass_time(s_sec),
-                    format_ass_time(e_sec),
+                    format_ass_time(w_start_cs as f64 / 100.0),
+                    format_ass_time(w_end_cs as f64 / 100.0),
                     w.word
                 ));
-                cursor_cs = e_cs;
-                last_emitted_end_cs = e_cs;
+                cursor_cs = w_end_cs;
+                last_emitted_end_cs = w_end_cs;
             }
         } else if style.anim_mode == "sentence" {
             let s_cs = (safe_cue_start * 100.0).round().max(last_emitted_end_cs as f64) as u64;
@@ -1227,34 +1885,80 @@ pub fn build_ass_subtitle_document(
             }
         } else {
             let n = words.len();
+            if n == 0 {
+                continue;
+            }
             let cue_end_cs = (safe_cue_end * 100.0).round() as u64;
             let mut cursor_cs = (safe_cue_start * 100.0).round().max(last_emitted_end_cs as f64) as u64;
-            for i in 0..n {
-                let target_end_cs = if i + 1 < n {
-                    (words[i + 1].start * 100.0).round() as u64
-                } else {
-                    cue_end_cs
-                };
-                let e_cs = target_end_cs.min(cue_end_cs);
-                if e_cs <= cursor_cs {
-                    continue;
-                }
-                let s_ts = format_ass_time(cursor_cs as f64 / 100.0);
-                let e_ts = format_ass_time(e_cs as f64 / 100.0);
-                let mut parts = Vec::with_capacity(n);
-                for (j, cw) in words.iter().enumerate() {
-                    if j == i {
-                        parts.push(format!("{{\\c{hi_color}}}{}{{\\c{base_color}}}", cw.word));
-                    } else {
-                        parts.push(cw.word.clone());
+            let plain_line = words
+                .iter()
+                .map(|cw| cw.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            let mut spans: Vec<(u64, u64)> = Vec::with_capacity(n);
+            for (i, w) in words.iter().enumerate() {
+                let min_rem = ((n - 1 - i) as u64) * 4;
+                let max_end_allowed = cue_end_cs.saturating_sub(min_rem);
+                let s_cs = ((w.start * 100.0).round() as u64)
+                    .max(cursor_cs)
+                    .min(max_end_allowed.saturating_sub(4));
+                let mut e_cs = ((w.end * 100.0).round() as u64)
+                    .max(s_cs + 4)
+                    .min(max_end_allowed);
+                if i + 1 < n {
+                    let next_s_cs = ((words[i + 1].start * 100.0).round() as u64).max(e_cs);
+                    if next_s_cs - e_cs <= 14 {
+                        e_cs = next_s_cs.min(max_end_allowed);
                     }
+                } else if cue_end_cs > e_cs && cue_end_cs - e_cs <= 14 {
+                    e_cs = cue_end_cs;
                 }
-                ass.push_str(&format!(
-                    "Dialogue: 0,{s_ts},{e_ts},Default,,0,0,0,,{{{pos_tag}}}{}\n",
-                    parts.join(" ")
-                ));
+                if e_cs <= s_cs {
+                    e_cs = (s_cs + 4).min(max_end_allowed);
+                }
+                spans.push((s_cs, e_cs));
                 cursor_cs = e_cs;
-                last_emitted_end_cs = e_cs;
+            }
+
+            let cue_start_cs = (safe_cue_start * 100.0).round().max(last_emitted_end_cs as f64) as u64;
+            let mut emit_cursor = cue_start_cs;
+            for (i, &(w_s, w_e)) in spans.iter().enumerate() {
+                if w_s > emit_cursor + 6 {
+                    ass.push_str(&format!(
+                        "Dialogue: 0,{},{},Default,,0,0,0,,{{{pos_tag}}}{plain_line}\n",
+                        format_ass_time(emit_cursor as f64 / 100.0),
+                        format_ass_time(w_s as f64 / 100.0)
+                    ));
+                    emit_cursor = w_s;
+                }
+                let hi_start = emit_cursor.min(w_s);
+                if w_e > hi_start {
+                    let s_ts = format_ass_time(hi_start as f64 / 100.0);
+                    let e_ts = format_ass_time(w_e as f64 / 100.0);
+                    let mut parts = Vec::with_capacity(n);
+                    for (j, cw) in words.iter().enumerate() {
+                        if j == i {
+                            parts.push(format!("{{\\c{hi_color}}}{}{{\\c{base_color}}}", cw.word));
+                        } else {
+                            parts.push(cw.word.clone());
+                        }
+                    }
+                    ass.push_str(&format!(
+                        "Dialogue: 0,{s_ts},{e_ts},Default,,0,0,0,,{{{pos_tag}}}{}\n",
+                        parts.join(" ")
+                    ));
+                    emit_cursor = w_e;
+                    last_emitted_end_cs = w_e;
+                }
+            }
+            if cue_end_cs > emit_cursor + 6 {
+                ass.push_str(&format!(
+                    "Dialogue: 0,{},{},Default,,0,0,0,,{{{pos_tag}}}{plain_line}\n",
+                    format_ass_time(emit_cursor as f64 / 100.0),
+                    format_ass_time(cue_end_cs as f64 / 100.0)
+                ));
+                last_emitted_end_cs = cue_end_cs;
             }
         }
     }

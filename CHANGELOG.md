@@ -2,6 +2,13 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.2.7] - 2026-12-07
+### Pembaruan Utama
+- **Presisi Karaoke & Pembagian Caption VO**: Penyelarasan waktu kata menggunakan output token penuh Whisper (`-ojf`) + `-dtw`, analisis envelope suara `speech16k.wav`, pemotongan baris mengikuti tanda baca kalimat/koma & jeda napas VO (`>= 0.20s`), serta sinkronisasi jam audio preview dan export ASS.
+- **Auto Gambar Berbasis Evaluasi AI Lokal**: AI lokal kini menilai seluruh hasil transkrip Whisper untuk memilih momen yang layak diberi gambar konteks/referensi, ditambah verifikasi relevansi kandidat agar gambar yang melenceng tidak dipaksakan masuk timeline.
+- **Export Video Manual + Caption Tanpa Master Audio & Drag ke Timeline**: Video yang diimpor lalu diseret atau ditambahkan manual ke timeline dengan Auto Caption kini bisa langsung diekspor dengan suara asli tetap aktif tanpa memerlukan Master Audio terpisah.
+- **Grid Media Pool Responsif & Halaman Update Rapi**: Panel Media Pool otomatis menambah kolom thumbnail saat dilebarkan (hingga `860px`), dan halaman pembaruan aplikasi diformat lebih bersih serta terstruktur.
+
 ## [v1.2.6] - 2026-12-06
 ### Pembaruan Utama
 - **UI & Alur Modular ala CapCut**: Rail navigasi kiri baru (`Media`, `Audio`, `Caption`, `Gambar`, `AI Rules`), tombol `+` / klik-ganda tambah video langsung ke timeline, edit transkrip teks langsung, serta geser subtitle & resize teks/gambar langsung di kanvas preview.
