@@ -103,11 +103,169 @@ struct OllamaPullChunk {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSpeedTelemetryEvent {
+    pub task: String,
+    pub stage: String,
+    pub model: String,
+    pub provider: String,
+    pub tokens_per_sec: Option<f64>,
+    pub latency_ms: u64,
+    pub eval_tokens: Option<u64>,
+    pub speed_tier: String,
+    pub quality_hint: String,
+}
+
+fn classify_ai_speed(
+    stage: &str,
+    tokens_per_sec: Option<f64>,
+    latency_ms: u64,
+    realtime_factor: Option<f64>,
+) -> (String, String) {
+    if stage.starts_with("Whisper") {
+        let rt = realtime_factor.unwrap_or(1.5);
+        if rt >= 4.0 {
+            (
+                "Sangat Cepat".to_string(),
+                format!("Transkripsi {rt:.1}x lebih cepat dari real-time — optimal."),
+            )
+        } else if rt >= 1.8 {
+            (
+                "Bagus & Lancar".to_string(),
+                format!("Kecepatan transkripsi {rt:.1}x real-time — nyaman dipakai."),
+            )
+        } else if rt >= 0.9 {
+            (
+                "Sedang".to_string(),
+                format!("Kecepatan {rt:.1}x real-time — pertimbangkan model lebih ringan jika ingin cepat."),
+            )
+        } else {
+            (
+                "Lambat".to_string(),
+                format!("Lebih lambat dari real-time ({rt:.1}x) — coba ganti ke model Small/Base."),
+            )
+        }
+    } else if let Some(tps) = tokens_per_sec {
+        if tps >= 25.0 {
+            (
+                "Sangat Cepat".to_string(),
+                format!("Respons AI lokal sangat tinggi ({tps:.1} tok/s) — cocok untuk GPU/hardware Anda."),
+            )
+        } else if tps >= 12.0 {
+            (
+                "Bagus & Lancar".to_string(),
+                format!("Kecepatan stabil ({tps:.1} tok/s) — model layak dipakai harian."),
+            )
+        } else if tps >= 5.0 {
+            (
+                "Sedang".to_string(),
+                format!("Agak lambat ({tps:.1} tok/s) — aman dipakai, namun model lebih kecil akan jauh lebih gesit."),
+            )
+        } else {
+            (
+                "Lambat".to_string(),
+                format!("Berat di hardware ({tps:.1} tok/s) — disarankan pilih model ukuran lebih ringan."),
+            )
+        }
+    } else if latency_ms <= 1800 {
+        (
+            "Sangat Cepat".to_string(),
+            format!("Latensi respons rendah ({latency_ms} ms) — model merespons instan."),
+        )
+    } else if latency_ms <= 4500 {
+        (
+            "Bagus & Lancar".to_string(),
+            format!("Latensi normal ({:.1}s) — performa model baik.", latency_ms as f64 / 1000.0),
+        )
+    } else if latency_ms <= 10000 {
+        (
+            "Sedang".to_string(),
+            format!("Latensi cukup tinggi ({:.1}s) — masih berjalan namun terasa jedanya.", latency_ms as f64 / 1000.0),
+        )
+    } else {
+        (
+            "Lambat".to_string(),
+            format!("Waktu tunggu lama ({:.1}s) — pertimbangkan model lebih cepat.", latency_ms as f64 / 1000.0),
+        )
+    }
+}
+
+pub fn emit_ai_speed_telemetry(
+    app: &AppHandle,
+    task: &str,
+    stage: &str,
+    model: &str,
+    provider: &str,
+    tokens_per_sec: Option<f64>,
+    latency_ms: u64,
+    eval_tokens: Option<u64>,
+    realtime_factor: Option<f64>,
+) {
+    let (speed_tier, quality_hint) =
+        classify_ai_speed(stage, tokens_per_sec, latency_ms, realtime_factor);
+    let _ = app.emit(
+        "ai-speed-telemetry",
+        AiSpeedTelemetryEvent {
+            task: task.to_string(),
+            stage: stage.to_string(),
+            model: model.to_string(),
+            provider: provider.to_string(),
+            tokens_per_sec,
+            latency_ms,
+            eval_tokens,
+            speed_tier,
+            quality_hint,
+        },
+    );
+}
+
+pub fn emit_ai_telemetry_from_ollama_value(
+    app: &AppHandle,
+    task: &str,
+    stage: &str,
+    model: &str,
+    val: &serde_json::Value,
+    wall_ms: u64,
+) {
+    let eval_count = val.get("eval_count").and_then(|v| v.as_u64());
+    let eval_dur_ns = val.get("eval_duration").and_then(|v| v.as_u64());
+    let total_dur_ns = val.get("total_duration").and_then(|v| v.as_u64());
+    let tok_s = match (eval_count, eval_dur_ns) {
+        (Some(cnt), Some(ns)) if cnt > 0 && ns > 0 => {
+            let secs = ns as f64 / 1_000_000_000.0;
+            if secs > 0.0 {
+                Some(((cnt as f64 / secs) * 10.0).round() / 10.0)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let latency_ms = total_dur_ns
+        .map(|ns| (ns / 1_000_000).max(1))
+        .unwrap_or_else(|| wall_ms.max(1));
+    emit_ai_speed_telemetry(
+        app,
+        task,
+        stage,
+        model,
+        "Ollama Lokal",
+        tok_s,
+        latency_ms,
+        eval_count,
+        None,
+    );
+}
+
 #[derive(Debug, Deserialize)]
 struct OllamaGenerateResponse {
     response: Option<String>,
     error: Option<String>,
     done: Option<bool>,
+    eval_count: Option<u64>,
+    eval_duration: Option<u64>,
+    total_duration: Option<u64>,
 }
 
 fn default_shot_type() -> String {
@@ -903,15 +1061,22 @@ fn parse_vision_fallback(raw: &str) -> VisionAnalysisResult {
     }
 }
 
-async fn run_ollama_generate_streaming(
+struct OllamaStreamMetrics {
+    tokens_per_sec: Option<f64>,
+    latency_ms: u64,
+    eval_tokens: Option<u64>,
+}
+
+async fn run_ollama_generate_streaming_with_metrics(
     client: &reqwest::Client,
     payload: &serde_json::Value,
     model: &str,
     cancel: Option<&CancelToken>,
-) -> Result<String, String> {
+) -> Result<(String, OllamaStreamMetrics), String> {
     if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
         return Err("Proses Auto-Generate dibatalkan.".to_string());
     }
+    let started = Instant::now();
 
     let resp = if let Some(tok) = cancel {
         tokio::select! {
@@ -940,6 +1105,9 @@ async fn run_ollama_generate_streaming(
     let mut stream = resp.bytes_stream();
     let mut line_buffer = String::new();
     let mut full_response = String::new();
+    let mut eval_count: Option<u64> = None;
+    let mut eval_dur_ns: Option<u64> = None;
+    let mut total_dur_ns: Option<u64> = None;
 
     loop {
         if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
@@ -977,8 +1145,34 @@ async fn run_ollama_generate_streaming(
             if let Some(piece) = parsed.response {
                 full_response.push_str(&piece);
             }
+            if parsed.eval_count.is_some() {
+                eval_count = parsed.eval_count;
+            }
+            if parsed.eval_duration.is_some() {
+                eval_dur_ns = parsed.eval_duration;
+            }
+            if parsed.total_duration.is_some() {
+                total_dur_ns = parsed.total_duration;
+            }
             if parsed.done == Some(true) {
-                return Ok(full_response);
+                let wall_ms = started.elapsed().as_millis() as u64;
+                let tok_s = match (eval_count, eval_dur_ns) {
+                    (Some(cnt), Some(ns)) if cnt > 0 && ns > 0 => {
+                        Some(((cnt as f64 / (ns as f64 / 1_000_000_000.0)) * 10.0).round() / 10.0)
+                    }
+                    _ => None,
+                };
+                let latency_ms = total_dur_ns
+                    .map(|ns| (ns / 1_000_000).max(1))
+                    .unwrap_or_else(|| wall_ms.max(1));
+                return Ok((
+                    full_response,
+                    OllamaStreamMetrics {
+                        tokens_per_sec: tok_s,
+                        latency_ms,
+                        eval_tokens: eval_count,
+                    },
+                ));
             }
         }
     }
@@ -991,10 +1185,36 @@ async fn run_ollama_generate_streaming(
             if let Some(piece) = parsed.response {
                 full_response.push_str(&piece);
             }
+            if parsed.eval_count.is_some() {
+                eval_count = parsed.eval_count;
+            }
+            if parsed.eval_duration.is_some() {
+                eval_dur_ns = parsed.eval_duration;
+            }
+            if parsed.total_duration.is_some() {
+                total_dur_ns = parsed.total_duration;
+            }
         }
     }
 
-    Ok(full_response)
+    let wall_ms = started.elapsed().as_millis() as u64;
+    let tok_s = match (eval_count, eval_dur_ns) {
+        (Some(cnt), Some(ns)) if cnt > 0 && ns > 0 => {
+            Some(((cnt as f64 / (ns as f64 / 1_000_000_000.0)) * 10.0).round() / 10.0)
+        }
+        _ => None,
+    };
+    let latency_ms = total_dur_ns
+        .map(|ns| (ns / 1_000_000).max(1))
+        .unwrap_or_else(|| wall_ms.max(1));
+    Ok((
+        full_response,
+        OllamaStreamMetrics {
+            tokens_per_sec: tok_s,
+            latency_ms,
+            eval_tokens: eval_count,
+        },
+    ))
 }
 
 pub async fn unload_model(client: &reqwest::Client, model: &str) {
@@ -1352,9 +1572,11 @@ pub async fn analyze_frame_vision(
     unload_after: bool,
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
+    telemetry_app: Option<&AppHandle>,
 ) -> Result<VisionAnalysisResult, String> {
     let system_prompt = "You analyze video clips for 9:16 vertical short videos. The image may be a 3-panel sequence (Left=Start, Center=Mid, Right=End) of one video clip or a single frame. Evaluate motion stability, subject position, and shot framing. ONLY set is_usable=false for completely pitch-black screens, blank screens, or static text-only outro/end cards with no real scene. Keep is_usable=true and has_large_text=false for normal action, people, objects, food, gaming, travel, small subtitles, corner watermarks, UI/HUD, or signs. Set shot_type to CLOSEUP|MEDIUM|WIDE|ACTION, focus_x_pct (0=far left, 50=center, 100=far right) to keep the main subject centered in 9:16 crop, and visual_keywords as 3-5 short bilingual English+Indonesian keywords describing the scene. Reply strictly in JSON: {\"is_usable\":bool,\"has_large_text\":bool,\"visual_score\":1-10,\"hook_potential\":1-10,\"energy_score\":1-10,\"shot_type\":\"CLOSEUP|MEDIUM|WIDE|ACTION\",\"focus_x_pct\":0-100,\"visual_keywords\":[\"word1\",\"kata2\"],\"vibe_tag\":\"1-2 words\",\"action_description\":\"short 1 sentence\",\"suggested_role\":\"HOOK|BODY|OUTRO\",\"short_tag\":\"2 words\"}";
     let prompt = format!("Evaluate this clip under user rule: {director_rules}");
+    let call_started = Instant::now();
 
     let raw_text = if is_openai_provider(ai_config) {
         let cfg = ai_config.unwrap();
@@ -1391,7 +1613,7 @@ pub async fn analyze_frame_vision(
                 "short_tag": { "type": "string" }
             }
         });
-        call_openai_chat_completion_with_schema(
+        let res_txt = call_openai_chat_completion_with_schema(
             client,
             cfg,
             model,
@@ -1404,7 +1626,12 @@ pub async fn analyze_frame_vision(
             Some(("vision_analysis", vision_schema)),
             cancel,
         )
-        .await?
+        .await?;
+        if let Some(app_h) = telemetry_app {
+            let wall_ms = (call_started.elapsed().as_millis() as u64).max(1);
+            emit_ai_speed_telemetry(app_h, "autocut", "Vision AI", model, "API Eksternal", None, wall_ms, None, None);
+        }
+        res_txt
     } else {
         let bytes = fs::read(frame_path)
             .map_err(|e| format!("Gagal membaca frame {:?}: {e}", frame_path))?;
@@ -1440,7 +1667,22 @@ pub async fn analyze_frame_vision(
             }
         }
 
-        run_ollama_generate_streaming(client, &payload, model, cancel).await?
+        let (txt, metrics) =
+            run_ollama_generate_streaming_with_metrics(client, &payload, model, cancel).await?;
+        if let Some(app_h) = telemetry_app {
+            emit_ai_speed_telemetry(
+                app_h,
+                "autocut",
+                "Vision AI",
+                model,
+                "Ollama Lokal",
+                metrics.tokens_per_sec,
+                metrics.latency_ms,
+                metrics.eval_tokens,
+                None,
+            );
+        }
+        txt
     };
     if let Some(json_slice) = extract_json_block(&raw_text) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_slice) {
@@ -2022,6 +2264,7 @@ pub async fn generate_storyline_json(
     unload_after: bool,
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
+    telemetry_app: Option<&AppHandle>,
 ) -> Result<StorylinePlan, String> {
     if candidates.is_empty() {
         return Err("Tidak ada segmen adegan yang tersedia untuk disusun.".to_string());
@@ -2199,8 +2442,23 @@ pub async fn generate_storyline_json(
             }
         });
 
-        match run_ollama_generate_streaming(client, &payload, model, cancel).await {
-            Ok(t) => t,
+        match run_ollama_generate_streaming_with_metrics(client, &payload, model, cancel).await {
+            Ok((t, metrics)) => {
+                if let Some(app_h) = telemetry_app {
+                    emit_ai_speed_telemetry(
+                        app_h,
+                        "autocut",
+                        "Director AI",
+                        model,
+                        "Ollama Lokal",
+                        metrics.tokens_per_sec,
+                        metrics.latency_ms,
+                        metrics.eval_tokens,
+                        None,
+                    );
+                }
+                t
+            }
             Err(err) => {
                 if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
                     return Err(err);
@@ -2309,6 +2567,7 @@ pub async fn proofread_subtitle_cues_with_ai(
     director_rules: &str,
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
+    telemetry_app: Option<&AppHandle>,
 ) -> HashMap<usize, String> {
     let mut updates = HashMap::new();
     if cues.is_empty() || director_model.trim().is_empty() {
@@ -2408,6 +2667,7 @@ pub async fn proofread_subtitle_cues_with_ai(
                     "num_predict": 900
                 }
             });
+            let call_started = Instant::now();
             let req_fut = client
                 .post(format!("{OLLAMA_BASE_URL}/api/generate"))
                 .json(&payload)
@@ -2422,10 +2682,21 @@ pub async fn proofread_subtitle_cues_with_ai(
             };
             if let Some(resp) = resp_opt {
                 if resp.status().is_success() {
-                    resp.json::<serde_json::Value>()
-                        .await
-                        .ok()
-                        .and_then(|v| v.get("response").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(app_h) = telemetry_app {
+                            emit_ai_telemetry_from_ollama_value(
+                                app_h,
+                                "subtitle",
+                                "AI Proofread",
+                                director_model,
+                                &val,
+                                call_started.elapsed().as_millis() as u64,
+                            );
+                        }
+                        val.get("response").and_then(|s| s.as_str()).map(|s| s.to_string())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }

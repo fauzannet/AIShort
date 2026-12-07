@@ -1,6 +1,15 @@
 import React, { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Captions, History, Image as ImageIcon, Sparkles, XCircle } from "lucide-react";
+import {
+  AlertCircle,
+  Captions,
+  Cpu,
+  Gauge,
+  History,
+  Image as ImageIcon,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { getTimelineTotalDuration, useEditorStore } from "./store/useEditorStore";
 import { formatElapsedClock } from "./lib/formatters";
@@ -21,6 +30,7 @@ const ProcessElapsedTimer: React.FC<{ startedAt: number | null }> = ({ startedAt
   );
 };
 import type {
+  AiSpeedTelemetryEvent,
   AppUpdateProgressEvent,
   AutoCutProgressEvent,
   ExportProgressEvent,
@@ -50,6 +60,7 @@ export function App() {
     setSubtitleProgress,
     setVisualSfxProgress,
     setUpdateProgress,
+    pushAiSpeedTelemetry,
     checkForUpdates,
     undoTimeline,
     redoTimeline,
@@ -62,6 +73,12 @@ export function App() {
     subtitleProgress,
     isGeneratingVisualSfx,
     visualSfxProgress,
+    aiSpeedTelemetry,
+    aiTelemetryHistory,
+    aiProvider,
+    selectedVisionModel,
+    selectedDirectorModel,
+    subtitleModelId,
     processStartedAt,
     autosaveDraftAvailable,
     checkAutosaveDraft,
@@ -85,6 +102,7 @@ export function App() {
       setSubtitleProgress: s.setSubtitleProgress,
       setVisualSfxProgress: s.setVisualSfxProgress,
       setUpdateProgress: s.setUpdateProgress,
+      pushAiSpeedTelemetry: s.pushAiSpeedTelemetry,
       checkForUpdates: s.checkForUpdates,
       undoTimeline: s.undoTimeline,
       redoTimeline: s.redoTimeline,
@@ -97,6 +115,12 @@ export function App() {
       subtitleProgress: s.subtitleProgress,
       isGeneratingVisualSfx: s.isGeneratingVisualSfx,
       visualSfxProgress: s.visualSfxProgress,
+      aiSpeedTelemetry: s.aiSpeedTelemetry,
+      aiTelemetryHistory: s.aiTelemetryHistory,
+      aiProvider: s.aiProvider,
+      selectedVisionModel: s.selectedVisionModel,
+      selectedDirectorModel: s.selectedDirectorModel,
+      subtitleModelId: s.subtitleModelId,
       processStartedAt: s.processStartedAt,
       autosaveDraftAvailable: s.autosaveDraftAvailable,
       checkAutosaveDraft: s.checkAutosaveDraft,
@@ -116,6 +140,7 @@ export function App() {
   const [leftWidth, setLeftWidth] = useState(356);
   const [rightWidth, setRightWidth] = useState(276);
   const [timelineHeight, setTimelineHeight] = useState(330);
+  const [aiInspectorOpen, setAiInspectorOpen] = useState(false);
 
   const startPaneResize = (
     e: React.MouseEvent,
@@ -204,6 +229,12 @@ export function App() {
       "app-update-progress",
       (e) => {
         setUpdateProgress(e.payload);
+      }
+    );
+    const unlistenTelemetry = listen<AiSpeedTelemetryEvent>(
+      "ai-speed-telemetry",
+      (e) => {
+        pushAiSpeedTelemetry(e.payload);
       }
     );
 
@@ -337,6 +368,7 @@ export function App() {
       void unlistenSubtitle.then((fn) => fn());
       void unlistenVisualSfx.then((fn) => fn());
       void unlistenUpdate.then((fn) => fn());
+      void unlistenTelemetry.then((fn) => fn());
     };
   }, [
     refreshEnvironment,
@@ -349,6 +381,7 @@ export function App() {
     setSubtitleProgress,
     setVisualSfxProgress,
     setUpdateProgress,
+    pushAiSpeedTelemetry,
     undoTimeline,
     redoTimeline,
     splitClipAtPlayhead,
@@ -435,107 +468,272 @@ export function App() {
       {(isGeneratingCut ||
         isGeneratingSubtitles ||
         isDownloadingWhisperModel ||
-        isGeneratingVisualSfx) && (
-        <div className="fixed top-14 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] space-y-2 pointer-events-auto">
-          {isGeneratingCut && autoCutProgress && (
-            <div className="rounded-lg border border-[#32323c] bg-[#181a1e]/95 p-3 shadow-2xl space-y-2">
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Sparkles className="h-4 w-4 text-[#7cb0ba] shrink-0" />
-                  <span className="truncate text-[11px] font-semibold text-zinc-100">
-                    {autoCutProgress.message}
-                  </span>
-                </div>
-                <span className="font-mono text-[11px] font-semibold text-[#8dbec7] shrink-0">
-                  {autoCutProgress.percent.toFixed(0)}%
-                </span>
-              </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#242429]">
-                <div
-                  className="h-full rounded-full bg-[#5a9ca8] transition-all duration-150"
-                  style={{
-                    width: `${Math.min(100, Math.max(4, autoCutProgress.percent))}%`,
-                  }}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <ProcessElapsedTimer startedAt={processStartedAt} />
-                <button
-                  onClick={() => void cancelAllProcesses()}
-                  className="inline-flex items-center gap-1 rounded border border-rose-400/30 bg-rose-900/20 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-900/35 transition"
-                >
-                  <XCircle className="h-3 w-3" />
-                  Batalkan
-                </button>
-              </div>
-            </div>
-          )}
+        isGeneratingVisualSfx) && (() => {
+        const activeTask = isGeneratingCut
+          ? "autocut"
+          : isGeneratingVisualSfx
+            ? "visual"
+            : "subtitle";
+        const relevantTelemetry =
+          aiSpeedTelemetry?.task === activeTask
+            ? aiSpeedTelemetry
+            : aiTelemetryHistory.find((t) => t.task === activeTask) ?? aiSpeedTelemetry;
+        const tierBadgeClass = (tier?: string) => {
+          if (!tier) return "border-zinc-600/40 bg-zinc-800/70 text-zinc-300";
+          if (tier.includes("Cepat") || tier.includes("Bagus")) {
+            return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+          }
+          if (tier.includes("Sedang")) {
+            return "border-amber-500/40 bg-amber-500/15 text-amber-300";
+          }
+          return "border-rose-500/40 bg-rose-500/15 text-rose-300";
+        };
+        const inspectorBtnTone = !relevantTelemetry
+          ? "border-amber-400/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+          : relevantTelemetry.speedTier.includes("Lambat")
+            ? "border-rose-400/50 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+            : relevantTelemetry.speedTier.includes("Sedang")
+              ? "border-amber-400/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+              : "border-emerald-400/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25";
 
-          {(isGeneratingSubtitles || isDownloadingWhisperModel) && subtitleProgress && (
-            <div className="rounded-lg border border-[#353144] bg-[#1a1821]/95 p-3 shadow-2xl space-y-2">
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Captions className="h-4 w-4 text-[#a394bd] shrink-0" />
-                  <span className="truncate text-[11px] font-semibold text-zinc-100">
-                    {subtitleProgress.message}
-                  </span>
-                </div>
-                <span className="font-mono text-[11px] font-semibold text-[#b3a5cb] shrink-0">
-                  {subtitleProgress.pct}%
+        const renderSpeedSummaryLine = () => {
+          if (!relevantTelemetry) {
+            const cfgModel =
+              activeTask === "subtitle"
+                ? `whisper-${subtitleModelId}`
+                : selectedDirectorModel || selectedVisionModel || "AI Lokal";
+            return (
+              <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
+                <span className="inline-flex items-center gap-1 truncate">
+                  <Gauge className="h-3 w-3 text-zinc-400 shrink-0" />
+                  <span className="truncate">Menunggu benchmark {cfgModel}...</span>
+                </span>
+                <span className="font-mono text-[9px] text-zinc-500 shrink-0">
+                  {aiProvider === "openai" ? "API" : "Lokal"}
                 </span>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#242429]">
-                <div
-                  className="h-full rounded-full bg-[#7c6d96] transition-all duration-150"
-                  style={{ width: `${Math.min(100, Math.max(3, subtitleProgress.pct))}%` }}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <ProcessElapsedTimer startedAt={processStartedAt} />
-                <button
-                  onClick={() => void cancelAllProcesses()}
-                  className="inline-flex items-center gap-1 rounded border border-rose-400/30 bg-rose-900/20 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-900/35 transition"
-                >
-                  <XCircle className="h-3 w-3" />
-                  Batalkan
-                </button>
-              </div>
+            );
+          }
+          const speedLabel =
+            relevantTelemetry.tokensPerSec != null
+              ? `${relevantTelemetry.tokensPerSec.toFixed(1)} tok/s`
+              : `${(relevantTelemetry.latencyMs / 1000).toFixed(1)}s`;
+          return (
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="inline-flex items-center gap-1 min-w-0 text-zinc-300">
+                <Gauge className="h-3 w-3 text-[#8dbec7] shrink-0" />
+                <span className="font-mono font-semibold text-zinc-100 shrink-0">{speedLabel}</span>
+                <span className="truncate text-zinc-400">• {relevantTelemetry.model}</span>
+              </span>
+              <span className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold shrink-0 ${tierBadgeClass(relevantTelemetry.speedTier)}`}>
+                {relevantTelemetry.speedTier}
+              </span>
             </div>
-          )}
+          );
+        };
 
-          {isGeneratingVisualSfx && visualSfxProgress && (
-            <div className="rounded-lg border border-[#2f3b40] bg-[#161a1d]/95 p-3 shadow-2xl space-y-2">
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <ImageIcon className="h-4 w-4 text-[#8dbec7] shrink-0" />
-                  <span className="truncate text-[11px] font-semibold text-zinc-100">
-                    {visualSfxProgress.message}
-                  </span>
+        const renderInspectorTrigger = () => (
+          <button
+            type="button"
+            onClick={() => setAiInspectorOpen((prev) => !prev)}
+            title="Cek kecepatan & kelayakan model AI lokal"
+            className={`inline-flex h-5 w-5 items-center justify-center rounded-full border transition shrink-0 ${
+              aiInspectorOpen ? "ring-1 ring-white/40 " : ""
+            }${inspectorBtnTone}`}
+          >
+            <AlertCircle className="h-3 w-3" />
+          </button>
+        );
+
+        return (
+          <div className="fixed top-14 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] space-y-2 pointer-events-auto">
+            {isGeneratingCut && autoCutProgress && (
+              <div className="rounded-lg border border-[#32323c] bg-[#181a1e]/95 p-3 shadow-2xl space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Sparkles className="h-4 w-4 text-[#7cb0ba] shrink-0" />
+                    <span className="truncate text-[11px] font-semibold text-zinc-100">
+                      {autoCutProgress.message}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-[11px] font-semibold text-[#8dbec7]">
+                      {autoCutProgress.percent.toFixed(0)}%
+                    </span>
+                    {renderInspectorTrigger()}
+                  </div>
                 </div>
-                <span className="font-mono text-[11px] font-semibold text-[#8dbec7] shrink-0">
-                  {visualSfxProgress.pct}%
-                </span>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#242429]">
+                  <div
+                    className="h-full rounded-full bg-[#5a9ca8] transition-all duration-150"
+                    style={{
+                      width: `${Math.min(100, Math.max(4, autoCutProgress.percent))}%`,
+                    }}
+                  />
+                </div>
+                {renderSpeedSummaryLine()}
+                <div className="flex items-center justify-between gap-2">
+                  <ProcessElapsedTimer startedAt={processStartedAt} />
+                  <button
+                    onClick={() => void cancelAllProcesses()}
+                    className="inline-flex items-center gap-1 rounded border border-rose-400/30 bg-rose-900/20 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-900/35 transition"
+                  >
+                    <XCircle className="h-3 w-3" />
+                    Batalkan
+                  </button>
+                </div>
               </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#242429]">
-                <div
-                  className="h-full rounded-full bg-[#5a9ca8] transition-all duration-150"
-                  style={{ width: `${Math.min(100, Math.max(3, visualSfxProgress.pct))}%` }}
-                />
+            )}
+
+            {(isGeneratingSubtitles || isDownloadingWhisperModel) && subtitleProgress && (
+              <div className="rounded-lg border border-[#353144] bg-[#1a1821]/95 p-3 shadow-2xl space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Captions className="h-4 w-4 text-[#a394bd] shrink-0" />
+                    <span className="truncate text-[11px] font-semibold text-zinc-100">
+                      {subtitleProgress.message}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-[11px] font-semibold text-[#b3a5cb]">
+                      {subtitleProgress.pct}%
+                    </span>
+                    {renderInspectorTrigger()}
+                  </div>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#242429]">
+                  <div
+                    className="h-full rounded-full bg-[#7c6d96] transition-all duration-150"
+                    style={{ width: `${Math.min(100, Math.max(3, subtitleProgress.pct))}%` }}
+                  />
+                </div>
+                {renderSpeedSummaryLine()}
+                <div className="flex items-center justify-between gap-2">
+                  <ProcessElapsedTimer startedAt={processStartedAt} />
+                  <button
+                    onClick={() => void cancelAllProcesses()}
+                    className="inline-flex items-center gap-1 rounded border border-rose-400/30 bg-rose-900/20 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-900/35 transition"
+                  >
+                    <XCircle className="h-3 w-3" />
+                    Batalkan
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center justify-between gap-2">
-                <ProcessElapsedTimer startedAt={processStartedAt} />
-                <button
-                  onClick={() => void cancelAllProcesses()}
-                  className="inline-flex items-center gap-1 rounded border border-rose-400/30 bg-rose-900/20 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-900/35 transition"
-                >
-                  <XCircle className="h-3 w-3" />
-                  Batalkan
-                </button>
+            )}
+
+            {isGeneratingVisualSfx && visualSfxProgress && (
+              <div className="rounded-lg border border-[#2f3b40] bg-[#161a1d]/95 p-3 shadow-2xl space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ImageIcon className="h-4 w-4 text-[#8dbec7] shrink-0" />
+                    <span className="truncate text-[11px] font-semibold text-zinc-100">
+                      {visualSfxProgress.message}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-[11px] font-semibold text-[#8dbec7]">
+                      {visualSfxProgress.pct}%
+                    </span>
+                    {renderInspectorTrigger()}
+                  </div>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#242429]">
+                  <div
+                    className="h-full rounded-full bg-[#5a9ca8] transition-all duration-150"
+                    style={{ width: `${Math.min(100, Math.max(3, visualSfxProgress.pct))}%` }}
+                  />
+                </div>
+                {renderSpeedSummaryLine()}
+                <div className="flex items-center justify-between gap-2">
+                  <ProcessElapsedTimer startedAt={processStartedAt} />
+                  <button
+                    onClick={() => void cancelAllProcesses()}
+                    className="inline-flex items-center gap-1 rounded border border-rose-400/30 bg-rose-900/20 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-900/35 transition"
+                  >
+                    <XCircle className="h-3 w-3" />
+                    Batalkan
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
-        </div>
-      )}
+            )}
+
+            {aiInspectorOpen && (
+              <div className="rounded-lg border border-[#32363e] bg-[#14161a]/98 p-3 shadow-2xl space-y-2 text-[11px]">
+                <div className="flex items-center justify-between border-b border-[#252830] pb-1.5">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-100">
+                    <Cpu className="h-3.5 w-3.5 text-[#7cb0ba]" />
+                    Diagnostik Kecepatan AI Lokal
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAiInspectorOpen(false)}
+                    className="text-[10px] text-zinc-400 hover:text-zinc-200"
+                  >
+                    Tutup
+                  </button>
+                </div>
+
+                {relevantTelemetry ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">Model &amp; Tahap</span>
+                      <span className="font-mono text-zinc-100 truncate">
+                        {relevantTelemetry.model} ({relevantTelemetry.stage})
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">Provider</span>
+                      <span className="text-zinc-200">{relevantTelemetry.provider}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">Kecepatan &amp; Latensi</span>
+                      <span className="font-mono font-semibold text-[#8dbec7]">
+                        {relevantTelemetry.tokensPerSec != null
+                          ? `${relevantTelemetry.tokensPerSec.toFixed(1)} tok/s`
+                          : "N/A"}{" "}
+                        • {(relevantTelemetry.latencyMs / 1000).toFixed(2)}s
+                        {relevantTelemetry.evalTokens ? ` (${relevantTelemetry.evalTokens} tok)` : ""}
+                      </span>
+                    </div>
+                    <div className={`rounded border px-2 py-1.5 text-[10px] leading-snug ${tierBadgeClass(relevantTelemetry.speedTier)}`}>
+                      <div className="font-semibold">Status Model: {relevantTelemetry.speedTier}</div>
+                      <div className="opacity-90 mt-0.5">{relevantTelemetry.qualityHint}</div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1 text-[10px] text-zinc-400">
+                    <div>Menunggu respons pertama dari engine/model AI lokal...</div>
+                    <div className="font-mono text-zinc-300">
+                      Vision: {selectedVisionModel || "-"} • Director: {selectedDirectorModel || "-"} • Whisper: {subtitleModelId}
+                    </div>
+                  </div>
+                )}
+
+                {aiTelemetryHistory.length > 1 && (
+                  <div className="border-t border-[#252830] pt-1.5 space-y-1">
+                    <div className="text-[10px] font-medium text-zinc-400">Riwayat Sampel Terakhir</div>
+                    {aiTelemetryHistory.slice(0, 4).map((item, idx) => (
+                      <div
+                        key={`${item.stage}-${item.latencyMs}-${idx}`}
+                        className="flex items-center justify-between gap-2 text-[10px] text-zinc-300"
+                      >
+                        <span className="truncate">
+                          {item.stage}: <span className="font-mono text-zinc-100">{item.model}</span>
+                        </span>
+                        <span className="font-mono shrink-0 text-[#8dbec7]">
+                          {item.tokensPerSec != null
+                            ? `${item.tokensPerSec.toFixed(1)} tok/s`
+                            : `${(item.latencyMs / 1000).toFixed(1)}s`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {autosaveDraftAvailable && (
         <div className="fixed bottom-4 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-[#3e5359] bg-[#171d20]/95 p-3 shadow-2xl space-y-2.5">

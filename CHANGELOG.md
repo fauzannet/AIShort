@@ -2,8 +2,9 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
-## [v1.2.7] - 2026-12-07
+## [v1.2.8] - 2026-12-07
 ### Pembaruan Utama
+- **Indikator Kecepatan AI Lokal & Tombol Cek (`!`) di Floating Progress**: Menampilkan kecepatan token per detik (`tok/s`), latensi respons, nama model aktif, dan status kelayakan model (*Sangat Cepat / Bagus / Sedang / Lambat*) melalui ikon `!` di sebelah kanan kartu progress mengambang.
 - **Presisi Karaoke & Pembagian Caption VO**: Penyelarasan waktu kata menggunakan output token penuh Whisper (`-ojf`) + `-dtw`, analisis envelope suara `speech16k.wav`, pemotongan baris mengikuti tanda baca kalimat/koma & jeda napas VO (`>= 0.20s`), serta sinkronisasi jam audio preview dan export ASS.
 - **Auto Gambar Berbasis Evaluasi AI Lokal**: AI lokal kini menilai seluruh hasil transkrip Whisper untuk memilih momen yang layak diberi gambar konteks/referensi, ditambah verifikasi relevansi kandidat agar gambar yang melenceng tidak dipaksakan masuk timeline.
 - **Export Video Manual + Caption Tanpa Master Audio & Drag ke Timeline**: Video yang diimpor lalu diseret atau ditambahkan manual ke timeline dengan Auto Caption kini bisa langsung diekspor dengan suara asli tetap aktif tanpa memerlukan Master Audio terpisah.

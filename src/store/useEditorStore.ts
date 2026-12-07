@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type {
   AiProviderMode,
+  AiSpeedTelemetryEvent,
   AppUpdateInfo,
   AppUpdateProgressEvent,
   AspectRatioMode,
@@ -228,6 +229,8 @@ interface EditorState {
   isGeneratingCut: boolean;
   isRunningFullAutoEdit: boolean;
   autoCutProgress: AutoCutProgressEvent | null;
+  aiSpeedTelemetry: AiSpeedTelemetryEvent | null;
+  aiTelemetryHistory: AiSpeedTelemetryEvent[];
   notifications: AppNotification[];
   autosaveDraftAvailable: string | null;
 
@@ -354,6 +357,7 @@ interface EditorState {
   setPullProgress: (evt: ModelPullProgressEvent) => void;
   setAutoCutProgress: (evt: AutoCutProgressEvent) => void;
   setExportProgress: (evt: ExportProgressEvent) => void;
+  pushAiSpeedTelemetry: (evt: AiSpeedTelemetryEvent) => void;
 
   refreshEnvironment: () => Promise<void>;
   changeStorageDirectory: (path: string) => Promise<void>;
@@ -1004,6 +1008,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   isGeneratingCut: false,
   isRunningFullAutoEdit: false,
   autoCutProgress: null,
+  aiSpeedTelemetry: null,
+  aiTelemetryHistory: [],
   notifications: [],
   autosaveDraftAvailable: null,
 
@@ -1546,6 +1552,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       };
     }),
   setExportProgress: (evt) => set({ exportProgress: evt }),
+  pushAiSpeedTelemetry: (evt) =>
+    set((state) => ({
+      aiSpeedTelemetry: evt,
+      aiTelemetryHistory: [evt, ...state.aiTelemetryHistory].slice(0, 6),
+    })),
 
   refreshEnvironment: async () => {
     set({ checkingEnv: true, setupError: null });

@@ -351,6 +351,18 @@ export interface VisualSfxProgressEvent {
   error: string | null;
 }
 
+export interface AiSpeedTelemetryEvent {
+  task: string;
+  stage: string;
+  model: string;
+  provider: string;
+  tokensPerSec?: number | null;
+  latencyMs: number;
+  evalTokens?: number | null;
+  speedTier: string;
+  qualityHint: string;
+}
+
 export interface GenerateVisualSfxResponse {
   visualCues: VisualOverlayCue[];
   sfxClips: AudioTimelineClip[];

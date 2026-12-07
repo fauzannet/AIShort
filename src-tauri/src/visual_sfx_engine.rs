@@ -5,8 +5,9 @@ use crate::env_manager::{
 };
 use crate::ollama_manager::{
     build_openai_http_client, call_openai_chat_completion, call_openai_chat_completion_with_schema,
-    encode_image_data_url, is_openai_provider, list_installed_models, normalize_openai_base_url,
-    unload_model, OpenAiProviderConfig,
+    emit_ai_speed_telemetry, emit_ai_telemetry_from_ollama_value, encode_image_data_url,
+    is_openai_provider, list_installed_models, normalize_openai_base_url, unload_model,
+    OpenAiProviderConfig,
 };
 use crate::subtitle_engine::SubtitleCue;
 use crate::video_engine::extract_audio_waveform_and_beats;
@@ -18,7 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
@@ -871,6 +872,7 @@ async fn extract_keywords_with_ollama(
     max_tl_end: f64,
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
+    telemetry_app: Option<&AppHandle>,
 ) -> Option<ExtractionPlanResult> {
     let (transcript_block, cue_sentences) = build_sentence_context_blocks(cues);
     if transcript_block.is_empty() {
@@ -953,6 +955,7 @@ async fn extract_keywords_with_ollama(
                 }
             }
         });
+        let call_started = Instant::now();
         if let Ok(content) = call_openai_chat_completion_with_schema(
             client,
             cfg,
@@ -968,6 +971,10 @@ async fn extract_keywords_with_ollama(
         )
         .await
         {
+            if let Some(app_h) = telemetry_app {
+                let wall_ms = (call_started.elapsed().as_millis() as u64).max(1);
+                emit_ai_speed_telemetry(app_h, "visual", "Evaluasi Transkrip", model_name, "API Eksternal", None, wall_ms, None, None);
+            }
             if let Some(v) = extract_json_object_or_array(&content) {
                 parsed_opt = Some(v);
             }
@@ -1003,6 +1010,7 @@ async fn extract_keywords_with_ollama(
                     obj.insert("format".to_string(), json!("json"));
                 }
             }
+            let call_started = Instant::now();
             let req_fut = client
                 .post(format!("{OLLAMA_BASE_URL}/api/chat"))
                 .json(&body)
@@ -1033,6 +1041,16 @@ async fn extract_keywords_with_ollama(
             let Ok(payload) = json_res else {
                 continue;
             };
+            if let Some(app_h) = telemetry_app {
+                emit_ai_telemetry_from_ollama_value(
+                    app_h,
+                    "visual",
+                    "Evaluasi Transkrip",
+                    model_name,
+                    &payload,
+                    call_started.elapsed().as_millis() as u64,
+                );
+            }
             let content = payload
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -2224,6 +2242,7 @@ async fn rerank_grid_with_vision(
     category: &str,
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
+    telemetry_app: Option<&AppHandle>,
 ) -> Option<(usize, Vec<f64>, Vec<usize>, bool)> {
     let topic_hint = if topic.trim().is_empty() {
         String::new()
@@ -2294,6 +2313,7 @@ async fn rerank_grid_with_vision(
                 obj.insert("format".to_string(), json!("json"));
             }
         }
+        let call_started = Instant::now();
         let req_fut = client
             .post(format!("{OLLAMA_BASE_URL}/api/generate"))
             .json(&payload)
@@ -2319,6 +2339,16 @@ async fn rerank_grid_with_vision(
         } else {
             json_fut.await.ok()?
         };
+        if let Some(app_h) = telemetry_app {
+            emit_ai_telemetry_from_ollama_value(
+                app_h,
+                "visual",
+                "Vision Grid 2x2",
+                vision_model,
+                &payload_val,
+                call_started.elapsed().as_millis() as u64,
+            );
+        }
         payload_val
             .get("response")
             .and_then(|v| v.as_str())
@@ -2377,6 +2407,7 @@ async fn rerank_candidates_with_vision(
     category: &str,
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
+    telemetry_app: Option<&AppHandle>,
 ) -> (Vec<VisualCandidate>, f64, bool, bool) {
     if candidates.is_empty() {
         return (candidates, 0.0, false, false);
@@ -2398,6 +2429,7 @@ async fn rerank_candidates_with_vision(
                 category,
                 ai_config,
                 cancel,
+                telemetry_app,
             )
             .await;
             let _ = fs::remove_file(&grid_path);
@@ -2492,6 +2524,7 @@ async fn verify_candidates_with_text_ai(
     category: &str,
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
+    telemetry_app: Option<&AppHandle>,
 ) -> (Vec<VisualCandidate>, f64, bool, bool) {
     if candidates.is_empty() {
         return (candidates, 0.0, false, false);
@@ -2569,6 +2602,7 @@ async fn verify_candidates_with_text_ai(
                 obj.insert("think".to_string(), json!(false));
             }
         }
+        let call_started = Instant::now();
         let req_fut = client
             .post(format!("{OLLAMA_BASE_URL}/api/chat"))
             .json(&body)
@@ -2584,6 +2618,16 @@ async fn verify_candidates_with_text_ai(
         };
         if let Some(r) = resp.filter(|r| r.status().is_success()) {
             r.json::<Value>().await.ok().and_then(|v| {
+                if let Some(app_h) = telemetry_app {
+                    emit_ai_telemetry_from_ollama_value(
+                        app_h,
+                        "visual",
+                        "Verifikasi Kandidat",
+                        model_name,
+                        &v,
+                        call_started.elapsed().as_millis() as u64,
+                    );
+                }
                 let c = v.get("message").and_then(|m| m.get("content")).and_then(|s| s.as_str()).unwrap_or("");
                 if !c.trim().is_empty() {
                     Some(c.to_string())
@@ -2880,6 +2924,7 @@ pub async fn generate_visual_sfx_overlays(
             max_tl_end,
             request.ai_config.as_ref(),
             Some(&cancel_tok),
+            Some(&app),
         )
         .await;
         if cancel_tok.is_cancelled() {
@@ -3212,6 +3257,7 @@ pub async fn generate_visual_sfx_overlays(
                 &plan.category,
                 request.ai_config.as_ref(),
                 Some(&cancel_tok),
+                Some(&app),
             )
             .await;
             if cancel_tok.is_cancelled() {
@@ -3263,6 +3309,7 @@ pub async fn generate_visual_sfx_overlays(
                             &plan.category,
                             request.ai_config.as_ref(),
                             Some(&cancel_tok),
+                            Some(&app),
                         )
                         .await;
                         if cancel_tok.is_cancelled() {
@@ -3315,6 +3362,7 @@ pub async fn generate_visual_sfx_overlays(
                 &plan.category,
                 request.ai_config.as_ref(),
                 Some(&cancel_tok),
+                Some(&app),
             )
             .await;
             if cancel_tok.is_cancelled() {
@@ -3358,6 +3406,7 @@ pub async fn generate_visual_sfx_overlays(
                             &plan.category,
                             request.ai_config.as_ref(),
                             Some(&cancel_tok),
+                            Some(&app),
                         )
                         .await;
                         if fb_eval && (fb_score > best_score || (fb_rel && !best_rel)) {

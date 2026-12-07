@@ -2,7 +2,9 @@ use crate::env_manager::{
     create_cancel_token, create_std_command, create_tokio_command, get_ffmpeg_and_ffprobe,
     get_storage_root, kill_pid_tree, AppState, CancelToken,
 };
-use crate::ollama_manager::{proofread_subtitle_cues_with_ai, OpenAiProviderConfig};
+use crate::ollama_manager::{
+    emit_ai_speed_telemetry, proofread_subtitle_cues_with_ai, OpenAiProviderConfig,
+};
 use crate::video_engine::{AudioTimelineClip, TimelineClip};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -527,16 +529,18 @@ fn normalize_monotonic_words(words: &mut [SubtitleWord]) {
         }
         words[i].start = words[i].start.max(0.0);
         if i > 0 && words[i].start < words[i - 1].end {
-            let prev = &mut words[i - 1];
+            let prev_start = words[i - 1].start;
+            let prev_end = words[i - 1].end;
             let next_s = words[i].start;
-            let overlap = prev.end - next_s;
-            if overlap <= 0.14 && prev.end - prev.start >= 0.12 && words[i].end - next_s >= 0.12 {
-                let mid = round_ms((prev.end + next_s) * 0.5);
-                let clamped_mid = mid.max(prev.start + 0.06).min(words[i].end - 0.06);
-                prev.end = clamped_mid;
+            let next_e = words[i].end;
+            let overlap = prev_end - next_s;
+            if overlap <= 0.14 && prev_end - prev_start >= 0.12 && next_e - next_s >= 0.12 {
+                let mid = round_ms((prev_end + next_s) * 0.5);
+                let clamped_mid = mid.max(prev_start + 0.06).min(next_e - 0.06);
+                words[i - 1].end = clamped_mid;
                 words[i].start = clamped_mid;
             } else {
-                words[i].start = prev.end;
+                words[i].start = prev_end;
             }
         }
         if words[i].end < words[i].start + 0.06 {
@@ -1459,6 +1463,7 @@ pub async fn generate_auto_subtitles(
 
     let whisper_prompt = build_whisper_initial_prompt(&request.language, request.director_rules.as_deref());
     let mut device_used = if use_vulkan { "GPU Vulkan" } else { "CPU" };
+    let whisper_started = Instant::now();
     let mut res = run_whisper_cli(
         &app,
         &whisper_cli,
@@ -1563,6 +1568,19 @@ pub async fn generate_auto_subtitles(
     let raw_json = tokio::fs::read_to_string(&json_path)
         .await
         .map_err(|_| "Hasil transkripsi Whisper tidak ditemukan.".to_string())?;
+    let whisper_wall_ms = (whisper_started.elapsed().as_millis() as u64).max(1);
+    let rt_factor = ((dur / (whisper_wall_ms as f64 / 1000.0)) * 10.0).round() / 10.0;
+    emit_ai_speed_telemetry(
+        &app,
+        "subtitle",
+        "Whisper STT",
+        &model_id,
+        device_used,
+        None,
+        whisper_wall_ms,
+        None,
+        Some(rt_factor),
+    );
     let rms_10ms = read_wav_rms_10ms(&wav_path);
     let _ = fs::remove_dir_all(&work_dir);
 
@@ -1670,6 +1688,7 @@ pub async fn generate_auto_subtitles(
                 request.director_rules.as_deref().unwrap_or(""),
                 request.ai_config.as_ref(),
                 Some(&cancel_tok),
+                Some(&app),
             )
             .await;
             for (idx, fixed_text) in fixed_map {

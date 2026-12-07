@@ -1988,6 +1988,7 @@ pub async fn auto_generate_cut(
                     false,
                     cfg_c.as_ref(),
                     Some(&cancel_c),
+                    Some(&app_c),
                 )
                 .await;
 
@@ -2006,6 +2007,7 @@ pub async fn auto_generate_cut(
                         false,
                         cfg_c.as_ref(),
                         Some(&cancel_c),
+                        Some(&app_c),
                     )
                     .await;
                 }
@@ -2225,6 +2227,7 @@ pub async fn auto_generate_cut(
         true,
         request.ai_config.as_ref(),
         Some(&cancel_tok),
+        Some(&app),
     )
     .await?;
 
