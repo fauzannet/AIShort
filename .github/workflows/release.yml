@@ -72,22 +72,35 @@ jobs:
           $ErrorActionPreference = "Stop"
           $destDir = Join-Path $PWD "src-tauri\whisper-runtime"
           New-Item -ItemType Directory -Path $destDir -Force | Out-Null
-          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10" -Headers @{ "User-Agent" = "AIShort-CI" }
           $assetUrl = $null
-          foreach ($rel in $releases) {
-            $match = $rel.assets | Where-Object { $_.name -eq "whisper-bin-x64.zip" } | Select-Object -First 1
-            if ($match) {
-              $assetUrl = $match.browser_download_url
-              break
+          try {
+            $headers = @{
+              "User-Agent" = "AIShort-CI"
+              "Authorization" = "Bearer ${{ secrets.GITHUB_TOKEN }}"
             }
+            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10" -Headers $headers
+            foreach ($rel in $releases) {
+              $match = $rel.assets | Where-Object { $_.name -eq "whisper-bin-x64.zip" } | Select-Object -First 1
+              if ($match) {
+                $assetUrl = $match.browser_download_url
+                break
+              }
+            }
+          } catch {
+            Write-Host "GitHub API lookup warning: $($_.Exception.Message)"
           }
           if (-not $assetUrl) {
-            throw "Failed to locate whisper-bin-x64.zip in ggml-org/whisper.cpp releases"
+            $assetUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/whisper-bin-x64.zip"
           }
           $zipPath = Join-Path $env:RUNNER_TEMP "whisper-bin-x64.zip"
           $extDir = Join-Path $env:RUNNER_TEMP "whisper-extracted"
           if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force }
-          Invoke-WebRequest -Uri $assetUrl -OutFile $zipPath
+          try {
+            Invoke-WebRequest -Uri $assetUrl -OutFile $zipPath
+          } catch {
+            $fallbackUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/whisper-bin-x64.zip"
+            Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath
+          }
           Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
           Get-ChildItem -Path $extDir -Recurse -File | Where-Object { $_.Extension -in @(".exe", ".dll") } | ForEach-Object {
             Copy-Item $_.FullName -Destination (Join-Path $destDir $_.Name) -Force
