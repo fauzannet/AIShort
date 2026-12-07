@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertCircle,
@@ -41,6 +41,7 @@ import type {
   ModelPullProgressEvent,
   SetupProgressEvent,
   SubtitleProgressEvent,
+  VideoProxyReadyEvent,
   VisualSfxProgressEvent,
 } from "./types/editor";
 import { TopHeaderBar } from "./components/TopHeaderBar";
@@ -48,11 +49,32 @@ import { LeftMediaPanel } from "./components/LeftMediaPanel";
 import { CenterPreviewPlayer } from "./components/CenterPreviewPlayer";
 import { RightDetailsPanel } from "./components/RightDetailsPanel";
 import { BottomMagneticTimeline } from "./components/BottomMagneticTimeline";
-import { SetupWizardModal } from "./components/SetupWizardModal";
-import { ModelManagerModal } from "./components/ModelManagerModal";
-import { ExportProgressModal } from "./components/ExportProgressModal";
-import { ReplaceClipModal } from "./components/ReplaceClipModal";
-import { UpdateModal } from "./components/UpdateModal";
+
+const SetupWizardModal = lazy(() =>
+  import("./components/SetupWizardModal").then((m) => ({
+    default: m.SetupWizardModal,
+  }))
+);
+const ModelManagerModal = lazy(() =>
+  import("./components/ModelManagerModal").then((m) => ({
+    default: m.ModelManagerModal,
+  }))
+);
+const ExportProgressModal = lazy(() =>
+  import("./components/ExportProgressModal").then((m) => ({
+    default: m.ExportProgressModal,
+  }))
+);
+const ReplaceClipModal = lazy(() =>
+  import("./components/ReplaceClipModal").then((m) => ({
+    default: m.ReplaceClipModal,
+  }))
+);
+const UpdateModal = lazy(() =>
+  import("./components/UpdateModal").then((m) => ({
+    default: m.UpdateModal,
+  }))
+);
 
 export function App() {
   const {
@@ -65,6 +87,7 @@ export function App() {
     setVisualSfxProgress,
     setUpdateProgress,
     pushAiSpeedTelemetry,
+    setVideoProxyPath,
     checkForUpdates,
     undoTimeline,
     redoTimeline,
@@ -109,6 +132,7 @@ export function App() {
       setVisualSfxProgress: s.setVisualSfxProgress,
       setUpdateProgress: s.setUpdateProgress,
       pushAiSpeedTelemetry: s.pushAiSpeedTelemetry,
+      setVideoProxyPath: s.setVideoProxyPath,
       checkForUpdates: s.checkForUpdates,
       undoTimeline: s.undoTimeline,
       redoTimeline: s.redoTimeline,
@@ -245,6 +269,12 @@ export function App() {
         pushAiSpeedTelemetry(e.payload);
       }
     );
+    const unlistenProxy = listen<VideoProxyReadyEvent>(
+      "video-proxy-ready",
+      (e) => {
+        setVideoProxyPath(e.payload.videoId, e.payload.proxyPath);
+      }
+    );
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -377,6 +407,7 @@ export function App() {
       void unlistenVisualSfx.then((fn) => fn());
       void unlistenUpdate.then((fn) => fn());
       void unlistenTelemetry.then((fn) => fn());
+      void unlistenProxy.then((fn) => fn());
     };
   }, [
     refreshEnvironment,
@@ -390,6 +421,7 @@ export function App() {
     setVisualSfxProgress,
     setUpdateProgress,
     pushAiSpeedTelemetry,
+    setVideoProxyPath,
     undoTimeline,
     redoTimeline,
     splitClipAtPlayhead,
@@ -489,7 +521,7 @@ export function App() {
           if (tier.includes("Cepat") || tier.includes("Bagus")) {
             return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
           }
-          if (tier.includes("Menyiapkan") || tier.includes("Memuat")) {
+          if (tier.includes("Menyiapkan") || tier.includes("Memuat") || tier.includes("Membaca")) {
             return "border-sky-500/40 bg-sky-500/15 text-sky-300";
           }
           if (tier.includes("Sedang")) {
@@ -499,7 +531,9 @@ export function App() {
         };
         const inspectorBtnTone = !relevantTelemetry
           ? "border-amber-400/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
-          : relevantTelemetry.speedTier.includes("Menyiapkan") || relevantTelemetry.speedTier.includes("Memuat")
+          : relevantTelemetry.speedTier.includes("Menyiapkan") ||
+              relevantTelemetry.speedTier.includes("Memuat") ||
+              relevantTelemetry.speedTier.includes("Membaca")
             ? "border-sky-400/45 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25"
             : relevantTelemetry.speedTier.includes("Lambat")
               ? "border-rose-400/50 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
@@ -774,11 +808,13 @@ export function App() {
         </div>
       )}
 
-      <SetupWizardModal />
-      <ModelManagerModal />
-      <ExportProgressModal />
-      <ReplaceClipModal />
-      <UpdateModal />
+      <Suspense fallback={null}>
+        <SetupWizardModal />
+        <ModelManagerModal />
+        <ExportProgressModal />
+        <ReplaceClipModal />
+        <UpdateModal />
+      </Suspense>
     </div>
   );
 }

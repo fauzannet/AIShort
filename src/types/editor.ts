@@ -138,8 +138,14 @@ export interface RawVideoAsset {
   height: number;
   fps: number;
   thumbnailPath: string;
+  proxyPath?: string | null;
   aiStatus: "idle" | "analyzing" | "analyzed" | "error";
   sceneCount: number;
+}
+
+export interface VideoProxyReadyEvent {
+  videoId: string;
+  proxyPath: string;
 }
 
 export interface MasterAudioAsset {
@@ -362,6 +368,17 @@ export interface VisualSfxProgressEvent {
 export interface AiSpeedTelemetryEvent {
   task: string;
   stage: string;
+  model: string;
+  provider: string;
+  tokensPerSec?: number | null;
+  latencyMs: number;
+  evalTokens?: number | null;
+  realtimeFactor?: number | null;
+  speedTier: string;
+  qualityHint: string;
+}
+
+export interface ModelBenchmarkResult {
   model: string;
   provider: string;
   tokensPerSec?: number | null;

@@ -9,6 +9,7 @@ import type {
   GenerateSubtitlesResponse,
   GenerateVisualSfxResponse,
   MasterAudioAsset,
+  ModelBenchmarkResult,
   ModelsInventoryResponse,
   OpenAiModelInfo,
   OpenAiProviderConfig,
@@ -292,5 +293,21 @@ export async function downloadAndInstallUpdate(
   return invoke<void>("download_and_install_update", {
     downloadUrl,
     fileName,
+  });
+}
+
+export async function benchmarkOllamaModel(
+  modelName: string
+): Promise<ModelBenchmarkResult> {
+  return invoke<ModelBenchmarkResult>("benchmark_ollama_model", { modelName });
+}
+
+export async function benchmarkWhisperModel(
+  modelId: string,
+  computeDevice?: WhisperComputeDevice
+): Promise<ModelBenchmarkResult> {
+  return invoke<ModelBenchmarkResult>("benchmark_whisper_model", {
+    modelId,
+    computeDevice,
   });
 }

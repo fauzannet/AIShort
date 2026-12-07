@@ -25,10 +25,22 @@ const SAFE_ZONE_CONFIG: Record<
 import type {
   AspectRatioMode,
   ColorPreset,
+  RawVideoAsset,
   TextOverlayClip,
   TimelineClip,
   VisualOverlayCue,
 } from "../types/editor";
+
+function resolvePreviewMediaPath(
+  videoId: string,
+  fallbackPath: string,
+  rawVideos: RawVideoAsset[]
+): string {
+  const found = rawVideos.find(
+    (v) => v.id === videoId || v.path === fallbackPath
+  );
+  return found?.proxyPath || fallbackPath;
+}
 
 function getClipCssStyle(
   clip: TimelineClip | null,
@@ -242,7 +254,7 @@ export const CenterPreviewPlayer: React.FC = () => {
 
   const rawVideoSrc = useMemo(() => {
     if (previewMode === "raw" && activeRawVideo) {
-      return convertFileSrc(activeRawVideo.path);
+      return convertFileSrc(activeRawVideo.proxyPath || activeRawVideo.path);
     }
     return "";
   }, [previewMode, activeRawVideo]);
@@ -470,9 +482,14 @@ export const CenterPreviewPlayer: React.FC = () => {
         setActiveSlot(otherSlot);
       } else {
         const targetEl = currentSlot === "A" ? vidA : vidB;
-        const srcUrl = convertFileSrc(activeClip.sourcePath);
-        if (targetEl.getAttribute("data-src") !== activeClip.sourcePath) {
-          targetEl.setAttribute("data-src", activeClip.sourcePath);
+        const previewPath = resolvePreviewMediaPath(
+          activeClip.videoId,
+          activeClip.sourcePath,
+          rawVideos
+        );
+        const srcUrl = convertFileSrc(previewPath);
+        if (targetEl.getAttribute("data-src") !== previewPath) {
+          targetEl.setAttribute("data-src", previewPath);
           targetEl.src = srcUrl;
           targetEl.load();
         }
@@ -515,9 +532,14 @@ export const CenterPreviewPlayer: React.FC = () => {
     }
 
     if (nextClip && slotClipIdRef.current[standbySlot] !== nextClip.id) {
-      const nextSrc = convertFileSrc(nextClip.sourcePath);
-      if (standbyEl.getAttribute("data-src") !== nextClip.sourcePath) {
-        standbyEl.setAttribute("data-src", nextClip.sourcePath);
+      const nextPreviewPath = resolvePreviewMediaPath(
+        nextClip.videoId,
+        nextClip.sourcePath,
+        rawVideos
+      );
+      const nextSrc = convertFileSrc(nextPreviewPath);
+      if (standbyEl.getAttribute("data-src") !== nextPreviewPath) {
+        standbyEl.setAttribute("data-src", nextPreviewPath);
         standbyEl.src = nextSrc;
         standbyEl.load();
       }
@@ -537,7 +559,7 @@ export const CenterPreviewPlayer: React.FC = () => {
         standbyEl.currentTime = nextClip.sourceStart;
       }
     }
-  }, [activeClip, nextClip, currentTime, previewMode, isPlaying, activeSlot]);
+  }, [activeClip, nextClip, currentTime, previewMode, isPlaying, activeSlot, rawVideos]);
 
   useEffect(() => {
     const vidA = videoARef.current;

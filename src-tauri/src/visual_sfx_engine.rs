@@ -6,7 +6,7 @@ use crate::ollama_manager::{
     build_openai_http_client, call_openai_chat_completion, call_openai_chat_completion_with_schema,
     emit_ai_speed_telemetry, encode_image_data_url, is_openai_provider, list_installed_models,
     normalize_openai_base_url, prepare_gpu_vram_for_model, run_ollama_chat_streaming_with_metrics,
-    stream_ollama_endpoint, unload_model, OpenAiProviderConfig,
+    stream_ollama_endpoint, unload_model, OpenAiProviderConfig, UNIFIED_OLLAMA_NUM_CTX,
 };
 use crate::subtitle_engine::SubtitleCue;
 use crate::video_engine::extract_audio_waveform_and_beats;
@@ -977,7 +977,7 @@ async fn extract_keywords_with_ollama(
         }
     } else {
         let is_thinking = is_thinking_model_name(model_name);
-        let ctx_size = if cues.len() > 45 { 6144 } else { 4096 };
+        let ctx_size = if cues.len() > 75 { 4608 } else { UNIFIED_OLLAMA_NUM_CTX };
 
         for use_json_format in [true, false] {
             if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
@@ -989,7 +989,7 @@ async fn extract_keywords_with_ollama(
                     { "role": "user", "content": prompt }
                 ],
                 "stream": true,
-                "keep_alive": "3m",
+                "keep_alive": "5m",
                 "options": {
                     "temperature": 0.15,
                     "num_ctx": ctx_size,
@@ -2101,10 +2101,10 @@ async fn score_candidate_with_vision(
             "prompt": prompt,
             "images": [encoded],
             "stream": true,
-            "keep_alive": "3m",
+            "keep_alive": "5m",
             "options": {
                 "temperature": 0.1,
-                "num_ctx": 512,
+                "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
                 "num_predict": if is_thinking { 220 } else { 90 }
             }
         });
@@ -2271,10 +2271,10 @@ async fn rerank_grid_with_vision(
             "prompt": prompt,
             "images": [encoded],
             "stream": true,
-            "keep_alive": "3m",
+            "keep_alive": "5m",
             "options": {
                 "temperature": 0.1,
-                "num_ctx": 768,
+                "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
                 "num_predict": if is_thinking { 260 } else { 140 }
             }
         });
@@ -2557,10 +2557,10 @@ async fn verify_candidates_with_text_ai(
             ],
             "format": "json",
             "stream": true,
-            "keep_alive": "3m",
+            "keep_alive": "5m",
             "options": {
                 "temperature": 0.1,
-                "num_ctx": 1536,
+                "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
                 "num_predict": if is_thinking { 320 } else { 180 }
             }
         });
@@ -3506,9 +3506,6 @@ pub async fn generate_visual_sfx_overlays(
     }
 
     if let Some(ref vm) = chosen_vision_model {
-        if !use_openai {
-            unload_model(&client, vm).await;
-        }
         if vision_verified_any {
             model_used_label = format!("{model_used_label} + Vision: {vm}");
         }

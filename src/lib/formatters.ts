@@ -96,10 +96,13 @@ export function resolveWhisperEffectiveDeviceLabel(
 }
 
 export function formatTelemetrySpeedSummary(evt: AiSpeedTelemetryEvent): string {
-  const isLoading =
-    evt.tokensPerSec == null && evt.realtimeFactor == null && evt.evalTokens === 0;
-  if (isLoading) {
-    return `Memuat • ${(evt.latencyMs / 1000).toFixed(1)}s`;
+  const isTransientWait =
+    evt.tokensPerSec == null &&
+    evt.realtimeFactor == null &&
+    (evt.evalTokens ?? 0) === 0;
+  if (isTransientWait) {
+    const label = evt.speedTier.includes("Membaca") ? "Membaca Input" : "Memuat";
+    return `${label} • ${(evt.latencyMs / 1000).toFixed(1)}s`;
   }
   const parts: string[] = [];
   if (evt.realtimeFactor != null) {

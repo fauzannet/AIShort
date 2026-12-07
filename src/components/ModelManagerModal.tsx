@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  Gauge,
   Globe,
   HardDrive,
   KeyRound,
@@ -28,7 +29,8 @@ import {
   formatDownloadSpeed,
   resolveWhisperEffectiveDeviceLabel,
 } from "../lib/formatters";
-import type { WhisperComputeDevice } from "../types/editor";
+import { benchmarkOllamaModel, benchmarkWhisperModel } from "../lib/tauriApi";
+import type { ModelBenchmarkResult, WhisperComputeDevice } from "../types/editor";
 
 const WHISPER_META: Record<
   string,
@@ -44,20 +46,45 @@ const WHISPER_META: Record<
     badge: "Cepat • Hemat Memori",
     desc: "Cocok untuk narasi jernih berbahasa Inggris maupun Indonesia berdurasi pendek.",
   },
+  "small-q8_0": {
+    role: "Q8_0",
+    badge: "Hemat VRAM • Sangat Cepat",
+    desc: "Versi kuantisasi 8-bit Small (~264 MB) yang ringan di GPU 4 GB VRAM maupun CPU.",
+  },
   small: {
     role: "Seimbang",
     badge: "Direkomendasikan Harian",
     desc: "Keseimbangan ideal antara kecepatan transkripsi GPU/CPU dan ketepatan kata harian.",
+  },
+  "medium-q5_0": {
+    role: "Q5_0",
+    badge: "4 GB VRAM • Presisi Tinggi",
+    desc: "Versi kuantisasi 5-bit Medium (~539 MB): jauh lebih ringan dari Float16 namun tetap akurat.",
   },
   medium: {
     role: "Studio",
     badge: "Akurasi Tinggi (ID / EN)",
     desc: "Presisi tinggi format Float16 untuk Bahasa Indonesia, campuran, dan pengucapan cepat.",
   },
+  "large-v3-turbo-q5_0": {
+    role: "Q5_0 • 4GB",
+    badge: "Optimal untuk GTX 1650 / 4 GB VRAM",
+    desc: "Arsitektur Large v3 Turbo terkompresi Q5_0 (~574 MB): muat penuh di VRAM 4 GB dengan kecepatan CUDA maksimal.",
+  },
+  "large-v3-turbo-q8_0": {
+    role: "Q8_0",
+    badge: "Turbo • Hampir Tanpa Loss",
+    desc: "Large v3 Turbo Q8_0 (~874 MB): alternatif cepat untuk GPU 4–6 GB VRAM dengan detail kata sangat tinggi.",
+  },
   "large-v3-turbo": {
     role: "Turbo",
     badge: "Terbaru • Cepat & Akurat",
     desc: "Arsitektur Whisper Large v3 Turbo Float16 dengan akurasi tinggi dan kecepatan optimal.",
+  },
+  "large-v3-q5_0": {
+    role: "Q5_0",
+    badge: "Kelas Studio Ringan (~1 GB)",
+    desc: "Model terbesar Whisper v3 dalam format Q5_0 (~1.08 GB) untuk audio ramai tanpa membebani VRAM sebesar Float16.",
   },
   "large-v3": {
     role: "Ultra",
@@ -179,6 +206,66 @@ export const ModelManagerModal: React.FC = () => {
   const [showApiKey, setShowApiKey] = useState(false);
   const [showStockKeys, setShowStockKeys] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
+  const [benchLoading, setBenchLoading] = useState<Record<string, boolean>>({});
+  const [benchResults, setBenchResults] = useState<Record<string, ModelBenchmarkResult>>({});
+  const [benchErrors, setBenchErrors] = useState<Record<string, string>>({});
+
+  const runModelBenchmark = async (kind: "ollama" | "whisper", modelKey: string) => {
+    const stateKey = `${kind}:${modelKey}`;
+    setBenchLoading((prev) => ({ ...prev, [stateKey]: true }));
+    setBenchErrors((prev) => {
+      const next = { ...prev };
+      delete next[stateKey];
+      return next;
+    });
+    try {
+      const res =
+        kind === "ollama"
+          ? await benchmarkOllamaModel(modelKey)
+          : await benchmarkWhisperModel(modelKey, subtitleDevice);
+      setBenchResults((prev) => ({ ...prev, [stateKey]: res }));
+    } catch (err) {
+      setBenchErrors((prev) => ({ ...prev, [stateKey]: String(err) }));
+    } finally {
+      setBenchLoading((prev) => ({ ...prev, [stateKey]: false }));
+    }
+  };
+
+  const renderBenchmarkBadge = (kind: "ollama" | "whisper", modelKey: string) => {
+    const stateKey = `${kind}:${modelKey}`;
+    const res = benchResults[stateKey];
+    const err = benchErrors[stateKey];
+    if (err) {
+      return (
+        <div className="mt-1.5 rounded border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300">
+          {err}
+        </div>
+      );
+    }
+    if (!res) return null;
+    const speedMetric =
+      res.tokensPerSec != null
+        ? `${res.tokensPerSec.toFixed(1)} tok/s`
+        : res.realtimeFactor != null
+          ? `${res.realtimeFactor.toFixed(1)}x speed`
+          : `${(res.latencyMs / 1000).toFixed(2)}s`;
+    const toneClass = res.speedTier.includes("Lambat")
+      ? "border-rose-500/35 bg-rose-500/10 text-rose-300"
+      : res.speedTier.includes("Sedang")
+        ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
+        : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300";
+    return (
+      <div className={`mt-1.5 rounded border px-2 py-1 text-[10px] leading-snug ${toneClass}`}>
+        <div className="flex items-center justify-between gap-2 font-mono font-semibold">
+          <span>
+            {speedMetric} • {(res.latencyMs / 1000).toFixed(2)}s ({res.provider})
+          </span>
+          <span>{res.speedTier}</span>
+        </div>
+        <div className="opacity-90 mt-0.5">{res.qualityHint}</div>
+      </div>
+    );
+  };
 
   useEffect(() => {
     if (modelManagerOpen) {
@@ -255,9 +342,14 @@ export const ModelManagerModal: React.FC = () => {
       : [
           { id: "tiny", label: "Tiny Float16", sizeLabel: "~75 MB", installed: false },
           { id: "base", label: "Base Float16", sizeLabel: "~142 MB", installed: false },
+          { id: "small-q8_0", label: "Small Q8_0", sizeLabel: "~264 MB", installed: false },
           { id: "small", label: "Small Float16", sizeLabel: "~466 MB", installed: false },
+          { id: "medium-q5_0", label: "Medium Q5_0", sizeLabel: "~539 MB", installed: false },
           { id: "medium", label: "Medium Float16", sizeLabel: "~1.46 GB", installed: false },
+          { id: "large-v3-turbo-q5_0", label: "Large v3 Turbo Q5_0", sizeLabel: "~574 MB", installed: false },
+          { id: "large-v3-turbo-q8_0", label: "Large v3 Turbo Q8_0", sizeLabel: "~874 MB", installed: false },
           { id: "large-v3-turbo", label: "Large v3 Turbo Float16", sizeLabel: "~1.55 GB", installed: false },
+          { id: "large-v3-q5_0", label: "Large v3 Q5_0", sizeLabel: "~1.08 GB", installed: false },
           { id: "large-v3", label: "Large v3 Float16", sizeLabel: "~2.95 GB", installed: false },
         ];
   const whisperReadyCount = whisperCatalog.filter((m) => m.installed).length;
@@ -731,37 +823,55 @@ export const ModelManagerModal: React.FC = () => {
                   </div>
                 ) : (
                   <div className="divide-y divide-[#24242a] rounded-lg border border-[#2c2c32] bg-[#141416]">
-                    {installedModels.map((m) => (
-                      <div
-                        key={m.name}
-                        className="flex items-center justify-between px-4 py-3 text-xs"
-                      >
-                        <div className="flex items-center gap-3">
-                          <span className="font-semibold text-zinc-100">{m.name}</span>
-                          <span className="rounded bg-[#242429] px-2 py-0.5 text-[11px] text-zinc-400">
-                            {m.sizeLabel}
-                          </span>
-                          {m.isVision && (
-                            <span className="rounded bg-[#5a9ca8]/15 px-2 py-0.5 text-[10px] font-medium text-[#74a8b3]">
-                              Vision
-                            </span>
-                          )}
-                          {m.isDirector && (
-                            <span className="rounded bg-zinc-700/50 px-2 py-0.5 text-[10px] font-medium text-zinc-200">
-                              Director
-                            </span>
-                          )}
-                        </div>
+                    {installedModels.map((m) => {
+                      const isBenchLoading = Boolean(benchLoading[`ollama:${m.name}`]);
+                      return (
+                        <div key={m.name} className="px-4 py-3 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span className="font-semibold text-zinc-100 truncate">{m.name}</span>
+                              <span className="rounded bg-[#242429] px-2 py-0.5 text-[11px] text-zinc-400 shrink-0">
+                                {m.sizeLabel}
+                              </span>
+                              {m.isVision && (
+                                <span className="rounded bg-[#5a9ca8]/15 px-2 py-0.5 text-[10px] font-medium text-[#74a8b3] shrink-0">
+                                  Vision
+                                </span>
+                              )}
+                              {m.isDirector && (
+                                <span className="rounded bg-zinc-700/50 px-2 py-0.5 text-[10px] font-medium text-zinc-200 shrink-0">
+                                  Director
+                                </span>
+                              )}
+                            </div>
 
-                        <button
-                          onClick={() => void removeModel(m.name)}
-                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 transition"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          Hapus
-                        </button>
-                      </div>
-                    ))}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void runModelBenchmark("ollama", m.name)}
+                                disabled={!ollamaOnline || isBenchLoading}
+                                className="inline-flex items-center gap-1 rounded-md border border-[#74a8b3]/40 bg-[#1a2226] px-2.5 py-1 text-[11px] font-medium text-[#74a8b3] hover:bg-[#5a9ca8]/15 disabled:opacity-40 transition"
+                              >
+                                {isBenchLoading ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Gauge className="h-3 w-3" />
+                                )}
+                                {isBenchLoading ? "Menguji..." : "Uji Benchmark Cepat"}
+                              </button>
+                              <button
+                                onClick={() => void removeModel(m.name)}
+                                className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 transition"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                Hapus
+                              </button>
+                            </div>
+                          </div>
+                          {renderBenchmarkBadge("ollama", m.name)}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1213,7 +1323,7 @@ export const ModelManagerModal: React.FC = () => {
 
               <div className="space-y-3">
                 <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Katalog Model Whisper (Float16)
+                  Katalog Model Whisper (Float16 &amp; Kuantisasi Q5_0 / Q8_0)
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {whisperCatalog.map((wm) => {
@@ -1289,68 +1399,84 @@ export const ModelManagerModal: React.FC = () => {
                           </div>
                         )}
 
-                        <div className="flex items-center justify-between pt-2 border-t border-[#24242a] gap-2">
-                          {wm.installed ? (
-                            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
-                              <CheckCircle2 className="h-3.5 w-3.5" /> Terinstal
-                            </span>
-                          ) : isThisDownloading ? (
-                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-violet-300">
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                              Mengunduh{whisperSpeed ? ` (${whisperSpeed})` : "..."}
-                            </span>
-                          ) : (
-                            <span className="text-[11px] text-zinc-500">
-                              Format Float16 siap diunduh
-                            </span>
-                          )}
-
-                          <div className="flex items-center gap-1.5">
-                            {!wm.installed ? (
-                              isThisDownloading ? (
-                                <button
-                                  type="button"
-                                  onClick={() => void cancelDownloadWhisperModel()}
-                                  className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25 transition"
-                                >
-                                  <XCircle className="h-3.5 w-3.5" />
-                                  Cancel
-                                </button>
-                              ) : (
-                                <button
-                                  onClick={() => void runDownloadWhisperModel(wm.id)}
-                                  disabled={whisperBusy}
-                                  className="inline-flex items-center gap-1.5 rounded-md bg-violet-600/80 hover:bg-violet-500 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40 transition"
-                                >
-                                  <Download className="h-3.5 w-3.5" />
-                                  Download Float16
-                                </button>
-                              )
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between pt-2 border-t border-[#24242a] gap-2">
+                            {wm.installed ? (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
+                                <CheckCircle2 className="h-3.5 w-3.5" /> Terinstal
+                              </span>
+                            ) : isThisDownloading ? (
+                              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-violet-300">
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                                Mengunduh{whisperSpeed ? ` (${whisperSpeed})` : "..."}
+                              </span>
                             ) : (
-                              <>
-                                <button
-                                  onClick={() => {
-                                    setSubtitleModelId(wm.id);
-                                  }}
-                                  className={`inline-flex items-center gap-1 rounded-md border px-3 py-1.5 text-xs font-medium transition ${
-                                    isSelected
-                                      ? "border-violet-400/60 bg-violet-500/20 text-violet-200"
-                                      : "border-violet-500/40 bg-[#242429] text-violet-300 hover:bg-violet-500/15"
-                                  }`}
-                                >
-                                  {isSelected ? "Aktif" : "Pakai Model"}
-                                </button>
-                                <button
-                                  onClick={() => void runDeleteWhisperModel(wm.id)}
-                                  disabled={whisperBusy}
-                                  title="Hapus file model Float16 lokal"
-                                  className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40 transition"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </>
+                              <span className="text-[11px] text-zinc-500">
+                                Siap diunduh
+                              </span>
                             )}
+
+                            <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                              {!wm.installed ? (
+                                isThisDownloading ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void cancelDownloadWhisperModel()}
+                                    className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25 transition"
+                                  >
+                                    <XCircle className="h-3.5 w-3.5" />
+                                    Cancel
+                                  </button>
+                                ) : (
+                                  <button
+                                    onClick={() => void runDownloadWhisperModel(wm.id)}
+                                    disabled={whisperBusy}
+                                    className="inline-flex items-center gap-1.5 rounded-md bg-violet-600/80 hover:bg-violet-500 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40 transition"
+                                  >
+                                    <Download className="h-3.5 w-3.5" />
+                                    Download
+                                  </button>
+                                )
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void runModelBenchmark("whisper", wm.id)}
+                                    disabled={whisperBusy || Boolean(benchLoading[`whisper:${wm.id}`])}
+                                    className="inline-flex items-center gap-1 rounded-md border border-violet-400/40 bg-[#1e1b29] px-2.5 py-1.5 text-[11px] font-medium text-violet-200 hover:bg-violet-500/15 disabled:opacity-40 transition"
+                                  >
+                                    {benchLoading[`whisper:${wm.id}`] ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Gauge className="h-3 w-3" />
+                                    )}
+                                    {benchLoading[`whisper:${wm.id}`] ? "Menguji..." : "Uji Benchmark Cepat"}
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      setSubtitleModelId(wm.id);
+                                    }}
+                                    className={`inline-flex items-center gap-1 rounded-md border px-3 py-1.5 text-xs font-medium transition ${
+                                      isSelected
+                                        ? "border-violet-400/60 bg-violet-500/20 text-violet-200"
+                                        : "border-violet-500/40 bg-[#242429] text-violet-300 hover:bg-violet-500/15"
+                                    }`}
+                                  >
+                                    {isSelected ? "Aktif" : "Pakai Model"}
+                                  </button>
+                                  <button
+                                    onClick={() => void runDeleteWhisperModel(wm.id)}
+                                    disabled={whisperBusy}
+                                    title="Hapus file model Whisper lokal"
+                                    className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40 transition"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </div>
+                          {renderBenchmarkBadge("whisper", wm.id)}
                         </div>
                       </div>
                     );

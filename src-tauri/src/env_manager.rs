@@ -1301,13 +1301,15 @@ fn recommend_whisper_for_hardware(
     let rec_model = if cuda_supported {
         if vram >= 7.5 {
             "large-v3".to_string()
+        } else if vram >= 4.8 {
+            "large-v3-turbo-q8_0".to_string()
         } else if vram >= 3.5 || vram == 0.0 {
-            "large-v3-turbo".to_string()
+            "large-v3-turbo-q5_0".to_string()
         } else {
-            "small".to_string()
+            "small-q8_0".to_string()
         }
     } else if ram_gb >= 12.0 {
-        "small".to_string()
+        "small-q8_0".to_string()
     } else {
         "base".to_string()
     };
@@ -1753,6 +1755,20 @@ pub fn clear_cache(
                 let p = entry.path();
                 if !keep_set.contains(&p.to_string_lossy().to_lowercase()) {
                     let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
+    for sub in ["whisper", "proxies"] {
+        let sub_dir = cache_dir.join(sub);
+        if sub_dir.exists() {
+            if let Ok(entries) = fs::read_dir(&sub_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !keep_set.contains(&p.to_string_lossy().to_lowercase()) {
+                        let _ = fs::remove_file(&p);
+                    }
                 }
             }
         }

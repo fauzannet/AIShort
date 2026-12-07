@@ -11,8 +11,53 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+pub const UNIFIED_OLLAMA_NUM_CTX: u64 = 3072;
+
+static WARM_OLLAMA_MODEL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn warm_model_slot() -> &'static Mutex<Option<String>> {
+    WARM_OLLAMA_MODEL.get_or_init(|| Mutex::new(None))
+}
+
+fn is_ollama_model_warm(model: &str) -> bool {
+    let target = normalize_ollama_model_tag(model);
+    if target.is_empty() {
+        return false;
+    }
+    warm_model_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|w| w == target)
+        .unwrap_or(false)
+}
+
+fn set_ollama_model_warm(model: &str) {
+    let norm = normalize_ollama_model_tag(model);
+    if norm.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = warm_model_slot().lock() {
+        *g = Some(norm);
+    }
+}
+
+fn clear_ollama_model_warm(model: Option<&str>) {
+    if let Ok(mut g) = warm_model_slot().lock() {
+        match model {
+            Some(m) => {
+                let norm = normalize_ollama_model_tag(m);
+                if g.as_deref() == Some(norm.as_str()) {
+                    *g = None;
+                }
+            }
+            None => *g = None,
+        }
+    }
+}
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
@@ -118,7 +163,20 @@ pub struct AiSpeedTelemetryEvent {
     pub quality_hint: String,
 }
 
-fn classify_ai_speed(
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelBenchmarkResult {
+    pub model: String,
+    pub provider: String,
+    pub tokens_per_sec: Option<f64>,
+    pub latency_ms: u64,
+    pub eval_tokens: Option<u64>,
+    pub realtime_factor: Option<f64>,
+    pub speed_tier: String,
+    pub quality_hint: String,
+}
+
+pub fn classify_ai_speed(
     stage: &str,
     tokens_per_sec: Option<f64>,
     latency_ms: u64,
@@ -254,6 +312,48 @@ pub fn emit_ai_loading_telemetry(
         Some(0),
         None,
     );
+}
+
+pub fn emit_ai_input_eval_telemetry(
+    app: &AppHandle,
+    task: &str,
+    stage: &str,
+    model: &str,
+    provider: &str,
+    latency_ms: u64,
+) {
+    let secs = (latency_ms.max(1) as f64) / 1000.0;
+    let _ = app.emit(
+        "ai-speed-telemetry",
+        AiSpeedTelemetryEvent {
+            task: task.to_string(),
+            stage: stage.to_string(),
+            model: model.to_string(),
+            provider: provider.to_string(),
+            tokens_per_sec: None,
+            latency_ms: latency_ms.max(1),
+            eval_tokens: Some(0),
+            realtime_factor: None,
+            speed_tier: "Membaca Input".to_string(),
+            quality_hint: format!(
+                "Model {model} siap di VRAM — mengevaluasi gambar/prompt ({secs:.1}s)..."
+            ),
+        },
+    );
+}
+
+fn emit_ollama_wait_telemetry(
+    app: &AppHandle,
+    task: &str,
+    stage: &str,
+    model: &str,
+    latency_ms: u64,
+) {
+    if is_ollama_model_warm(model) {
+        emit_ai_input_eval_telemetry(app, task, stage, model, "Ollama Lokal", latency_ms);
+    } else {
+        emit_ai_loading_telemetry(app, task, stage, model, "Ollama Lokal", latency_ms);
+    }
 }
 
 pub fn emit_ai_telemetry_from_ollama_value(
@@ -939,6 +1039,72 @@ pub async fn pull_model(
 }
 
 #[tauri::command]
+pub async fn benchmark_ollama_model(model_name: String) -> Result<ModelBenchmarkResult, String> {
+    let trimmed = model_name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Nama model Ollama tidak valid.".to_string());
+    }
+    if !is_ollama_api_online().await {
+        return Err("Daemon Ollama sedang offline. Jalankan Environment Setup terlebih dahulu.".to_string());
+    }
+
+    prepare_gpu_vram_for_model(&trimmed).await;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let low = trimmed.to_lowercase();
+    let is_thinking = low.contains("deepseek-r1") || low.contains("qwen3");
+    let mut payload = serde_json::json!({
+        "model": trimmed,
+        "prompt": "Balas hanya satu kalimat singkat: uji kecepatan respons model AI lokal berjalan normal.",
+        "stream": true,
+        "keep_alive": "5m",
+        "options": {
+            "temperature": 0.1,
+            "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
+            "num_predict": 48
+        }
+    });
+    if is_thinking {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("think".to_string(), serde_json::json!(false));
+        }
+    }
+
+    let (_, metrics) = run_ollama_generate_streaming_with_metrics(
+        &client,
+        &payload,
+        &trimmed,
+        None,
+        None,
+    )
+    .await?;
+
+    let (speed_tier, quality_hint) = classify_ai_speed(
+        "Director AI",
+        metrics.tokens_per_sec,
+        metrics.latency_ms,
+        None,
+        metrics.eval_tokens,
+    );
+
+    Ok(ModelBenchmarkResult {
+        model: trimmed,
+        provider: "Ollama Lokal".to_string(),
+        tokens_per_sec: metrics.tokens_per_sec,
+        latency_ms: metrics.latency_ms,
+        eval_tokens: metrics.eval_tokens,
+        realtime_factor: None,
+        speed_tier,
+        quality_hint,
+    })
+}
+
+#[tauri::command]
 pub async fn delete_model(model_name: String) -> Result<(), String> {
     let trimmed = model_name.trim().to_string();
     if trimmed.is_empty() {
@@ -969,6 +1135,72 @@ pub async fn delete_model(model_name: String) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[tauri::command]
+pub async fn benchmark_ollama_model(model_name: String) -> Result<ModelBenchmarkResult, String> {
+    let trimmed = model_name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Nama model Ollama tidak valid.".to_string());
+    }
+    if !is_ollama_api_online().await {
+        return Err("Daemon Ollama sedang offline. Jalankan Environment Setup terlebih dahulu.".to_string());
+    }
+
+    prepare_gpu_vram_for_model(&trimmed).await;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let low = trimmed.to_lowercase();
+    let is_thinking = low.contains("deepseek-r1") || low.contains("qwen3");
+    let mut payload = serde_json::json!({
+        "model": trimmed,
+        "prompt": "Balas hanya satu kalimat singkat: uji kecepatan respons model AI lokal berjalan normal.",
+        "stream": true,
+        "keep_alive": "5m",
+        "options": {
+            "temperature": 0.1,
+            "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
+            "num_predict": 48
+        }
+    });
+    if is_thinking {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("think".to_string(), serde_json::json!(false));
+        }
+    }
+
+    let (_, metrics) = run_ollama_generate_streaming_with_metrics(
+        &client,
+        &payload,
+        &trimmed,
+        None,
+        None,
+    )
+    .await?;
+
+    let (speed_tier, quality_hint) = classify_ai_speed(
+        "Director AI",
+        metrics.tokens_per_sec,
+        metrics.latency_ms,
+        None,
+        metrics.eval_tokens,
+    );
+
+    Ok(ModelBenchmarkResult {
+        model: trimmed,
+        provider: "Ollama Lokal".to_string(),
+        tokens_per_sec: metrics.tokens_per_sec,
+        latency_ms: metrics.latency_ms,
+        eval_tokens: metrics.eval_tokens,
+        realtime_factor: None,
+        speed_tier,
+        quality_hint,
+    })
 }
 
 fn extract_json_block(raw: &str) -> Option<&str> {
@@ -1147,6 +1379,7 @@ fn process_ollama_stream_line(
         let is_first = first_token_at.is_none();
         if is_first {
             *first_token_at = Some(Instant::now());
+            set_ollama_model_warm(model);
         }
         *streamed_chunks += 1;
         if !content_piece.is_empty() {
@@ -1208,7 +1441,7 @@ pub async fn stream_ollama_endpoint(
     let mut streamed_chunks: u64 = 0;
 
     if let Some((app_h, task_name, stage_name)) = live_telemetry {
-        emit_ai_loading_telemetry(app_h, task_name, stage_name, model, "Ollama Lokal", 1);
+        emit_ollama_wait_telemetry(app_h, task_name, stage_name, model, 1);
     }
 
     let url = format!("{OLLAMA_BASE_URL}{endpoint}");
@@ -1229,12 +1462,11 @@ pub async fn stream_ollama_endpoint(
                 }
                 _ = heartbeat.tick() => {
                     if let Some((app_h, task_name, stage_name)) = live_telemetry {
-                        emit_ai_loading_telemetry(
+                        emit_ollama_wait_telemetry(
                             app_h,
                             task_name,
                             stage_name,
                             model,
-                            "Ollama Lokal",
                             started.elapsed().as_millis() as u64,
                         );
                     }
@@ -1247,12 +1479,11 @@ pub async fn stream_ollama_endpoint(
             tokio::select! {
                 _ = heartbeat.tick() => {
                     if let Some((app_h, task_name, stage_name)) = live_telemetry {
-                        emit_ai_loading_telemetry(
+                        emit_ollama_wait_telemetry(
                             app_h,
                             task_name,
                             stage_name,
                             model,
-                            "Ollama Lokal",
                             started.elapsed().as_millis() as u64,
                         );
                     }
@@ -1290,12 +1521,11 @@ pub async fn stream_ollama_endpoint(
                 _ = heartbeat.tick() => {
                     if first_token_at.is_none() {
                         if let Some((app_h, task_name, stage_name)) = live_telemetry {
-                            emit_ai_loading_telemetry(
+                            emit_ollama_wait_telemetry(
                                 app_h,
                                 task_name,
                                 stage_name,
                                 model,
-                                "Ollama Lokal",
                                 started.elapsed().as_millis() as u64,
                             );
                         }
@@ -1309,12 +1539,11 @@ pub async fn stream_ollama_endpoint(
                 _ = heartbeat.tick() => {
                     if first_token_at.is_none() {
                         if let Some((app_h, task_name, stage_name)) = live_telemetry {
-                            emit_ai_loading_telemetry(
+                            emit_ollama_wait_telemetry(
                                 app_h,
                                 task_name,
                                 stage_name,
                                 model,
-                                "Ollama Lokal",
                                 started.elapsed().as_millis() as u64,
                             );
                         }
@@ -1462,6 +1691,7 @@ pub async fn unload_model(client: &reqwest::Client, model: &str) {
     if trimmed.is_empty() {
         return;
     }
+    clear_ollama_model_warm(Some(trimmed));
     let payload = serde_json::json!({
         "model": trimmed,
         "prompt": "",
@@ -1477,6 +1707,7 @@ pub async fn unload_model(client: &reqwest::Client, model: &str) {
 }
 
 pub async fn unload_all_loaded_models() {
+    clear_ollama_model_warm(None);
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))
@@ -1549,8 +1780,10 @@ pub async fn prepare_gpu_vram_for_model(target_model: &str) {
         return;
     };
     let Some(models) = json.get("models").and_then(|v| v.as_array()) else {
+        clear_ollama_model_warm(None);
         return;
     };
+    let mut found_target = false;
     for entry in models {
         let name = entry
             .get("name")
@@ -1558,9 +1791,16 @@ pub async fn prepare_gpu_vram_for_model(target_model: &str) {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let loaded_norm = normalize_ollama_model_tag(name);
-        if !loaded_norm.is_empty() && loaded_norm != target_norm {
+        if loaded_norm == target_norm {
+            found_target = true;
+        } else if !loaded_norm.is_empty() {
             unload_model(&client, name).await;
         }
+    }
+    if found_target {
+        set_ollama_model_warm(&target_norm);
+    } else {
+        clear_ollama_model_warm(None);
     }
 }
 
@@ -2256,7 +2496,7 @@ pub async fn analyze_frame_vision(
             "keep_alive": keep_alive_val,
             "options": {
                 "temperature": 0.15,
-                "num_ctx": 768,
+                "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
                 "num_predict": if is_thinking_vision { 290 } else { 160 }
             }
         });
@@ -3041,7 +3281,7 @@ pub async fn generate_storyline_json(
             "keep_alive": keep_alive_val,
             "options": {
                 "temperature": 0.45,
-                "num_ctx": 3072,
+                "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
                 "num_predict": if is_thinking_dir { 1350 } else { 850 }
             }
         });
@@ -3267,10 +3507,10 @@ pub async fn proofread_subtitle_cues_with_ai(
                 "prompt": prompt,
                 "format": "json",
                 "stream": true,
-                "keep_alive": "2m",
+                "keep_alive": "5m",
                 "options": {
                     "temperature": 0.1,
-                    "num_ctx": 2048,
+                    "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
                     "num_predict": 900
                 }
             });

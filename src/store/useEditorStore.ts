@@ -362,6 +362,7 @@ interface EditorState {
   setAutoCutProgress: (evt: AutoCutProgressEvent) => void;
   setExportProgress: (evt: ExportProgressEvent) => void;
   pushAiSpeedTelemetry: (evt: AiSpeedTelemetryEvent) => void;
+  setVideoProxyPath: (videoId: string, proxyPath: string) => void;
 
   refreshEnvironment: () => Promise<void>;
   changeStorageDirectory: (path: string) => Promise<void>;
@@ -588,9 +589,14 @@ const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
 };
 
 const WHISPER_QUALITY_ORDER = [
+  "large-v3-turbo-q8_0",
+  "large-v3-turbo-q5_0",
   "large-v3-turbo",
+  "large-v3-q5_0",
   "large-v3",
+  "medium-q5_0",
   "medium",
+  "small-q8_0",
   "small",
   "base",
   "tiny",
@@ -1572,6 +1578,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setExportProgress: (evt) => set({ exportProgress: evt }),
   pushAiSpeedTelemetry: (evt) =>
     set((state) => {
+      const isTransientWait =
+        evt.tokensPerSec == null &&
+        evt.realtimeFactor == null &&
+        (evt.evalTokens ?? 0) === 0;
+      if (isTransientWait) {
+        return { aiSpeedTelemetry: evt };
+      }
       const filtered = state.aiTelemetryHistory.filter(
         (h) => !(h.task === evt.task && h.stage === evt.stage && h.model === evt.model)
       );
@@ -1580,6 +1593,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         aiTelemetryHistory: [evt, ...filtered].slice(0, 6),
       };
     }),
+  setVideoProxyPath: (videoId, proxyPath) =>
+    set((state) => ({
+      rawVideos: state.rawVideos.map((v) =>
+        v.id === videoId ? { ...v, proxyPath } : v
+      ),
+    })),
 
   refreshEnvironment: async () => {
     set({ checkingEnv: true, setupError: null });

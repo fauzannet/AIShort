@@ -10,7 +10,7 @@ use crate::env_manager::{
 use crate::ollama_manager::{
     analyze_frame_vision, build_openai_http_client, generate_storyline_json, is_openai_provider,
     next_random_unit, normalize_openai_base_url, prepare_gpu_vram_for_model, shuffle_slice,
-    unload_all_loaded_models, unload_model, AudioVibeProfile, AudioVibeSlot, OpenAiProviderConfig,
+    unload_all_loaded_models, AudioVibeProfile, AudioVibeSlot, OpenAiProviderConfig,
     SceneCandidateForDirector, VisionAnalysisResult,
 };
 use crate::subtitle_engine::{
@@ -39,8 +39,17 @@ pub struct RawVideoAsset {
     pub height: u32,
     pub fps: f64,
     pub thumbnail_path: String,
+    #[serde(default)]
+    pub proxy_path: Option<String>,
     pub ai_status: String,
     pub scene_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoProxyReadyEvent {
+    pub video_id: String,
+    pub proxy_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,70 +468,10 @@ fn generate_vision_frame(
     )
 }
 
-fn generate_vision_filmstrip(
-    ffmpeg_bin: &Path,
-    video_path: &Path,
-    start_t: f64,
-    dur: f64,
-    out_path: &Path,
-) -> Result<(), String> {
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat cache dir: {e}"))?;
-    }
-    let span = dur.max(0.9);
-    let t0 = (start_t + span * 0.12).max(0.0);
-    let t1 = (start_t + span * 0.50).max(t0 + 0.1);
-    let t2 = (start_t + span * 0.86).max(t1 + 0.1);
-
-    let status = create_std_command(ffmpeg_bin)
-        .args(["-y", "-hide_banner", "-loglevel", "error"])
-        .args(["-ss", &format!("{t0:.3}"), "-i"])
-        .arg(video_path)
-        .args(["-ss", &format!("{t1:.3}"), "-i"])
-        .arg(video_path)
-        .args(["-ss", &format!("{t2:.3}"), "-i"])
-        .arg(video_path)
-        .args([
-            "-filter_complex",
-            "[0:v]scale=300:300:force_original_aspect_ratio=decrease,pad=300:300:(ow-iw)/2:(oh-ih)/2:color=black[a];[1:v]scale=300:300:force_original_aspect_ratio=decrease,pad=300:300:(ow-iw)/2:(oh-ih)/2:color=black[b];[2:v]scale=300:300:force_original_aspect_ratio=decrease,pad=300:300:(ow-iw)/2:(oh-ih)/2:color=black[c];[a][b][c]hstack=inputs=3[v]",
-            "-map",
-            "[v]",
-            "-frames:v",
-            "1",
-            "-q:v",
-            "6",
-        ])
-        .arg(out_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("Gagal membuat filmstrip 3x1: {e}"))?;
-
-    if !status.success() || !out_path.exists() {
-        return Err("FFmpeg filmstrip gagal".to_string());
-    }
-    Ok(())
-}
-
-fn is_frame_visually_usable(ffmpeg_bin: &Path, frame_path: &Path) -> bool {
-    if !frame_path.exists() {
-        return false;
-    }
-    let output = create_std_command(ffmpeg_bin)
-        .args(["-v", "error", "-i"])
-        .arg(frame_path)
-        .args(["-vf", "scale=64:64", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
-        .output();
-
-    let Ok(out) = output else {
-        return true;
-    };
-    if !out.status.success() || out.stdout.is_empty() {
+fn evaluate_gray_luma_usable(pixels: &[u8]) -> bool {
+    if pixels.is_empty() {
         return true;
     }
-
-    let pixels = &out.stdout;
     let total = pixels.len() as f64;
     let mut sum = 0.0_f64;
     let mut dark_count = 0usize;
@@ -544,6 +493,87 @@ fn is_frame_visually_usable(ffmpeg_bin: &Path, frame_path: &Path) -> bool {
     let variance = var_sum / total;
 
     dark_ratio <= 0.72 && avg_luma >= 24.0 && variance >= 160.0
+}
+
+fn extract_scene_visual_assets(
+    ffmpeg_bin: &Path,
+    video_path: &Path,
+    start_t: f64,
+    dur: f64,
+    frame_path: &Path,
+    strip_path: Option<&Path>,
+) -> (bool, bool) {
+    if let Some(parent) = frame_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut cmd = create_std_command(ffmpeg_bin);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+
+    if let Some(sp) = strip_path {
+        let span = dur.max(0.9);
+        let t0 = (start_t + span * 0.12).max(0.0);
+        let t1 = (start_t + span * 0.50).max(t0 + 0.1);
+        let t2 = (start_t + span * 0.86).max(t1 + 0.1);
+        cmd.args(["-ss", &format!("{start_t:.3}"), "-i"])
+            .arg(video_path)
+            .args(["-ss", &format!("{t0:.3}"), "-i"])
+            .arg(video_path)
+            .args(["-ss", &format!("{t1:.3}"), "-i"])
+            .arg(video_path)
+            .args(["-ss", &format!("{t2:.3}"), "-i"])
+            .arg(video_path)
+            .args([
+                "-filter_complex",
+                "[0:v]split=2[v_th][v_lm];[v_th]scale=320:320:force_original_aspect_ratio=decrease[out_th];[v_lm]scale=64:64,format=gray[out_lm];[1:v]scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=black[a];[2:v]scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=black[b];[3:v]scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=black[c];[a][b][c]hstack=inputs=3[out_st]",
+                "-map",
+                "[out_th]",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "7",
+            ])
+            .arg(frame_path)
+            .args(["-map", "[out_st]", "-frames:v", "1", "-q:v", "6"])
+            .arg(sp)
+            .args(["-map", "[out_lm]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]);
+    } else {
+        cmd.args(["-ss", &format!("{start_t:.3}"), "-i"])
+            .arg(video_path)
+            .args([
+                "-filter_complex",
+                "[0:v]split=2[v_th][v_lm];[v_th]scale=320:320:force_original_aspect_ratio=decrease[out_th];[v_lm]scale=64:64,format=gray[out_lm]",
+                "-map",
+                "[out_th]",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "7",
+            ])
+            .arg(frame_path)
+            .args(["-map", "[out_lm]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]);
+    }
+
+    let Ok(out) = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+        return (false, false);
+    };
+    if !out.status.success() || !frame_path.exists() {
+        let _ = fs::remove_file(frame_path);
+        if let Some(sp) = strip_path {
+            let _ = fs::remove_file(sp);
+        }
+        return (false, false);
+    }
+
+    let usable = evaluate_gray_luma_usable(&out.stdout);
+    if !usable {
+        let _ = fs::remove_file(frame_path);
+        if let Some(sp) = strip_path {
+            let _ = fs::remove_file(sp);
+        }
+        return (false, false);
+    }
+    let has_strip = strip_path.map(|sp| sp.exists()).unwrap_or(false);
+    (true, has_strip)
 }
 
 pub fn extract_audio_waveform_and_beats(
@@ -632,6 +662,19 @@ pub fn extract_audio_waveform_and_beats(
     (normalized_peaks, beat_times)
 }
 
+fn compute_proxy_cache_path(proxies_dir: &Path, video_path: &Path, size_bytes: u64) -> PathBuf {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in video_path.to_string_lossy().as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for b in size_bytes.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    proxies_dir.join(format!("proxy_{h:016x}.mp4"))
+}
+
 #[tauri::command]
 pub async fn import_raw_videos(
     app: AppHandle,
@@ -641,16 +684,22 @@ pub async fn import_raw_videos(
     let (ffmpeg_bin, ffprobe_bin) = get_ffmpeg_and_ffprobe(&app, &state)?;
     let storage_root = get_storage_root(&app, &state)?;
     let thumbs_dir = storage_root.join("cache").join("thumbs");
+    let proxies_dir = storage_root.join("cache").join("proxies");
     fs::create_dir_all(&thumbs_dir).map_err(|e| format!("Gagal membuat folder thumbs: {e}"))?;
+    let _ = fs::create_dir_all(&proxies_dir);
 
-    tokio::task::spawn_blocking(move || {
+    let ff_clone = ffmpeg_bin.clone();
+    let fp_clone = ffprobe_bin.clone();
+    let proxies_clone = proxies_dir.clone();
+    let (assets, pending_proxies) = tokio::task::spawn_blocking(move || {
         let mut assets = Vec::new();
+        let mut pending: Vec<(String, PathBuf, PathBuf)> = Vec::new();
         for raw_path in paths {
             let path_buf = PathBuf::from(&raw_path);
             if !path_buf.exists() {
                 continue;
             }
-            let info = probe_media(&ffprobe_bin, &path_buf)?;
+            let info = probe_media(&fp_clone, &path_buf)?;
             let id = Uuid::new_v4().to_string();
             let name = path_buf
                 .file_name()
@@ -659,7 +708,22 @@ pub async fn import_raw_videos(
                 .to_string();
             let thumb_path = thumbs_dir.join(format!("{id}.jpg"));
             let thumb_ts = (info.duration * 0.15).min(2.0).max(0.0);
-            let _ = generate_thumbnail(&ffmpeg_bin, &path_buf, thumb_ts, &thumb_path);
+            let _ = generate_thumbnail(&ff_clone, &path_buf, thumb_ts, &thumb_path);
+
+            let file_size = fs::metadata(&path_buf).map(|m| m.len()).unwrap_or(0);
+            let cached_proxy = compute_proxy_cache_path(&proxies_clone, &path_buf, file_size);
+            let existing_proxy = if cached_proxy.is_file()
+                && fs::metadata(&cached_proxy).map(|m| m.len()).unwrap_or(0) > 10_000
+            {
+                Some(cached_proxy.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            if existing_proxy.is_none()
+                && (info.width >= 1080 || info.height >= 1080 || file_size >= 20_000_000)
+            {
+                pending.push((id.clone(), path_buf.clone(), cached_proxy));
+            }
 
             assets.push(RawVideoAsset {
                 id,
@@ -670,14 +734,77 @@ pub async fn import_raw_videos(
                 height: info.height,
                 fps: info.fps,
                 thumbnail_path: thumb_path.to_string_lossy().to_string(),
+                proxy_path: existing_proxy,
                 ai_status: "idle".to_string(),
                 scene_count: 0,
             });
         }
-        Ok(assets)
+        Ok::<_, String>((assets, pending))
     })
     .await
-    .map_err(|e| format!("Gagal memproses impor video: {e}"))?
+    .map_err(|e| format!("Gagal memproses impor video: {e}"))??;
+
+    if !pending_proxies.is_empty() {
+        let app_bg = app.clone();
+        let ff_bg = ffmpeg_bin.clone();
+        tokio::spawn(async move {
+            for (video_id, src_path, dest_proxy) in pending_proxies {
+                let tmp_proxy = dest_proxy.with_file_name(format!(
+                    "tmp_{}",
+                    dest_proxy
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("proxy.mp4")
+                ));
+                let mut cmd = create_tokio_command(&ff_bg);
+                cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                    .arg(&src_path)
+                    .args([
+                        "-vf",
+                        "scale='if(gt(iw,ih),540,-2)':'if(gt(iw,ih),-2,540)'",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "ultrafast",
+                        "-crf",
+                        "27",
+                        "-g",
+                        "15",
+                        "-keyint_min",
+                        "15",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "96k",
+                        "-movflags",
+                        "+faststart",
+                    ])
+                    .arg(&tmp_proxy)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Ok(status) = cmd.status().await {
+                    if status.success() && tmp_proxy.is_file() {
+                        if fs::rename(&tmp_proxy, &dest_proxy).is_ok() {
+                            let _ = app_bg.emit(
+                                "video-proxy-ready",
+                                VideoProxyReadyEvent {
+                                    video_id,
+                                    proxy_path: dest_proxy.to_string_lossy().to_string(),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&tmp_proxy);
+            }
+        });
+    }
+
+    Ok(assets)
 }
 
 #[tauri::command]
@@ -1286,12 +1413,18 @@ fn detect_video_scenes(
         };
 
         let frame_path = scene_dir.join(format!("seg_{idx:02}.jpg"));
-        let _ = generate_vision_frame(ffmpeg_bin, &video_path, start_t, &frame_path);
-        if is_frame_visually_usable(ffmpeg_bin, &frame_path) {
-            let strip_path = scene_dir.join(format!("seg_{idx:02}_strip.jpg"));
-            let vision_strip_path = if max_duration >= 1.15
-                && generate_vision_filmstrip(ffmpeg_bin, &video_path, start_t, max_duration, &strip_path).is_ok()
-            {
+        let strip_path = scene_dir.join(format!("seg_{idx:02}_strip.jpg"));
+        let want_strip = max_duration >= 1.15;
+        let (usable, has_strip) = extract_scene_visual_assets(
+            ffmpeg_bin,
+            &video_path,
+            start_t,
+            max_duration,
+            &frame_path,
+            if want_strip { Some(&strip_path) } else { None },
+        );
+        if usable {
+            let vision_strip_path = if has_strip {
                 strip_path
             } else {
                 frame_path.clone()
@@ -1312,8 +1445,6 @@ fn detect_video_scenes(
                 clarity_v,
                 has_audio: timelines.audio.has_audio,
             });
-        } else {
-            let _ = fs::remove_file(&frame_path);
         }
         if scenes.len() >= max_scenes {
             break;
@@ -2230,7 +2361,7 @@ pub async fn auto_generate_cut(
         &candidates,
         &vibe_profile,
         &request.director_rules,
-        true,
+        false,
         request.ai_config.as_ref(),
         Some(&cancel_tok),
         Some(&app),
@@ -2239,10 +2370,6 @@ pub async fn auto_generate_cut(
 
     if cancel_tok.is_cancelled() {
         return Err("Proses Auto-Generate dibatalkan.".to_string());
-    }
-
-    if !use_openai {
-        unload_model(&client, &request.director_model).await;
     }
 
     let _ = app.emit(
@@ -2433,6 +2560,16 @@ fn resolve_xfade_name(transition_mode: Option<&str>) -> Option<&'static str> {
     }
 }
 
+fn resolve_hwaccel_for_encoder(encoder: &str) -> &'static str {
+    match encoder {
+        "h264_nvenc" => "cuda",
+        "h264_qsv" => "qsv",
+        "h264_videotoolbox" => "videotoolbox",
+        "h264_amf" => "d3d11va",
+        _ => "auto",
+    }
+}
+
 async fn run_ffmpeg_export_attempt(
     app: &AppHandle,
     state: &AppState,
@@ -2441,6 +2578,7 @@ async fn run_ffmpeg_export_attempt(
     request: &ExportVideoRequest,
     encoder: &str,
     target_fps: u32,
+    use_hw_decode: bool,
     fallback_triggered: bool,
     cancel: &CancelToken,
 ) -> Result<(), String> {
@@ -2455,10 +2593,11 @@ async fn run_ffmpeg_export_attempt(
 
     let fade_dur = if use_fade { 0.18_f64 } else { 0.0 };
 
+    let hwaccel_backend = resolve_hwaccel_for_encoder(encoder);
     let mut video_has_audio = Vec::with_capacity(request.clips.len());
     for (i, clip) in request.clips.iter().enumerate() {
-        if encoder != "libx264" {
-            cmd.arg("-hwaccel").arg("auto");
+        if use_hw_decode && encoder != "libx264" {
+            cmd.arg("-hwaccel").arg(hwaccel_backend);
         }
         let speed = clip.speed.unwrap_or(1.0).clamp(0.5, 2.0);
         let extra = if use_fade && i + 1 < request.clips.len() {
@@ -3128,7 +3267,7 @@ pub async fn export_vertical_video(
         unload_all_loaded_models().await;
     }
 
-    if let Err(primary_err) = run_ffmpeg_export_attempt(
+    let gpu_res = run_ffmpeg_export_attempt(
         &app,
         &state,
         &ffmpeg_bin,
@@ -3136,14 +3275,60 @@ pub async fn export_vertical_video(
         &request,
         &primary_encoder,
         target_fps,
+        primary_encoder != "libx264",
         false,
         &cancel_tok,
     )
-    .await
-    {
-        if cancel_tok.is_cancelled() {
-            return Err(primary_err);
+    .await;
+
+    let final_gpu_err = match gpu_res {
+        Ok(()) => None,
+        Err(err) => {
+            if cancel_tok.is_cancelled() {
+                return Err(err);
+            }
+            if primary_encoder != "libx264" {
+                let _ = app.emit(
+                    "export-progress",
+                    ExportProgressEvent {
+                        percent: 0.0,
+                        out_time_seconds: 0.0,
+                        total_seconds: request.audio_duration,
+                        encoder_used: primary_encoder.clone(),
+                        fallback_triggered: false,
+                        message: format!("Mencoba render GPU {primary_encoder} dengan CPU decode..."),
+                        done: false,
+                    },
+                );
+                match run_ffmpeg_export_attempt(
+                    &app,
+                    &state,
+                    &ffmpeg_bin,
+                    &ffprobe_bin,
+                    &request,
+                    &primary_encoder,
+                    target_fps,
+                    false,
+                    false,
+                    &cancel_tok,
+                )
+                .await
+                {
+                    Ok(()) => None,
+                    Err(gpu_retry_err) => {
+                        if cancel_tok.is_cancelled() {
+                            return Err(gpu_retry_err);
+                        }
+                        Some(gpu_retry_err)
+                    }
+                }
+            } else {
+                Some(err)
+            }
         }
+    };
+
+    if let Some(primary_err) = final_gpu_err {
         if primary_encoder != "libx264" {
             fallback_triggered = true;
             used_encoder = "libx264".to_string();
@@ -3168,6 +3353,7 @@ pub async fn export_vertical_video(
                 &request,
                 "libx264",
                 target_fps,
+                false,
                 true,
                 &cancel_tok,
             )
