@@ -1105,10 +1105,10 @@ fn parse_vision_fallback(raw: &str) -> VisionAnalysisResult {
     }
 }
 
-struct OllamaStreamMetrics {
-    tokens_per_sec: Option<f64>,
-    latency_ms: u64,
-    eval_tokens: Option<u64>,
+pub struct OllamaStreamMetrics {
+    pub tokens_per_sec: Option<f64>,
+    pub latency_ms: u64,
+    pub eval_tokens: Option<u64>,
 }
 
 fn process_ollama_stream_line(
@@ -3277,7 +3277,7 @@ pub async fn proofread_subtitle_cues_with_ai(
             prepare_gpu_vram_for_model(director_model).await;
             let live_ctx = telemetry_app.map(|a| (a, "subtitle", "AI Proofread"));
             match run_ollama_generate_streaming_with_metrics(
-                client,
+                &client,
                 &payload,
                 director_model,
                 cancel,

@@ -1,7 +1,6 @@
 use crate::env_manager::{
     create_cancel_token, create_tokio_command, ensure_ollama_daemon_running, get_ffmpeg_and_ffprobe,
     get_storage_root, is_ollama_api_online, resolve_ollama_binary, AppState, CancelToken,
-    OLLAMA_BASE_URL,
 };
 use crate::ollama_manager::{
     build_openai_http_client, call_openai_chat_completion, call_openai_chat_completion_with_schema,
@@ -19,7 +18,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
