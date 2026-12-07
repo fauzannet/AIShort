@@ -1,3 +1,9 @@
+import type {
+  AiSpeedTelemetryEvent,
+  HardwareInfo,
+  WhisperComputeDevice,
+} from "../types/editor";
+
 export function formatTimecode(seconds: number): string {
   const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
   const mins = Math.floor(safe / 60);
@@ -58,4 +64,52 @@ export function formatDownloadSpeed(speedMbps?: number | null): string {
     return `${speedMbps.toFixed(1)} MB/s`;
   }
   return `${Math.round(speedMbps * 1024)} KB/s`;
+}
+
+export function resolveWhisperEffectiveDeviceLabel(
+  device: WhisperComputeDevice,
+  hw?: HardwareInfo | null
+): string {
+  const cpuInfo = hw?.cpuCores ? `CPU (${hw.cpuCores} core)` : "CPU";
+  const gpuLabel = hw?.gpuName && hw.gpuName !== "Unknown GPU" ? hw.gpuName : "GPU";
+  if (device === "cpu") {
+    return cpuInfo;
+  }
+  if (device === "vulkan") {
+    return hw?.whisperVulkanSupported === false
+      ? "GPU Vulkan (Fallback CPU)"
+      : `GPU Vulkan (${gpuLabel})`;
+  }
+  if (device === "cuda") {
+    if (hw?.whisperCudaSupported) {
+      return `GPU CUDA (${hw.gpuName})`;
+    }
+    return hw?.whisperVulkanSupported ? "GPU CUDA → Vulkan" : "GPU CUDA";
+  }
+  if (hw?.whisperCudaSupported) {
+    return `Auto → CUDA (${hw.gpuName})`;
+  }
+  if (hw?.whisperVulkanSupported) {
+    return `Auto → Vulkan (${gpuLabel})`;
+  }
+  return hw ? `Auto → ${cpuInfo}` : "Auto (CUDA → Vulkan → CPU)";
+}
+
+export function formatTelemetrySpeedSummary(evt: AiSpeedTelemetryEvent): string {
+  const isLoading =
+    evt.tokensPerSec == null && evt.realtimeFactor == null && evt.evalTokens === 0;
+  if (isLoading) {
+    return `Memuat • ${(evt.latencyMs / 1000).toFixed(1)}s`;
+  }
+  const parts: string[] = [];
+  if (evt.realtimeFactor != null) {
+    parts.push(`${evt.realtimeFactor.toFixed(1)}x speed`);
+  }
+  if (evt.tokensPerSec != null) {
+    parts.push(`${evt.tokensPerSec.toFixed(1)} tok/s`);
+  }
+  if (parts.length > 0) {
+    return parts.join(" • ");
+  }
+  return `${(evt.latencyMs / 1000).toFixed(1)}s`;
 }

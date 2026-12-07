@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.0] - 2026-12-07
+### Pembaruan Utama
+- **Dukungan NVIDIA CUDA Whisper + Deteksi Hardware & Pilihan Device Tersimpan**: Menambahkan deteksi GPU NVIDIA CUDA (`nvidia-smi`), GPU Vulkan, dan CPU untuk Whisper Auto Caption lengkap dengan kartu rekomendasi hardware, auto-download runtime CUDA (`v1.8.3`), serta dropdown pilihan device (`Auto`, `GPU CUDA`, `GPU Vulkan`, `CPU`) yang tersimpan otomatis.
+- **Kecepatan & Token Real-Time di Semua Engine AI**: Streaming `tok/s`, laju real-time (`x speed`), jumlah token/kata, dan *heartbeat* fase memuat/evaluasi prompt kini aktif secara langsung untuk **Whisper** (`stdout`+`stderr`), **Ollama Lokal** (Vision AI, Director AI, AI Proofread, Evaluasi Transkrip, Grid 2x2, Verifikasi Kandidat), maupun **OpenAI API / External Router** (SSE streaming).
+- **Manajemen VRAM CUDA Bergantian Otomatis (*Turn-Taking*)**: Mengosongkan model yang tidak dipakai di Ollama secara adaptif saat berpindah antar tahap Vision AI, Director AI, Whisper GPU CUDA, AI Proofread, hingga render GPU NVENC agar GPU 4 GB VRAM tetap lega dan tidak jatuh ke CPU.
+
 ## [v1.2.9] - 2026-12-07
 ### Pembaruan Utama
 - **UI Floating Progress Solid & Dropdown Collapse Halus**: Memperbaiki background kartu proses mengambang dan panel diagnostik `!` agar solid tidak transparan, serta menyatukan panel **Diagnostik Kecepatan AI Lokal** ke dalam animasi collapse dropdown ke bawah.

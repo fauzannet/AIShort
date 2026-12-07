@@ -23,8 +23,16 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "../store/useEditorStore";
-import { formatShortDuration } from "../lib/formatters";
-import type { MasterAudioAsset, RawVideoAsset, VisualStylePreset } from "../types/editor";
+import {
+  formatShortDuration,
+  resolveWhisperEffectiveDeviceLabel,
+} from "../lib/formatters";
+import type {
+  MasterAudioAsset,
+  RawVideoAsset,
+  VisualStylePreset,
+  WhisperComputeDevice,
+} from "../types/editor";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "webm", "m4v"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "aac", "m4a", "ogg", "flac"]);
@@ -93,6 +101,9 @@ export const LeftMediaPanel: React.FC = () => {
     setSubtitleModelId,
     subtitleLanguage,
     setSubtitleLanguage,
+    subtitleDevice,
+    setSubtitleDevice,
+    envStatus,
     whisperModels,
     isGeneratingSubtitles,
     isDownloadingWhisperModel,
@@ -152,6 +163,9 @@ export const LeftMediaPanel: React.FC = () => {
       setSubtitleModelId: s.setSubtitleModelId,
       subtitleLanguage: s.subtitleLanguage,
       setSubtitleLanguage: s.setSubtitleLanguage,
+      subtitleDevice: s.subtitleDevice,
+      setSubtitleDevice: s.setSubtitleDevice,
+      envStatus: s.envStatus,
       whisperModels: s.whisperModels,
       isGeneratingSubtitles: s.isGeneratingSubtitles,
       isDownloadingWhisperModel: s.isDownloadingWhisperModel,
@@ -967,6 +981,32 @@ export const LeftMediaPanel: React.FC = () => {
                   <option value="id">Indonesia</option>
                   <option value="en">English</option>
                   <option value="auto">Auto Detect</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="text-zinc-400">Engine / Device Whisper</span>
+                  <span className="font-mono text-violet-300 truncate">
+                    {resolveWhisperEffectiveDeviceLabel(subtitleDevice, envStatus?.hardware)}
+                  </span>
+                </div>
+                <select
+                  value={subtitleDevice}
+                  onChange={(e) => setSubtitleDevice(e.target.value as WhisperComputeDevice)}
+                  disabled={isGeneratingSubtitles || isDownloadingWhisperModel}
+                  className="w-full rounded border border-[#2c2c32] bg-[#1b1b20] px-2 py-1 text-[11px] text-zinc-100 focus:border-violet-400 focus:outline-none"
+                >
+                  <option value="auto">
+                    Auto ({envStatus?.hardware?.whisperCudaSupported ? "GPU CUDA → Vulkan → CPU" : envStatus?.hardware?.whisperVulkanSupported ? "GPU Vulkan → CPU" : "CPU"})
+                  </option>
+                  <option value="cuda">
+                    GPU CUDA {envStatus?.hardware?.whisperCudaSupported ? `(${envStatus.hardware.gpuName})` : ""}
+                  </option>
+                  <option value="vulkan">GPU Vulkan</option>
+                  <option value="cpu">
+                    CPU Only {envStatus?.hardware?.cpuCores ? `(${envStatus.hardware.cpuCores} core)` : ""}
+                  </option>
                 </select>
               </div>
 

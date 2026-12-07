@@ -123,28 +123,41 @@ fn classify_ai_speed(
     tokens_per_sec: Option<f64>,
     latency_ms: u64,
     realtime_factor: Option<f64>,
+    eval_tokens: Option<u64>,
 ) -> (String, String) {
+    if tokens_per_sec.is_none() && realtime_factor.is_none() && eval_tokens == Some(0) {
+        return (
+            "Menyiapkan Model".to_string(),
+            format!(
+                "Sedang memuat model ke VRAM / memproses input ({:.1}s)...",
+                latency_ms as f64 / 1000.0
+            ),
+        );
+    }
     if stage.starts_with("Whisper") {
         let rt = realtime_factor.unwrap_or(1.5);
+        let tok_suffix = tokens_per_sec
+            .map(|tps| format!(" ({tps:.1} tok/s)"))
+            .unwrap_or_default();
         if rt >= 4.0 {
             (
                 "Sangat Cepat".to_string(),
-                format!("Transkripsi {rt:.1}x lebih cepat dari real-time — optimal."),
+                format!("Transkripsi {rt:.1}x real-time{tok_suffix} — optimal."),
             )
         } else if rt >= 1.8 {
             (
                 "Bagus & Lancar".to_string(),
-                format!("Kecepatan transkripsi {rt:.1}x real-time — nyaman dipakai."),
+                format!("Kecepatan transkripsi {rt:.1}x real-time{tok_suffix} — nyaman dipakai."),
             )
         } else if rt >= 0.9 {
             (
                 "Sedang".to_string(),
-                format!("Kecepatan {rt:.1}x real-time — pertimbangkan model lebih ringan jika ingin cepat."),
+                format!("Kecepatan {rt:.1}x real-time{tok_suffix} — pertimbangkan GPU CUDA atau model lebih ringan."),
             )
         } else {
             (
                 "Lambat".to_string(),
-                format!("Lebih lambat dari real-time ({rt:.1}x) — coba ganti ke model Small/Base."),
+                format!("Lebih lambat dari real-time ({rt:.1}x{tok_suffix}) — coba GPU CUDA atau model Small/Base."),
             )
         }
     } else if let Some(tps) = tokens_per_sec {
@@ -204,7 +217,7 @@ pub fn emit_ai_speed_telemetry(
     realtime_factor: Option<f64>,
 ) {
     let (speed_tier, quality_hint) =
-        classify_ai_speed(stage, tokens_per_sec, latency_ms, realtime_factor);
+        classify_ai_speed(stage, tokens_per_sec, latency_ms, realtime_factor, eval_tokens);
     let _ = app.emit(
         "ai-speed-telemetry",
         AiSpeedTelemetryEvent {
@@ -219,6 +232,27 @@ pub fn emit_ai_speed_telemetry(
             speed_tier,
             quality_hint,
         },
+    );
+}
+
+pub fn emit_ai_loading_telemetry(
+    app: &AppHandle,
+    task: &str,
+    stage: &str,
+    model: &str,
+    provider: &str,
+    latency_ms: u64,
+) {
+    emit_ai_speed_telemetry(
+        app,
+        task,
+        stage,
+        model,
+        provider,
+        None,
+        latency_ms.max(1),
+        Some(0),
+        None,
     );
 }
 
@@ -261,8 +295,16 @@ pub fn emit_ai_telemetry_from_ollama_value(
 }
 
 #[derive(Debug, Deserialize)]
+struct OllamaStreamMessage {
+    content: Option<String>,
+    thinking: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct OllamaGenerateResponse {
     response: Option<String>,
+    thinking: Option<String>,
+    message: Option<OllamaStreamMessage>,
     error: Option<String>,
     done: Option<bool>,
     eval_count: Option<u64>,
@@ -1069,13 +1111,94 @@ struct OllamaStreamMetrics {
     eval_tokens: Option<u64>,
 }
 
-async fn run_ollama_generate_streaming_with_metrics(
+fn process_ollama_stream_line(
+    line: &str,
+    model: &str,
+    started: Instant,
+    first_token_at: &mut Option<Instant>,
+    last_live_emit: &mut Instant,
+    streamed_chunks: &mut u64,
+    full_content: &mut String,
+    full_thinking: &mut String,
+    eval_count: &mut Option<u64>,
+    eval_dur_ns: &mut Option<u64>,
+    total_dur_ns: &mut Option<u64>,
+    live_telemetry: Option<(&AppHandle, &str, &str)>,
+) -> Result<bool, String> {
+    let Ok(parsed) = serde_json::from_str::<OllamaGenerateResponse>(line) else {
+        return Ok(false);
+    };
+    if let Some(err) = parsed.error {
+        return Err(format!("Ollama ({model}) error: {err}"));
+    }
+
+    let content_piece = parsed
+        .response
+        .as_deref()
+        .or_else(|| parsed.message.as_ref().and_then(|m| m.content.as_deref()))
+        .unwrap_or("");
+    let thinking_piece = parsed
+        .thinking
+        .as_deref()
+        .or_else(|| parsed.message.as_ref().and_then(|m| m.thinking.as_deref()))
+        .unwrap_or("");
+
+    if !content_piece.is_empty() || !thinking_piece.is_empty() {
+        let is_first = first_token_at.is_none();
+        if is_first {
+            *first_token_at = Some(Instant::now());
+        }
+        *streamed_chunks += 1;
+        if !content_piece.is_empty() {
+            full_content.push_str(content_piece);
+        }
+        if !thinking_piece.is_empty() {
+            full_thinking.push_str(thinking_piece);
+        }
+        if let (Some((app_h, task_name, stage_name)), Some(ft_at)) =
+            (live_telemetry, *first_token_at)
+        {
+            if is_first || (*streamed_chunks >= 2 && last_live_emit.elapsed().as_millis() >= 250) {
+                *last_live_emit = Instant::now();
+                let gen_secs = ft_at.elapsed().as_secs_f64().max(0.08);
+                let live_tps = ((*streamed_chunks as f64 / gen_secs) * 10.0).round() / 10.0;
+                let live_ms = (started.elapsed().as_millis() as u64).max(1);
+                emit_ai_speed_telemetry(
+                    app_h,
+                    task_name,
+                    stage_name,
+                    model,
+                    "Ollama Lokal",
+                    Some(live_tps),
+                    live_ms,
+                    Some(*streamed_chunks),
+                    None,
+                );
+            }
+        }
+    }
+
+    if parsed.eval_count.is_some() {
+        *eval_count = parsed.eval_count;
+    }
+    if parsed.eval_duration.is_some() {
+        *eval_dur_ns = parsed.eval_duration;
+    }
+    if parsed.total_duration.is_some() {
+        *total_dur_ns = parsed.total_duration;
+    }
+    Ok(parsed.done == Some(true))
+}
+
+pub async fn stream_ollama_endpoint(
     client: &reqwest::Client,
+    endpoint: &str,
     payload: &serde_json::Value,
     model: &str,
+    timeout_secs: Option<u64>,
     cancel: Option<&CancelToken>,
     live_telemetry: Option<(&AppHandle, &str, &str)>,
-) -> Result<(String, OllamaStreamMetrics), String> {
+) -> Result<(String, String, OllamaStreamMetrics), String> {
     if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
         return Err("Proses Auto-Generate dibatalkan.".to_string());
     }
@@ -1084,22 +1207,61 @@ async fn run_ollama_generate_streaming_with_metrics(
     let mut last_live_emit = Instant::now();
     let mut streamed_chunks: u64 = 0;
 
-    let resp = if let Some(tok) = cancel {
-        tokio::select! {
-            _ = tok.cancelled() => {
-                return Err("Proses Auto-Generate dibatalkan.".to_string());
+    if let Some((app_h, task_name, stage_name)) = live_telemetry {
+        emit_ai_loading_telemetry(app_h, task_name, stage_name, model, "Ollama Lokal", 1);
+    }
+
+    let url = format!("{OLLAMA_BASE_URL}{endpoint}");
+    let mut req_builder = client.post(url).json(payload);
+    if let Some(secs) = timeout_secs {
+        req_builder = req_builder.timeout(Duration::from_secs(secs));
+    }
+    let send_fut = req_builder.send();
+    tokio::pin!(send_fut);
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(850));
+    heartbeat.tick().await;
+
+    let resp = loop {
+        if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => {
+                    return Err("Proses Auto-Generate dibatalkan.".to_string());
+                }
+                _ = heartbeat.tick() => {
+                    if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                        emit_ai_loading_telemetry(
+                            app_h,
+                            task_name,
+                            stage_name,
+                            model,
+                            "Ollama Lokal",
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                }
+                res = &mut send_fut => {
+                    break res.map_err(|e| format!("Koneksi ke Ollama ({model}) gagal: {e:?}"))?;
+                }
             }
-            res = client.post(format!("{OLLAMA_BASE_URL}/api/generate")).json(payload).send() => {
-                res.map_err(|e| format!("Koneksi ke Ollama ({model}) gagal: {e:?}"))?
+        } else {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                        emit_ai_loading_telemetry(
+                            app_h,
+                            task_name,
+                            stage_name,
+                            model,
+                            "Ollama Lokal",
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                }
+                res = &mut send_fut => {
+                    break res.map_err(|e| format!("Koneksi ke Ollama ({model}) gagal: {e:?}"))?;
+                }
             }
         }
-    } else {
-        client
-            .post(format!("{OLLAMA_BASE_URL}/api/generate"))
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| format!("Koneksi ke Ollama ({model}) gagal: {e:?}"))?
     };
 
     if !resp.status().is_success() {
@@ -1110,7 +1272,8 @@ async fn run_ollama_generate_streaming_with_metrics(
 
     let mut stream = resp.bytes_stream();
     let mut line_buffer = String::new();
-    let mut full_response = String::new();
+    let mut full_content = String::new();
+    let mut full_thinking = String::new();
     let mut eval_count: Option<u64> = None;
     let mut eval_dur_ns: Option<u64> = None;
     let mut total_dur_ns: Option<u64> = None;
@@ -1124,10 +1287,42 @@ async fn run_ollama_generate_streaming_with_metrics(
                 _ = tok.cancelled() => {
                     return Err("Proses Auto-Generate dibatalkan.".to_string());
                 }
+                _ = heartbeat.tick() => {
+                    if first_token_at.is_none() {
+                        if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                            emit_ai_loading_telemetry(
+                                app_h,
+                                task_name,
+                                stage_name,
+                                model,
+                                "Ollama Lokal",
+                                started.elapsed().as_millis() as u64,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 item = stream.next() => item,
             }
         } else {
-            stream.next().await
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if first_token_at.is_none() {
+                        if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                            emit_ai_loading_telemetry(
+                                app_h,
+                                task_name,
+                                stage_name,
+                                model,
+                                "Ollama Lokal",
+                                started.elapsed().as_millis() as u64,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                item = stream.next() => item,
+            }
         };
 
         let Some(chunk_res) = next_chunk else {
@@ -1142,52 +1337,20 @@ async fn run_ollama_generate_streaming_with_metrics(
             if line.is_empty() {
                 continue;
             }
-            let Ok(parsed) = serde_json::from_str::<OllamaGenerateResponse>(&line) else {
-                continue;
-            };
-            if let Some(err) = parsed.error {
-                return Err(format!("Ollama ({model}) error: {err}"));
-            }
-            if let Some(piece) = parsed.response {
-                if !piece.is_empty() {
-                    if first_token_at.is_none() {
-                        first_token_at = Some(Instant::now());
-                    }
-                    streamed_chunks += 1;
-                    full_response.push_str(&piece);
-                    if let (Some((app_h, task_name, stage_name)), Some(ft_at)) =
-                        (live_telemetry, first_token_at)
-                    {
-                        if streamed_chunks >= 2 && last_live_emit.elapsed().as_millis() >= 350 {
-                            last_live_emit = Instant::now();
-                            let gen_secs = ft_at.elapsed().as_secs_f64().max(0.05);
-                            let live_tps = ((streamed_chunks as f64 / gen_secs) * 10.0).round() / 10.0;
-                            let live_ms = (started.elapsed().as_millis() as u64).max(1);
-                            emit_ai_speed_telemetry(
-                                app_h,
-                                task_name,
-                                stage_name,
-                                model,
-                                "Ollama Lokal",
-                                Some(live_tps),
-                                live_ms,
-                                Some(streamed_chunks),
-                                None,
-                            );
-                        }
-                    }
-                }
-            }
-            if parsed.eval_count.is_some() {
-                eval_count = parsed.eval_count;
-            }
-            if parsed.eval_duration.is_some() {
-                eval_dur_ns = parsed.eval_duration;
-            }
-            if parsed.total_duration.is_some() {
-                total_dur_ns = parsed.total_duration;
-            }
-            if parsed.done == Some(true) {
+            if process_ollama_stream_line(
+                &line,
+                model,
+                started,
+                &mut first_token_at,
+                &mut last_live_emit,
+                &mut streamed_chunks,
+                &mut full_content,
+                &mut full_thinking,
+                &mut eval_count,
+                &mut eval_dur_ns,
+                &mut total_dur_ns,
+                live_telemetry,
+            )? {
                 let wall_ms = started.elapsed().as_millis() as u64;
                 let tok_s = match (eval_count, eval_dur_ns) {
                     (Some(cnt), Some(ns)) if cnt > 0 && ns > 0 => {
@@ -1199,7 +1362,8 @@ async fn run_ollama_generate_streaming_with_metrics(
                     .map(|ns| (ns / 1_000_000).max(1))
                     .unwrap_or_else(|| wall_ms.max(1));
                 return Ok((
-                    full_response,
+                    full_content,
+                    full_thinking,
                     OllamaStreamMetrics {
                         tokens_per_sec: tok_s,
                         latency_ms,
@@ -1211,50 +1375,20 @@ async fn run_ollama_generate_streaming_with_metrics(
     }
 
     if !line_buffer.trim().is_empty() {
-        if let Ok(parsed) = serde_json::from_str::<OllamaGenerateResponse>(line_buffer.trim()) {
-            if let Some(err) = parsed.error {
-                return Err(format!("Ollama ({model}) error: {err}"));
-            }
-            if let Some(piece) = parsed.response {
-                if !piece.is_empty() {
-                    if first_token_at.is_none() {
-                        first_token_at = Some(Instant::now());
-                    }
-                    streamed_chunks += 1;
-                    full_response.push_str(&piece);
-                    if let (Some((app_h, task_name, stage_name)), Some(ft_at)) =
-                        (live_telemetry, first_token_at)
-                    {
-                        if streamed_chunks >= 2 && last_live_emit.elapsed().as_millis() >= 350 {
-                            last_live_emit = Instant::now();
-                            let gen_secs = ft_at.elapsed().as_secs_f64().max(0.05);
-                            let live_tps = ((streamed_chunks as f64 / gen_secs) * 10.0).round() / 10.0;
-                            let live_ms = (started.elapsed().as_millis() as u64).max(1);
-                            emit_ai_speed_telemetry(
-                                app_h,
-                                task_name,
-                                stage_name,
-                                model,
-                                "Ollama Lokal",
-                                Some(live_tps),
-                                live_ms,
-                                Some(streamed_chunks),
-                                None,
-                            );
-                        }
-                    }
-                }
-            }
-            if parsed.eval_count.is_some() {
-                eval_count = parsed.eval_count;
-            }
-            if parsed.eval_duration.is_some() {
-                eval_dur_ns = parsed.eval_duration;
-            }
-            if parsed.total_duration.is_some() {
-                total_dur_ns = parsed.total_duration;
-            }
-        }
+        let _ = process_ollama_stream_line(
+            line_buffer.trim(),
+            model,
+            started,
+            &mut first_token_at,
+            &mut last_live_emit,
+            &mut streamed_chunks,
+            &mut full_content,
+            &mut full_thinking,
+            &mut eval_count,
+            &mut eval_dur_ns,
+            &mut total_dur_ns,
+            live_telemetry,
+        )?;
     }
 
     let wall_ms = started.elapsed().as_millis() as u64;
@@ -1268,13 +1402,59 @@ async fn run_ollama_generate_streaming_with_metrics(
         .map(|ns| (ns / 1_000_000).max(1))
         .unwrap_or_else(|| wall_ms.max(1));
     Ok((
-        full_response,
+        full_content,
+        full_thinking,
         OllamaStreamMetrics {
             tokens_per_sec: tok_s,
             latency_ms,
             eval_tokens: eval_count,
         },
     ))
+}
+
+async fn run_ollama_generate_streaming_with_metrics(
+    client: &reqwest::Client,
+    payload: &serde_json::Value,
+    model: &str,
+    cancel: Option<&CancelToken>,
+    live_telemetry: Option<(&AppHandle, &str, &str)>,
+) -> Result<(String, OllamaStreamMetrics), String> {
+    let (content, thinking, metrics) = stream_ollama_endpoint(
+        client,
+        "/api/generate",
+        payload,
+        model,
+        None,
+        cancel,
+        live_telemetry,
+    )
+    .await?;
+    let chosen = if !content.trim().is_empty() {
+        content
+    } else {
+        thinking
+    };
+    Ok((chosen, metrics))
+}
+
+pub async fn run_ollama_chat_streaming_with_metrics(
+    client: &reqwest::Client,
+    payload: &serde_json::Value,
+    model: &str,
+    timeout_secs: u64,
+    cancel: Option<&CancelToken>,
+    live_telemetry: Option<(&AppHandle, &str, &str)>,
+) -> Result<(String, String, OllamaStreamMetrics), String> {
+    stream_ollama_endpoint(
+        client,
+        "/api/chat",
+        payload,
+        model,
+        Some(timeout_secs),
+        cancel,
+        live_telemetry,
+    )
+    .await
 }
 
 pub async fn unload_model(client: &reqwest::Client, model: &str) {
@@ -1294,6 +1474,94 @@ pub async fn unload_model(client: &reqwest::Client, model: &str) {
         .json(&payload)
         .send()
         .await;
+}
+
+pub async fn unload_all_loaded_models() {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return;
+    };
+    let Ok(resp) = client
+        .get(format!("{OLLAMA_BASE_URL}/api/ps"))
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(models) = json.get("models").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for entry in models {
+        let name = entry
+            .get("name")
+            .or_else(|| entry.get("model"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !name.trim().is_empty() {
+            unload_model(&client, name).await;
+        }
+    }
+}
+
+fn normalize_ollama_model_tag(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    if lower.contains(':') {
+        lower
+    } else if !lower.is_empty() {
+        format!("{lower}:latest")
+    } else {
+        lower
+    }
+}
+
+pub async fn prepare_gpu_vram_for_model(target_model: &str) {
+    let target_norm = normalize_ollama_model_tag(target_model);
+    if target_norm.is_empty() {
+        return;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return;
+    };
+    let Ok(resp) = client
+        .get(format!("{OLLAMA_BASE_URL}/api/ps"))
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(models) = json.get("models").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for entry in models {
+        let name = entry
+            .get("name")
+            .or_else(|| entry.get("model"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let loaded_norm = normalize_ollama_model_tag(name);
+        if !loaded_norm.is_empty() && loaded_norm != target_norm {
+            unload_model(&client, name).await;
+        }
+    }
 }
 
 pub fn is_openai_provider(cfg: Option<&OpenAiProviderConfig>) -> bool {
@@ -1405,6 +1673,7 @@ pub async fn call_openai_chat_completion_with_schema(
     want_json: bool,
     json_schema: Option<(&str, serde_json::Value)>,
     cancel: Option<&CancelToken>,
+    live_telemetry: Option<(&AppHandle, &str, &str)>,
 ) -> Result<String, String> {
     if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
         return Err("Proses dibatalkan oleh pengguna.".to_string());
@@ -1465,7 +1734,7 @@ pub async fn call_openai_chat_completion_with_schema(
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": false
+            "stream": true
         });
         let has_format = fmt_opt.is_some();
         if let Some(fmt_val) = fmt_opt {
@@ -1474,23 +1743,56 @@ pub async fn call_openai_chat_completion_with_schema(
             }
         }
 
+        let started = Instant::now();
+        if let Some((app_h, task_name, stage_name)) = live_telemetry {
+            emit_ai_loading_telemetry(app_h, task_name, stage_name, model, "API Eksternal", 1);
+        }
+
         let mut req = client.post(&endpoint).json(&payload);
         if !api_key.is_empty() {
             req = req.bearer_auth(api_key);
         }
 
-        let resp_res = if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => return Err("Proses dibatalkan oleh pengguna.".to_string()),
-                r = req.send() => r,
-            }
-        } else {
-            req.send().await
-        };
+        let send_fut = req.send();
+        tokio::pin!(send_fut);
+        let mut heartbeat = tokio::time::interval(Duration::from_millis(850));
+        heartbeat.tick().await;
 
-        let resp = match resp_res {
-            Ok(r) => r,
-            Err(e) => return Err(format!("Koneksi ke API OpenAI/Router ({model}) gagal: {e}")),
+        let resp = loop {
+            if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => return Err("Proses dibatalkan oleh pengguna.".to_string()),
+                    _ = heartbeat.tick() => {
+                        if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                            emit_ai_loading_telemetry(
+                                app_h,
+                                task_name,
+                                stage_name,
+                                model,
+                                "API Eksternal",
+                                started.elapsed().as_millis() as u64,
+                            );
+                        }
+                    }
+                    r = &mut send_fut => break r.map_err(|e| format!("Koneksi ke API OpenAI/Router ({model}) gagal: {e}"))?,
+                }
+            } else {
+                tokio::select! {
+                    _ = heartbeat.tick() => {
+                        if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                            emit_ai_loading_telemetry(
+                                app_h,
+                                task_name,
+                                stage_name,
+                                model,
+                                "API Eksternal",
+                                started.elapsed().as_millis() as u64,
+                            );
+                        }
+                    }
+                    r = &mut send_fut => break r.map_err(|e| format!("Koneksi ke API OpenAI/Router ({model}) gagal: {e}"))?,
+                }
+            }
         };
 
         let status = resp.status();
@@ -1504,20 +1806,260 @@ pub async fn call_openai_chat_completion_with_schema(
             return Err(format!("API OpenAI/Router ({model}) error {status}: {short_err}"));
         }
 
-        let json_res = if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => return Err("Proses dibatalkan oleh pengguna.".to_string()),
-                j = resp.json::<serde_json::Value>() => j,
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.to_lowercase().contains("text/event-stream"))
+            .unwrap_or(true);
+
+        if !is_sse {
+            let json_res = if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => return Err("Proses dibatalkan oleh pengguna.".to_string()),
+                    j = resp.json::<serde_json::Value>() => j,
+                }
+            } else {
+                resp.json::<serde_json::Value>().await
+            };
+            let val = json_res
+                .map_err(|e| format!("Gagal membaca respon JSON API ({model}): {e}"))?;
+            let wall_ms = (started.elapsed().as_millis() as u64).max(1);
+            let completion_tokens = val
+                .get("usage")
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(|t| t.as_u64());
+            let tok_s = completion_tokens.and_then(|cnt| {
+                if cnt > 0 {
+                    Some(((cnt as f64 / (wall_ms as f64 / 1000.0).max(0.05)) * 10.0).round() / 10.0)
+                } else {
+                    None
+                }
+            });
+            if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                emit_ai_speed_telemetry(
+                    app_h,
+                    task_name,
+                    stage_name,
+                    model,
+                    "API Eksternal",
+                    tok_s,
+                    wall_ms,
+                    completion_tokens,
+                    None,
+                );
             }
+            let content = extract_openai_message_text(&val);
+            if !content.trim().is_empty() {
+                return Ok(content);
+            }
+            last_err = "Respon API kosong.".to_string();
+            continue;
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buffer = String::new();
+        let mut acc_content = String::new();
+        let mut acc_reasoning = String::new();
+        let mut first_token_at: Option<Instant> = None;
+        let mut last_live_emit = Instant::now();
+        let mut streamed_chunks: u64 = 0;
+        let mut usage_completion_tokens: Option<u64> = None;
+
+        loop {
+            if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+                return Err("Proses dibatalkan oleh pengguna.".to_string());
+            }
+            let next_chunk = if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => return Err("Proses dibatalkan oleh pengguna.".to_string()),
+                    _ = heartbeat.tick() => {
+                        if first_token_at.is_none() {
+                            if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                                emit_ai_loading_telemetry(
+                                    app_h,
+                                    task_name,
+                                    stage_name,
+                                    model,
+                                    "API Eksternal",
+                                    started.elapsed().as_millis() as u64,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    item = stream.next() => item,
+                }
+            } else {
+                tokio::select! {
+                    _ = heartbeat.tick() => {
+                        if first_token_at.is_none() {
+                            if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                                emit_ai_loading_telemetry(
+                                    app_h,
+                                    task_name,
+                                    stage_name,
+                                    model,
+                                    "API Eksternal",
+                                    started.elapsed().as_millis() as u64,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    item = stream.next() => item,
+                }
+            };
+
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_res
+                .map_err(|e| format!("Stream error API ({model}): {e}"))?;
+            line_buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(nl) = line_buffer.find('\n') {
+                let raw_line = line_buffer[..nl].trim().to_string();
+                line_buffer = line_buffer[nl + 1..].to_string();
+                if raw_line.is_empty() || raw_line.starts_with(':') {
+                    continue;
+                }
+                let data_str = if let Some(rest) = raw_line.strip_prefix("data:") {
+                    rest.trim()
+                } else {
+                    raw_line.as_str()
+                };
+                if data_str == "[DONE]" {
+                    continue;
+                }
+                let Ok(ev) = serde_json::from_str::<serde_json::Value>(data_str) else {
+                    continue;
+                };
+                if let Some(cnt) = ev
+                    .get("usage")
+                    .and_then(|u| u.get("completion_tokens"))
+                    .and_then(|v| v.as_u64())
+                {
+                    usage_completion_tokens = Some(cnt);
+                }
+                if ev.get("choices").is_none() && ev.get("error").is_some() {
+                    let msg = ev["error"]
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("API error");
+                    return Err(format!("API OpenAI/Router ({model}): {msg}"));
+                }
+                let delta = ev
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"));
+                if let Some(d) = delta {
+                    let piece_c = d.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let piece_r = d
+                        .get("reasoning_content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !piece_c.is_empty() || !piece_r.is_empty() {
+                        let is_first = first_token_at.is_none();
+                        if is_first {
+                            first_token_at = Some(Instant::now());
+                        }
+                        streamed_chunks += 1;
+                        if !piece_c.is_empty() {
+                            acc_content.push_str(piece_c);
+                        }
+                        if !piece_r.is_empty() {
+                            acc_reasoning.push_str(piece_r);
+                        }
+                        if let (Some((app_h, task_name, stage_name)), Some(ft)) =
+                            (live_telemetry, first_token_at)
+                        {
+                            if is_first
+                                || (streamed_chunks >= 2
+                                    && last_live_emit.elapsed().as_millis() >= 250)
+                            {
+                                last_live_emit = Instant::now();
+                                let gen_secs = ft.elapsed().as_secs_f64().max(0.08);
+                                let tok_est = usage_completion_tokens.unwrap_or(streamed_chunks);
+                                let live_tps =
+                                    ((tok_est as f64 / gen_secs) * 10.0).round() / 10.0;
+                                emit_ai_speed_telemetry(
+                                    app_h,
+                                    task_name,
+                                    stage_name,
+                                    model,
+                                    "API Eksternal",
+                                    Some(live_tps),
+                                    (started.elapsed().as_millis() as u64).max(1),
+                                    Some(tok_est),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let fallback_txt = extract_openai_message_text(&ev);
+                    if !fallback_txt.trim().is_empty() && acc_content.is_empty() {
+                        acc_content = fallback_txt;
+                    }
+                }
+            }
+        }
+
+        if !line_buffer.trim().is_empty() && acc_content.is_empty() {
+            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(line_buffer.trim()) {
+                if let Some(cnt) = ev
+                    .get("usage")
+                    .and_then(|u| u.get("completion_tokens"))
+                    .and_then(|v| v.as_u64())
+                {
+                    usage_completion_tokens = Some(cnt);
+                }
+                let fallback_txt = extract_openai_message_text(&ev);
+                if !fallback_txt.trim().is_empty() {
+                    acc_content = fallback_txt;
+                }
+            }
+        }
+
+        let final_text = if !acc_content.trim().is_empty() {
+            acc_content
         } else {
-            resp.json::<serde_json::Value>().await
+            acc_reasoning
         };
 
-        let val = json_res
-            .map_err(|e| format!("Gagal membaca respon JSON API ({model}): {e}"))?;
-        let content = extract_openai_message_text(&val);
-        if !content.trim().is_empty() {
-            return Ok(content);
+        if !final_text.trim().is_empty() {
+            let wall_ms = (started.elapsed().as_millis() as u64).max(1);
+            let final_tokens = usage_completion_tokens.or(if streamed_chunks > 0 {
+                Some(streamed_chunks)
+            } else {
+                None
+            });
+            let final_tps = final_tokens.and_then(|cnt| {
+                let gen_s = first_token_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(wall_ms as f64 / 1000.0)
+                    .max(0.08);
+                if cnt > 0 {
+                    Some(((cnt as f64 / gen_s) * 10.0).round() / 10.0)
+                } else {
+                    None
+                }
+            });
+            if let Some((app_h, task_name, stage_name)) = live_telemetry {
+                emit_ai_speed_telemetry(
+                    app_h,
+                    task_name,
+                    stage_name,
+                    model,
+                    "API Eksternal",
+                    final_tps,
+                    wall_ms,
+                    final_tokens,
+                    None,
+                );
+            }
+            return Ok(final_text);
         }
         last_err = "Respon API kosong.".to_string();
     }
@@ -1540,6 +2082,7 @@ pub async fn call_openai_chat_completion(
     max_tokens: u32,
     want_json: bool,
     cancel: Option<&CancelToken>,
+    live_telemetry: Option<(&AppHandle, &str, &str)>,
 ) -> Result<String, String> {
     call_openai_chat_completion_with_schema(
         client,
@@ -1553,6 +2096,7 @@ pub async fn call_openai_chat_completion(
         want_json,
         None,
         cancel,
+        live_telemetry,
     )
     .await
 }
@@ -1636,7 +2180,6 @@ pub async fn analyze_frame_vision(
 ) -> Result<VisionAnalysisResult, String> {
     let system_prompt = "You analyze video clips for 9:16 vertical short videos. The image may be a 3-panel sequence (Left=Start, Center=Mid, Right=End) of one video clip or a single frame. Evaluate motion stability, subject position, and shot framing. ONLY set is_usable=false for completely pitch-black screens, blank screens, or static text-only outro/end cards with no real scene. Keep is_usable=true and has_large_text=false for normal action, people, objects, food, gaming, travel, small subtitles, corner watermarks, UI/HUD, or signs. Set shot_type to CLOSEUP|MEDIUM|WIDE|ACTION, focus_x_pct (0=far left, 50=center, 100=far right) to keep the main subject centered in 9:16 crop, and visual_keywords as 3-5 short bilingual English+Indonesian keywords describing the scene. Reply strictly in JSON: {\"is_usable\":bool,\"has_large_text\":bool,\"visual_score\":1-10,\"hook_potential\":1-10,\"energy_score\":1-10,\"shot_type\":\"CLOSEUP|MEDIUM|WIDE|ACTION\",\"focus_x_pct\":0-100,\"visual_keywords\":[\"word1\",\"kata2\"],\"vibe_tag\":\"1-2 words\",\"action_description\":\"short 1 sentence\",\"suggested_role\":\"HOOK|BODY|OUTRO\",\"short_tag\":\"2 words\"}";
     let prompt = format!("Evaluate this clip under user rule: {director_rules}");
-    let call_started = Instant::now();
 
     let raw_text = if is_openai_provider(ai_config) {
         let cfg = ai_config.unwrap();
@@ -1673,7 +2216,8 @@ pub async fn analyze_frame_vision(
                 "short_tag": { "type": "string" }
             }
         });
-        let res_txt = call_openai_chat_completion_with_schema(
+        let live_ctx = telemetry_app.map(|a| (a, "autocut", "Vision AI"));
+        call_openai_chat_completion_with_schema(
             client,
             cfg,
             model,
@@ -1685,13 +2229,9 @@ pub async fn analyze_frame_vision(
             true,
             Some(("vision_analysis", vision_schema)),
             cancel,
+            live_ctx,
         )
-        .await?;
-        if let Some(app_h) = telemetry_app {
-            let wall_ms = (call_started.elapsed().as_millis() as u64).max(1);
-            emit_ai_speed_telemetry(app_h, "autocut", "Vision AI", model, "API Eksternal", None, wall_ms, None, None);
-        }
-        res_txt
+        .await?
     } else {
         let bytes = fs::read(frame_path)
             .map_err(|e| format!("Gagal membaca frame {:?}: {e}", frame_path))?;
@@ -2457,6 +2997,7 @@ pub async fn generate_storyline_json(
                 }
             }
         });
+        let live_ctx = telemetry_app.map(|a| (a, "autocut", "Director AI"));
         match call_openai_chat_completion_with_schema(
             client,
             cfg,
@@ -2469,6 +3010,7 @@ pub async fn generate_storyline_json(
             true,
             Some(("storyline_plan", storyline_schema)),
             cancel,
+            live_ctx,
         )
         .await
         {
@@ -2701,6 +3243,7 @@ pub async fn proofread_subtitle_cues_with_ai(
                     }
                 }
             });
+            let live_ctx = telemetry_app.map(|a| (a, "subtitle", "AI Proofread"));
             call_openai_chat_completion_with_schema(
                 &client,
                 cfg,
@@ -2713,6 +3256,7 @@ pub async fn proofread_subtitle_cues_with_ai(
                 true,
                 Some(("subtitle_proofread", schema)),
                 cancel,
+                live_ctx,
             )
             .await
             .ok()
@@ -2722,7 +3266,7 @@ pub async fn proofread_subtitle_cues_with_ai(
                 "system": system_prompt,
                 "prompt": prompt,
                 "format": "json",
-                "stream": false,
+                "stream": true,
                 "keep_alive": "2m",
                 "options": {
                     "temperature": 0.1,
@@ -2730,41 +3274,39 @@ pub async fn proofread_subtitle_cues_with_ai(
                     "num_predict": 900
                 }
             });
-            let call_started = Instant::now();
-            let req_fut = client
-                .post(format!("{OLLAMA_BASE_URL}/api/generate"))
-                .json(&payload)
-                .send();
-            let resp_opt = if let Some(tok) = cancel {
-                tokio::select! {
-                    _ = tok.cancelled() => return updates,
-                    r = req_fut => r.ok(),
-                }
-            } else {
-                req_fut.await.ok()
-            };
-            if let Some(resp) = resp_opt {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<serde_json::Value>().await {
-                        if let Some(app_h) = telemetry_app {
-                            emit_ai_telemetry_from_ollama_value(
-                                app_h,
-                                "subtitle",
-                                "AI Proofread",
-                                director_model,
-                                &val,
-                                call_started.elapsed().as_millis() as u64,
-                            );
-                        }
-                        val.get("response").and_then(|s| s.as_str()).map(|s| s.to_string())
-                    } else {
-                        None
+            prepare_gpu_vram_for_model(director_model).await;
+            let live_ctx = telemetry_app.map(|a| (a, "subtitle", "AI Proofread"));
+            match run_ollama_generate_streaming_with_metrics(
+                client,
+                &payload,
+                director_model,
+                cancel,
+                live_ctx,
+            )
+            .await
+            {
+                Ok((txt, metrics)) => {
+                    if let Some(app_h) = telemetry_app {
+                        emit_ai_speed_telemetry(
+                            app_h,
+                            "subtitle",
+                            "AI Proofread",
+                            director_model,
+                            "Ollama Lokal",
+                            metrics.tokens_per_sec,
+                            metrics.latency_ms,
+                            metrics.eval_tokens,
+                            None,
+                        );
                     }
-                } else {
+                    Some(txt)
+                }
+                Err(_) => {
+                    if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+                        return updates;
+                    }
                     None
                 }
-            } else {
-                None
             }
         };
 

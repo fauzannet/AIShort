@@ -21,6 +21,7 @@ import type {
   VisualCandidate,
   VisualOverlayCue,
   VisualStylePreset,
+  WhisperComputeDevice,
   WhisperModelStatus,
 } from "../types/editor";
 
@@ -202,6 +203,7 @@ export async function generateAutoSubtitles(payload: {
   directorRules?: string;
   directorModel?: string;
   aiConfig?: OpenAiProviderConfig;
+  computeDevice?: WhisperComputeDevice;
 }): Promise<GenerateSubtitlesResponse> {
   return invoke<GenerateSubtitlesResponse>("generate_auto_subtitles", { request: payload });
 }

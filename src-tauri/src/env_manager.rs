@@ -197,6 +197,12 @@ pub struct HardwareInfo {
     pub recommended_vision_model: String,
     pub recommended_director_model: String,
     pub recommendation_reason: String,
+    pub whisper_cuda_supported: bool,
+    pub whisper_cuda_ready: bool,
+    pub whisper_vulkan_supported: bool,
+    pub whisper_recommended_device: String,
+    pub whisper_recommended_model: String,
+    pub whisper_recommendation_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1271,7 +1277,81 @@ fn recommend_models_for_hardware(
     )
 }
 
-fn gather_hardware_info(ffmpeg_bin: Option<&Path>, state: &AppState) -> HardwareInfo {
+fn recommend_whisper_for_hardware(
+    cpu_brand: &str,
+    cpu_cores: usize,
+    ram_gb: f64,
+    gpu_name: &str,
+    gpu_vram_gb: Option<f64>,
+    storage_root: &Path,
+) -> (bool, bool, bool, String, String, String) {
+    let vram = gpu_vram_gb.unwrap_or(0.0);
+    let cuda_supported = crate::subtitle_engine::detect_nvidia_cuda_major().is_some();
+    let cuda_ready = crate::subtitle_engine::resolve_whisper_cuda_cli_path(storage_root).is_some();
+    let vulkan_supported = crate::subtitle_engine::resolve_whisper_vulkan_available(storage_root);
+
+    let rec_device = if cuda_supported {
+        "cuda".to_string()
+    } else if vulkan_supported {
+        "vulkan".to_string()
+    } else {
+        "cpu".to_string()
+    };
+
+    let rec_model = if cuda_supported {
+        if vram >= 7.5 {
+            "large-v3".to_string()
+        } else if vram >= 3.5 || vram == 0.0 {
+            "large-v3-turbo".to_string()
+        } else {
+            "small".to_string()
+        }
+    } else if ram_gb >= 12.0 {
+        "small".to_string()
+    } else {
+        "base".to_string()
+    };
+
+    let vram_text = if vram > 0.0 {
+        format!(" ({vram:.1} GB VRAM)")
+    } else {
+        String::new()
+    };
+
+    let reason = if cuda_supported {
+        let cuda_note = if cuda_ready {
+            "modul CUDA sudah terpasang"
+        } else {
+            "modul CUDA (~438 MB) akan diunduh otomatis saat Auto Caption pertama"
+        };
+        format!(
+            "Terdeteksi {gpu_name}{vram_text} + {cpu_brand} ({cpu_cores} core) — mode GPU CUDA direkomendasikan dengan model {rec_model} ({cuda_note})."
+        )
+    } else if vulkan_supported {
+        format!(
+            "Terdeteksi {gpu_name}{vram_text} + {cpu_brand} ({cpu_cores} core) — GPU Vulkan siap mengakselerasi Whisper dengan model {rec_model}."
+        )
+    } else {
+        format!(
+            "Terdeteksi {cpu_brand} ({cpu_cores} core, {ram_gb:.1} GB RAM) tanpa GPU CUDA/Vulkan — mode CPU disarankan memakai model {rec_model}."
+        )
+    };
+
+    (
+        cuda_supported,
+        cuda_ready,
+        vulkan_supported,
+        rec_device,
+        rec_model,
+        reason,
+    )
+}
+
+fn gather_hardware_info(
+    ffmpeg_bin: Option<&Path>,
+    state: &AppState,
+    storage_root: &Path,
+) -> HardwareInfo {
     let mut sys = System::new_all();
     sys.refresh_all();
 
@@ -1291,6 +1371,22 @@ fn gather_hardware_info(ffmpeg_bin: Option<&Path>, state: &AppState) -> Hardware
 
     let (device_tier, recommended_vision_model, recommended_director_model, recommendation_reason) =
         recommend_models_for_hardware(is_gpu_accelerated, &gpu_name, gpu_vram_gb, ram_gb);
+
+    let (
+        whisper_cuda_supported,
+        whisper_cuda_ready,
+        whisper_vulkan_supported,
+        whisper_recommended_device,
+        whisper_recommended_model,
+        whisper_recommendation_reason,
+    ) = recommend_whisper_for_hardware(
+        &cpu_brand,
+        cpu_cores,
+        ram_gb,
+        &gpu_name,
+        gpu_vram_gb,
+        storage_root,
+    );
 
     if let Ok(mut g) = state.selected_encoder.lock() {
         *g = selected_encoder.clone();
@@ -1314,6 +1410,12 @@ fn gather_hardware_info(ffmpeg_bin: Option<&Path>, state: &AppState) -> Hardware
         recommended_vision_model,
         recommended_director_model,
         recommendation_reason,
+        whisper_cuda_supported,
+        whisper_cuda_ready,
+        whisper_vulkan_supported,
+        whisper_recommended_device,
+        whisper_recommended_model,
+        whisper_recommendation_reason,
     }
 }
 
@@ -1398,7 +1500,7 @@ async fn collect_environment_status(
         }
     }
 
-    let hardware = gather_hardware_info(ffmpeg_bin.as_deref(), state);
+    let hardware = gather_hardware_info(ffmpeg_bin.as_deref(), state, &storage_root);
     let ffmpeg_installed = ffmpeg_bin.is_some();
     let ffprobe_installed = ffprobe_bin.is_some();
     let ollama_installed = ollama_bin.is_some() || ollama_running;
@@ -1751,6 +1853,34 @@ fn scan_or_clean_download_cache(
                     .unwrap_or("")
                     .to_lowercase();
                 if !name.ends_with(".part") {
+                    continue;
+                }
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if delete {
+                    if fs::remove_file(&p).is_err() {
+                        total = total.saturating_add(sz);
+                    }
+                } else {
+                    total = total.saturating_add(sz);
+                }
+            }
+        }
+    }
+
+    let whisper_cuda_dir = storage_root.join("whisper-cuda-runtime");
+    if whisper_cuda_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&whisper_cuda_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !(name.ends_with(".part") || name.ends_with(".zip")) {
                     continue;
                 }
                 let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);

@@ -34,11 +34,13 @@ import type {
   VisualOverlayCue,
   VisualSfxProgressEvent,
   VisualStylePreset,
+  WhisperComputeDevice,
   WhisperModelStatus,
 } from "../types/editor";
 import {
   formatBytes,
   formatProcessDurationId,
+  resolveWhisperEffectiveDeviceLabel,
 } from "../lib/formatters";
 import {
   autoGenerateCut,
@@ -173,6 +175,7 @@ interface EditorState {
   subtitlePresets: SubtitleStylePreset[];
   subtitleModelId: string;
   subtitleLanguage: string;
+  subtitleDevice: WhisperComputeDevice;
   whisperModels: WhisperModelStatus[];
   isGeneratingSubtitles: boolean;
   isDownloadingWhisperModel: boolean;
@@ -328,6 +331,7 @@ interface EditorState {
   clearVisualCues: () => void;
   setSubtitleModelId: (modelId: string) => void;
   setSubtitleLanguage: (lang: string) => void;
+  setSubtitleDevice: (device: WhisperComputeDevice) => void;
   setSubtitleProgress: (evt: SubtitleProgressEvent | null) => void;
   refreshWhisperModels: () => Promise<void>;
   runDownloadWhisperModel: (modelId: string) => Promise<void>;
@@ -564,6 +568,7 @@ interface SavedAiProviderSettings {
   aiImageGenFallback: boolean;
   subtitleModelId: string;
   subtitleLanguage: string;
+  subtitleDevice: WhisperComputeDevice;
 }
 
 const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
@@ -579,6 +584,7 @@ const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
   aiImageGenFallback: false,
   subtitleModelId: "small",
   subtitleLanguage: "id",
+  subtitleDevice: "auto",
 };
 
 const WHISPER_QUALITY_ORDER = [
@@ -641,6 +647,12 @@ function loadSavedAiProviderSettings(): SavedAiProviderSettings {
         typeof parsed.subtitleLanguage === "string" && parsed.subtitleLanguage.trim()
           ? parsed.subtitleLanguage
           : DEFAULT_AI_PROVIDER_SETTINGS.subtitleLanguage,
+      subtitleDevice:
+        parsed.subtitleDevice === "cuda" ||
+        parsed.subtitleDevice === "vulkan" ||
+        parsed.subtitleDevice === "cpu"
+          ? parsed.subtitleDevice
+          : "auto",
     };
   } catch {
     return DEFAULT_AI_PROVIDER_SETTINGS;
@@ -944,6 +956,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   subtitlePresets: loadSavedSubtitlePresets(),
   subtitleModelId: initialAiSettings.subtitleModelId,
   subtitleLanguage: initialAiSettings.subtitleLanguage,
+  subtitleDevice: initialAiSettings.subtitleDevice,
   whisperModels: [],
   isGeneratingSubtitles: false,
   isDownloadingWhisperModel: false,
@@ -1496,6 +1509,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set(() => {
       persistAiProviderSettings({ subtitleLanguage: lang });
       return { subtitleLanguage: lang };
+    }),
+  setSubtitleDevice: (device) =>
+    set(() => {
+      persistAiProviderSettings({ subtitleDevice: device });
+      return { subtitleDevice: device };
     }),
   setSubtitleProgress: (evt) =>
     set((state) => {
@@ -2927,6 +2945,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       activeRawPreviewId,
       subtitleModelId,
       subtitleLanguage,
+      subtitleDevice,
+      envStatus,
     } = get();
 
     if (!masterAudio && audioClips.length === 0 && timelineClips.length === 0 && rawVideos.length > 0) {
@@ -2965,7 +2985,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       processStartedAt: state.isRunningFullAutoEdit ? state.processStartedAt ?? stepStartedAt : stepStartedAt,
       subtitleProgress: {
         pct: 5,
-        message: "Menyiapkan engine Whisper Auto-Caption...",
+        message: `Menyiapkan Whisper (${subtitleModelId} • ${resolveWhisperEffectiveDeviceLabel(subtitleDevice, envStatus?.hardware)})...`,
         done: false,
         error: null,
       },
@@ -2984,6 +3004,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         directorRules: directorRules || undefined,
         directorModel: selectedDirectorModel || undefined,
         aiConfig,
+        computeDevice: subtitleDevice,
       });
       if (get().processEpoch !== runEpoch) return false;
       const elapsedText = formatProcessDurationId((Date.now() - stepStartedAt) / 1000);

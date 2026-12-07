@@ -12,7 +12,11 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { getTimelineTotalDuration, useEditorStore } from "./store/useEditorStore";
-import { formatElapsedClock } from "./lib/formatters";
+import {
+  formatElapsedClock,
+  formatTelemetrySpeedSummary,
+  resolveWhisperEffectiveDeviceLabel,
+} from "./lib/formatters";
 
 const ProcessElapsedTimer: React.FC<{ startedAt: number | null }> = ({ startedAt }) => {
   const [now, setNow] = useState(() => Date.now());
@@ -79,6 +83,8 @@ export function App() {
     selectedVisionModel,
     selectedDirectorModel,
     subtitleModelId,
+    subtitleDevice,
+    envStatus,
     processStartedAt,
     autosaveDraftAvailable,
     checkAutosaveDraft,
@@ -121,6 +127,8 @@ export function App() {
       selectedVisionModel: s.selectedVisionModel,
       selectedDirectorModel: s.selectedDirectorModel,
       subtitleModelId: s.subtitleModelId,
+      subtitleDevice: s.subtitleDevice,
+      envStatus: s.envStatus,
       processStartedAt: s.processStartedAt,
       autosaveDraftAvailable: s.autosaveDraftAvailable,
       checkAutosaveDraft: s.checkAutosaveDraft,
@@ -481,6 +489,9 @@ export function App() {
           if (tier.includes("Cepat") || tier.includes("Bagus")) {
             return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
           }
+          if (tier.includes("Menyiapkan") || tier.includes("Memuat")) {
+            return "border-sky-500/40 bg-sky-500/15 text-sky-300";
+          }
           if (tier.includes("Sedang")) {
             return "border-amber-500/40 bg-amber-500/15 text-amber-300";
           }
@@ -488,18 +499,26 @@ export function App() {
         };
         const inspectorBtnTone = !relevantTelemetry
           ? "border-amber-400/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
-          : relevantTelemetry.speedTier.includes("Lambat")
-            ? "border-rose-400/50 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
-            : relevantTelemetry.speedTier.includes("Sedang")
-              ? "border-amber-400/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
-              : "border-emerald-400/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25";
+          : relevantTelemetry.speedTier.includes("Menyiapkan") || relevantTelemetry.speedTier.includes("Memuat")
+            ? "border-sky-400/45 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25"
+            : relevantTelemetry.speedTier.includes("Lambat")
+              ? "border-rose-400/50 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+              : relevantTelemetry.speedTier.includes("Sedang")
+                ? "border-amber-400/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                : "border-emerald-400/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25";
 
         const renderSpeedSummaryLine = () => {
           if (!relevantTelemetry) {
             const cfgModel =
               activeTask === "subtitle"
-                ? `whisper-${subtitleModelId}`
-                : selectedDirectorModel || selectedVisionModel || "AI Lokal";
+                ? `whisper-${subtitleModelId} (${resolveWhisperEffectiveDeviceLabel(subtitleDevice, envStatus?.hardware)})`
+                : activeTask === "autocut"
+                  ? autoCutProgress?.stage === "vision"
+                    ? selectedVisionModel || selectedDirectorModel || "Vision AI"
+                    : selectedDirectorModel || selectedVisionModel || "Director AI"
+                  : (visualSfxProgress?.message ?? "").toLowerCase().includes("vision")
+                    ? selectedVisionModel || selectedDirectorModel || "Vision AI"
+                    : selectedDirectorModel || selectedVisionModel || "AI Lokal";
             return (
               <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
                 <span className="inline-flex items-center gap-1 truncate">
@@ -507,23 +526,27 @@ export function App() {
                   <span className="truncate">Memuat / memproses {cfgModel}...</span>
                 </span>
                 <span className="font-mono text-[9px] text-zinc-500 shrink-0">
-                  {aiProvider === "openai" ? "API" : "Lokal"}
+                  {activeTask === "subtitle"
+                    ? subtitleDevice.toUpperCase()
+                    : aiProvider === "openai"
+                      ? "API"
+                      : "Lokal"}
                 </span>
               </div>
             );
           }
-          const speedLabel =
-            relevantTelemetry.tokensPerSec != null
-              ? `${relevantTelemetry.tokensPerSec.toFixed(1)} tok/s`
-              : relevantTelemetry.realtimeFactor != null
-                ? `${relevantTelemetry.realtimeFactor.toFixed(1)}x speed`
-                : `${(relevantTelemetry.latencyMs / 1000).toFixed(1)}s`;
+          const speedLabel = formatTelemetrySpeedSummary(relevantTelemetry);
           return (
             <div className="flex items-center justify-between gap-2 text-[10px]">
               <span className="inline-flex items-center gap-1 min-w-0 text-zinc-300">
                 <Gauge className="h-3 w-3 text-[#8dbec7] shrink-0" />
-                <span className="font-mono font-semibold text-zinc-100 shrink-0">{speedLabel}</span>
-                <span className="truncate text-zinc-400">• {relevantTelemetry.model}</span>
+                <span className="font-mono font-semibold text-zinc-100 shrink-0">
+                  {speedLabel}
+                  {relevantTelemetry.evalTokens ? ` (${relevantTelemetry.evalTokens} tok)` : ""}
+                </span>
+                <span className="truncate text-zinc-400">
+                  • {relevantTelemetry.model} ({relevantTelemetry.provider})
+                </span>
               </span>
               <span className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold shrink-0 ${tierBadgeClass(relevantTelemetry.speedTier)}`}>
                 {relevantTelemetry.speedTier}
@@ -673,12 +696,8 @@ export function App() {
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-zinc-400">Kecepatan &amp; Latensi</span>
                                 <span className="font-mono font-semibold text-[#8dbec7]">
-                                  {relevantTelemetry.tokensPerSec != null
-                                    ? `${relevantTelemetry.tokensPerSec.toFixed(1)} tok/s`
-                                    : relevantTelemetry.realtimeFactor != null
-                                      ? `${relevantTelemetry.realtimeFactor.toFixed(1)}x speed`
-                                      : "Aktif"}{" "}
-                                  • {(relevantTelemetry.latencyMs / 1000).toFixed(2)}s
+                                  {formatTelemetrySpeedSummary(relevantTelemetry)} •{" "}
+                                  {(relevantTelemetry.latencyMs / 1000).toFixed(2)}s
                                   {relevantTelemetry.evalTokens ? ` (${relevantTelemetry.evalTokens} tok)` : ""}
                                 </span>
                               </div>
@@ -708,11 +727,7 @@ export function App() {
                                     {item.stage}: <span className="font-mono text-zinc-100">{item.model}</span>
                                   </span>
                                   <span className="font-mono shrink-0 text-[#8dbec7]">
-                                    {item.tokensPerSec != null
-                                      ? `${item.tokensPerSec.toFixed(1)} tok/s`
-                                      : item.realtimeFactor != null
-                                        ? `${item.realtimeFactor.toFixed(1)}x`
-                                        : `${(item.latencyMs / 1000).toFixed(1)}s`}
+                                    {formatTelemetrySpeedSummary(item)}
                                   </span>
                                 </div>
                               ))}

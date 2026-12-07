@@ -23,7 +23,12 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "../store/useEditorStore";
-import { formatBytes, formatDownloadSpeed } from "../lib/formatters";
+import {
+  formatBytes,
+  formatDownloadSpeed,
+  resolveWhisperEffectiveDeviceLabel,
+} from "../lib/formatters";
+import type { WhisperComputeDevice } from "../types/editor";
 
 const WHISPER_META: Record<
   string,
@@ -101,6 +106,8 @@ export const ModelManagerModal: React.FC = () => {
     whisperModels,
     subtitleModelId,
     setSubtitleModelId,
+    subtitleDevice,
+    setSubtitleDevice,
     isGeneratingSubtitles,
     isDownloadingWhisperModel,
     downloadingWhisperModelId,
@@ -152,6 +159,8 @@ export const ModelManagerModal: React.FC = () => {
       whisperModels: s.whisperModels,
       subtitleModelId: s.subtitleModelId,
       setSubtitleModelId: s.setSubtitleModelId,
+      subtitleDevice: s.subtitleDevice,
+      setSubtitleDevice: s.setSubtitleDevice,
       isGeneratingSubtitles: s.isGeneratingSubtitles,
       isDownloadingWhisperModel: s.isDownloadingWhisperModel,
       downloadingWhisperModelId: s.downloadingWhisperModelId,
@@ -255,6 +264,21 @@ export const ModelManagerModal: React.FC = () => {
   const activeWhisper =
     whisperCatalog.find((m) => m.id === subtitleModelId) ?? whisperCatalog[2];
   const whisperBusy = isDownloadingWhisperModel || isGeneratingSubtitles;
+  const recommendedWhisperModel = hw?.whisperRecommendedModel ?? "small";
+  const recommendedWhisperEntry = whisperCatalog.find(
+    (m) => m.id === recommendedWhisperModel
+  );
+
+  const handleApplyWhisperRecommendation = async () => {
+    setSubtitleModelId(recommendedWhisperModel);
+    const recDev = hw?.whisperRecommendedDevice;
+    if (recDev === "cuda" || recDev === "vulkan" || recDev === "cpu") {
+      setSubtitleDevice("auto");
+    }
+    if (!recommendedWhisperEntry?.installed) {
+      await runDownloadWhisperModel(recommendedWhisperModel);
+    }
+  };
 
   const renderStockImageKeysCard = () => (
     <div className="rounded-lg border border-[#2c2c32] bg-[#141416] p-4 space-y-3">
@@ -978,6 +1002,68 @@ export const ModelManagerModal: React.FC = () => {
             </>
           ) : (
             <>
+              {hw && (
+                <div className="rounded-lg border border-violet-500/35 bg-[#171422] p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-violet-300">
+                      <Sparkles className="h-4 w-4" />
+                      <span>Deteksi Hardware &amp; Rekomendasi Whisper</span>
+                    </div>
+                    <span className="inline-flex items-center gap-1.5 rounded bg-[#242429] border border-[#32323a] px-2 py-0.5 text-[11px] text-zinc-300">
+                      <Cpu className="h-3 w-3 text-violet-300" />
+                      {hw.gpuName}
+                      {hw.gpuVramGb ? ` • ${hw.gpuVramGb.toFixed(1)} GB VRAM` : ""}
+                      {` • ${hw.cpuCores} Core CPU • ${hw.ramGb.toFixed(1)} GB RAM`}
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-zinc-300 leading-relaxed">
+                    {hw.whisperRecommendationReason ||
+                      `Terdeteksi ${hw.gpuName} dan ${hw.cpuBrand} (${hw.cpuCores} core).`}
+                  </p>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="rounded bg-[#1b1b20] border border-[#2c2c34] px-2.5 py-1 text-zinc-200">
+                        Rekomendasi Model:{" "}
+                        <strong className="text-violet-300">{recommendedWhisperModel}</strong>
+                      </span>
+                      <span
+                        className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                          hw.whisperCudaSupported
+                            ? hw.whisperCudaReady
+                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                              : "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                            : hw.whisperVulkanSupported
+                              ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                              : "border-zinc-600/40 bg-zinc-800/70 text-zinc-300"
+                        }`}
+                      >
+                        {hw.whisperCudaSupported
+                          ? hw.whisperCudaReady
+                            ? "NVIDIA CUDA Siap"
+                            : "CUDA Tersedia (Auto-Download)"
+                          : hw.whisperVulkanSupported
+                            ? "GPU Vulkan Siap"
+                            : "Mode CPU"}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleApplyWhisperRecommendation()}
+                      disabled={whisperBusy}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-violet-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-400 disabled:opacity-40 transition"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {recommendedWhisperEntry?.installed
+                        ? "Gunakan Rekomendasi"
+                        : "Download & Pakai Rekomendasi"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="rounded-lg border border-violet-500/35 bg-[#171522] p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-violet-300">
@@ -1000,6 +1086,45 @@ export const ModelManagerModal: React.FC = () => {
                       "Perlu Diunduh"
                     )}
                   </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-zinc-400">
+                      Device Proses (Tersimpan Otomatis)
+                    </div>
+                    <select
+                      value={subtitleDevice}
+                      onChange={(e) =>
+                        setSubtitleDevice(e.target.value as WhisperComputeDevice)
+                      }
+                      disabled={whisperBusy}
+                      className="w-full rounded-md border border-[#32323a] bg-[#1b1b22] px-3 py-1.5 text-xs text-zinc-100 focus:border-violet-400 focus:outline-none disabled:opacity-40"
+                    >
+                      <option value="auto">
+                        Auto (Prioritas GPU CUDA → Vulkan → CPU)
+                      </option>
+                      <option value="cuda">
+                        GPU NVIDIA CUDA{" "}
+                        {hw?.whisperCudaSupported ? `(${hw.gpuName})` : "(Jika Tersedia)"}
+                      </option>
+                      <option value="vulkan">
+                        GPU Vulkan {hw?.whisperVulkanSupported ? "(Siap)" : "(Fallback CPU)"}
+                      </option>
+                      <option value="cpu">
+                        CPU Only {hw?.cpuCores ? `(${hw.cpuCores} core)` : ""}
+                      </option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1 flex flex-col justify-end">
+                    <div className="text-[11px] font-medium text-zinc-400">
+                      Target Eksekusi Saat Proses
+                    </div>
+                    <div className="rounded-md border border-[#2c2c34] bg-[#141418] px-3 py-1.5 text-xs font-mono text-violet-200 truncate">
+                      {resolveWhisperEffectiveDeviceLabel(subtitleDevice, hw)}
+                    </div>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 text-xs">

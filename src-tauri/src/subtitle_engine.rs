@@ -3,7 +3,8 @@ use crate::env_manager::{
     get_storage_root, kill_pid_tree, AppState, CancelToken,
 };
 use crate::ollama_manager::{
-    emit_ai_speed_telemetry, proofread_subtitle_cues_with_ai, OpenAiProviderConfig,
+    emit_ai_loading_telemetry, emit_ai_speed_telemetry, proofread_subtitle_cues_with_ai,
+    unload_all_loaded_models, OpenAiProviderConfig,
 };
 use crate::video_engine::{AudioTimelineClip, TimelineClip};
 use futures_util::StreamExt;
@@ -73,6 +74,8 @@ pub struct GenerateSubtitlesRequest {
     pub director_model: Option<String>,
     #[serde(default)]
     pub ai_config: Option<OpenAiProviderConfig>,
+    #[serde(default)]
+    pub compute_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,6 +435,259 @@ async fn ensure_whisper_model(
         .map_err(|e| format!("Gagal menyimpan model Whisper: {e}"))?;
 
     Ok(dest)
+}
+
+pub fn detect_nvidia_cuda_major() -> Option<u32> {
+    let out = create_std_command("nvidia-smi").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(idx) = stdout.find("CUDA Version:") {
+        let after = stdout[idx + "CUDA Version:".len()..].trim_start();
+        let ver_token = after.split_whitespace().next().unwrap_or("");
+        if let Some(major_str) = ver_token.split('.').next() {
+            if let Ok(major) = major_str.parse::<u32>() {
+                return Some(major);
+            }
+        }
+    }
+    Some(12)
+}
+
+pub fn resolve_whisper_vulkan_available(storage_root: &Path) -> bool {
+    resolve_whisper_cli_path(storage_root)
+        .and_then(|cli| cli.parent().map(|d| d.join("ggml-vulkan.dll").is_file()))
+        .unwrap_or(false)
+}
+
+pub fn resolve_whisper_cuda_cli_path(storage_root: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "whisper-cli.exe"
+    } else {
+        "whisper-cli"
+    };
+    let cuda_lib = if cfg!(target_os = "windows") {
+        "ggml-cuda.dll"
+    } else if cfg!(target_os = "macos") {
+        "libggml-cuda.dylib"
+    } else {
+        "libggml-cuda.so"
+    };
+
+    let mut dirs = vec![
+        storage_root.join("whisper-cuda-runtime"),
+        storage_root.join("whisper-runtime"),
+    ];
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            dirs.push(exe_dir.join("whisper-cuda-runtime"));
+            dirs.push(exe_dir.join("whisper-runtime"));
+            dirs.push(exe_dir.join("resources").join("whisper-runtime"));
+        }
+    }
+
+    for dir in dirs {
+        let cli = dir.join(exe_name);
+        if cli.is_file() && dir.join(cuda_lib).is_file() {
+            return Some(cli);
+        }
+    }
+    None
+}
+
+fn extract_whisper_cuda_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let file = fs::File::open(archive_path).map_err(|e| format!("Gagal membuka zip CUDA: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Archive zip CUDA tidak valid: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Gagal membaca entri zip CUDA: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let Some(file_name) = rel_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = file_name.to_lowercase();
+        if !(lower.ends_with(".exe") || lower.ends_with(".dll")) {
+            continue;
+        }
+        let out_path = dest_dir.join(file_name);
+        let mut out_file = fs::File::create(&out_path)
+            .map_err(|e| format!("Gagal mengekstrak {file_name}: {e}"))?;
+        std::io::copy(&mut entry, &mut out_file)
+            .map_err(|e| format!("Gagal menulis {file_name}: {e}"))?;
+    }
+    Ok(())
+}
+
+async fn ensure_whisper_cuda_runtime(
+    app: &AppHandle,
+    storage_root: &Path,
+    cuda_major: u32,
+    cancel: &CancelToken,
+) -> Result<PathBuf, String> {
+    if let Some(existing) = resolve_whisper_cuda_cli_path(storage_root) {
+        return Ok(existing);
+    }
+    if !cfg!(target_os = "windows") {
+        return Err("CUDA runtime zip hanya tersedia untuk Windows.".to_string());
+    }
+
+    let cuda_dir = storage_root.join("whisper-cuda-runtime");
+    fs::create_dir_all(&cuda_dir)
+        .map_err(|e| format!("Gagal membuat folder Whisper CUDA: {e}"))?;
+
+    let zip_name = if cuda_major >= 12 {
+        "whisper-cublas-12.4.0-bin-x64.zip"
+    } else {
+        "whisper-cublas-11.8.0-bin-x64.zip"
+    };
+    let url = format!("https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/{zip_name}");
+    let zip_path = cuda_dir.join(zip_name);
+    let part_path = cuda_dir.join(format!("{zip_name}.part"));
+
+    let _ = app.emit(
+        "subtitle-progress",
+        SubtitleProgressEvent {
+            pct: 8,
+            message: "Mengunduh modul GPU NVIDIA CUDA Whisper...".to_string(),
+            speed_mbps: Some(0.0),
+            downloaded_bytes: Some(0),
+            total_bytes: None,
+            done: false,
+            error: None,
+        },
+    );
+
+    let client = reqwest::Client::builder()
+        .user_agent("AutoCutShorts/1.0")
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Err("Unduhan modul GPU CUDA dibatalkan.".to_string()),
+        r = client.get(&url).send() => r,
+    }
+    .map_err(|e| format!("Gagal mengunduh modul GPU CUDA: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Server CUDA mengembalikan HTTP {}", resp.status()));
+    }
+
+    let total_bytes = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("Gagal membuat file sementara CUDA: {e}"))?;
+
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let started_at = Instant::now();
+    let mut last_emit = Instant::now();
+
+    loop {
+        if cancel.is_cancelled() {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("Unduhan modul GPU CUDA dibatalkan.".to_string());
+        }
+        let next_chunk = tokio::select! {
+            _ = cancel.cancelled() => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err("Unduhan modul GPU CUDA dibatalkan.".to_string());
+            }
+            item = stream.next() => item,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!("Koneksi terputus saat mengunduh CUDA: {e}"));
+            }
+        };
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("Gagal menulis file CUDA: {e}"));
+        }
+        downloaded += chunk.len() as u64;
+
+        if last_emit.elapsed().as_millis() >= 150 {
+            last_emit = Instant::now();
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            let speed_mbps = (downloaded as f64 / (1024.0 * 1024.0)) / elapsed;
+            let pct = if total_bytes > 0 {
+                (8.0 + (downloaded as f64 / total_bytes as f64) * 30.0)
+                    .round()
+                    .clamp(8.0, 38.0) as u32
+            } else {
+                20
+            };
+            let mb = downloaded as f64 / (1024.0 * 1024.0);
+            let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+            let _ = app.emit(
+                "subtitle-progress",
+                SubtitleProgressEvent {
+                    pct,
+                    message: if total_bytes > 0 {
+                        format!("Mengunduh GPU NVIDIA CUDA: {mb:.1} / {total_mb:.1} MB")
+                    } else {
+                        format!("Mengunduh GPU NVIDIA CUDA: {mb:.1} MB")
+                    },
+                    speed_mbps: Some(speed_mbps),
+                    downloaded_bytes: Some(downloaded),
+                    total_bytes: if total_bytes > 0 { Some(total_bytes) } else { None },
+                    done: false,
+                    error: None,
+                },
+            );
+        }
+    }
+
+    file.flush().await.map_err(|e| format!("Flush error CUDA: {e}"))?;
+    drop(file);
+    if zip_path.exists() {
+        let _ = tokio::fs::remove_file(&zip_path).await;
+    }
+    tokio::fs::rename(&part_path, &zip_path)
+        .await
+        .map_err(|e| format!("Gagal menyimpan arsip CUDA: {e}"))?;
+
+    let _ = app.emit(
+        "subtitle-progress",
+        SubtitleProgressEvent {
+            pct: 39,
+            message: "Mengekstrak modul GPU NVIDIA CUDA...".to_string(),
+            speed_mbps: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            done: false,
+            error: None,
+        },
+    );
+
+    let zip_clone = zip_path.clone();
+    let dir_clone = cuda_dir.clone();
+    let extract_res = tokio::task::spawn_blocking(move || extract_whisper_cuda_zip(&zip_clone, &dir_clone))
+        .await
+        .map_err(|e| format!("Thread ekstraksi CUDA gagal: {e}"))?;
+    let _ = fs::remove_file(&zip_path);
+    extract_res?;
+
+    resolve_whisper_cuda_cli_path(storage_root)
+        .ok_or_else(|| "Biner Whisper CUDA tidak lengkap setelah ekstraksi.".to_string())
 }
 
 fn clean_subtitle_text(input: &str) -> String {
@@ -1070,6 +1326,21 @@ fn build_whisper_initial_prompt(language: &str, director_rules: Option<&str>) ->
     }
 }
 
+fn count_whisper_stdout_words(line: &str) -> u64 {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('[') || !trimmed.contains("-->") {
+        return 0;
+    }
+    let Some(close_idx) = trimmed.find(']') else {
+        return 0;
+    };
+    let text_part = trimmed[close_idx + 1..].trim();
+    if text_part.is_empty() {
+        return 0;
+    }
+    text_part.split_whitespace().count() as u64
+}
+
 async fn run_whisper_cli(
     app: &AppHandle,
     whisper_cli: &Path,
@@ -1079,10 +1350,11 @@ async fn run_whisper_cli(
     out_prefix: &Path,
     language: &str,
     initial_prompt: &str,
-    use_gpu: bool,
+    gpu_label: Option<&str>,
     total_duration: f64,
     cancel: &CancelToken,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    let use_gpu = gpu_label.is_some();
     let threads = if use_gpu {
         std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 6))
@@ -1162,7 +1434,7 @@ async fn run_whisper_cli(
         return Err("Proses Auto Caption dibatalkan.".to_string());
     }
 
-    let device_label = if use_gpu { "GPU Vulkan" } else { "CPU" };
+    let device_label = gpu_label.unwrap_or("CPU");
     let _ = app.emit(
         "subtitle-progress",
         SubtitleProgressEvent {
@@ -1177,7 +1449,13 @@ async fn run_whisper_cli(
     );
 
     let run_started = Instant::now();
+    let mut first_output_at: Option<Instant> = None;
     let mut last_telemetry_at = Instant::now();
+    let mut last_wpct: u32 = 0;
+    let mut streamed_words: u64 = 0;
+
+    emit_ai_loading_telemetry(app, "subtitle", "Whisper STT", model_id, device_label, 1);
+
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Gagal menjalankan whisper-cli: {e}"))?;
@@ -1186,11 +1464,18 @@ async fn run_whisper_cli(
         cancel.register_pid(p);
     }
 
+    let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let mut out_lines = BufReader::new(stdout).lines();
     let mut err_lines = BufReader::new(stderr).lines();
+    let mut out_open = true;
+    let mut err_open = true;
     let mut last_err = String::new();
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(650));
+    heartbeat.tick().await;
 
-    loop {
+    while out_open || err_open {
+        let mut emit_now = false;
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
@@ -1201,47 +1486,110 @@ async fn run_whisper_cli(
                 let _ = child.wait().await;
                 return Err("Proses Auto Caption dibatalkan.".to_string());
             }
-            line_res = err_lines.next_line() => {
+            _ = heartbeat.tick() => {
+                emit_now = true;
+            }
+            line_res = out_lines.next_line(), if out_open => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        let w = count_whisper_stdout_words(&line);
+                        if w > 0 {
+                            if first_output_at.is_none() {
+                                first_output_at = Some(Instant::now());
+                            }
+                            streamed_words = streamed_words.saturating_add(w);
+                            if last_telemetry_at.elapsed().as_millis() >= 350 {
+                                emit_now = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        out_open = false;
+                    }
+                }
+            }
+            line_res = err_lines.next_line(), if err_open => {
                 match line_res {
                     Ok(Some(line)) => {
                         let trimmed = line.trim();
                         if let Some(wpct) = parse_whisper_progress_pct(trimmed) {
-                            let pct = 45 + ((wpct.min(100) * 45) / 100);
-                            let _ = app.emit(
-                                "subtitle-progress",
-                                SubtitleProgressEvent {
-                                    pct,
-                                    message: format!("Mentranskripsi ucapan ke subtitle ({wpct}%)..."),
-                                    speed_mbps: None,
-                                    downloaded_bytes: None,
-                                    total_bytes: None,
-                                    done: false,
-                                    error: None,
-                                },
-                            );
-                            if wpct > 0 && last_telemetry_at.elapsed().as_millis() >= 450 {
-                                last_telemetry_at = Instant::now();
-                                let elapsed_ms = (run_started.elapsed().as_millis() as u64).max(1);
-                                let processed_sec = total_duration * (wpct.min(100) as f64 / 100.0);
-                                let rt_live = ((processed_sec / (elapsed_ms as f64 / 1000.0)) * 10.0).round() / 10.0;
-                                emit_ai_speed_telemetry(
-                                    app,
-                                    "subtitle",
-                                    "Whisper STT",
-                                    model_id,
-                                    device_label,
-                                    None,
-                                    elapsed_ms,
-                                    None,
-                                    Some(rt_live),
-                                );
+                            let clamped = wpct.min(100);
+                            if clamped > 0 && first_output_at.is_none() {
+                                first_output_at = Some(Instant::now());
+                            }
+                            if clamped > last_wpct {
+                                last_wpct = clamped;
+                                emit_now = true;
                             }
                         } else if !trimmed.is_empty() {
                             last_err = trimmed.to_string();
                         }
                     }
-                    _ => break,
+                    _ => {
+                        err_open = false;
+                    }
                 }
+            }
+        }
+
+        if emit_now {
+            last_telemetry_at = Instant::now();
+            let elapsed_ms = (run_started.elapsed().as_millis() as u64).max(1);
+            if last_wpct == 0 && streamed_words == 0 {
+                emit_ai_loading_telemetry(
+                    app,
+                    "subtitle",
+                    "Whisper STT",
+                    model_id,
+                    device_label,
+                    elapsed_ms,
+                );
+            } else {
+                let pct = 45 + ((last_wpct.min(100) * 45) / 100);
+                let msg = if streamed_words > 0 {
+                    format!("Transkripsi ({device_label}): {last_wpct}% • {streamed_words} kata")
+                } else {
+                    format!("Transkripsi ({device_label}): {last_wpct}%...")
+                };
+                let _ = app.emit(
+                    "subtitle-progress",
+                    SubtitleProgressEvent {
+                        pct,
+                        message: msg,
+                        speed_mbps: None,
+                        downloaded_bytes: None,
+                        total_bytes: None,
+                        done: false,
+                        error: None,
+                    },
+                );
+                let elapsed_secs = (elapsed_ms as f64 / 1000.0).max(0.1);
+                let rt_live = if last_wpct > 0 {
+                    let processed_sec = total_duration * (last_wpct as f64 / 100.0);
+                    Some(((processed_sec / elapsed_secs) * 10.0).round() / 10.0)
+                } else {
+                    None
+                };
+                let tok_s = if streamed_words > 0 {
+                    let gen_secs = first_output_at
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(elapsed_secs)
+                        .max(0.2);
+                    Some(((streamed_words as f64 / gen_secs) * 10.0).round() / 10.0)
+                } else {
+                    None
+                };
+                emit_ai_speed_telemetry(
+                    app,
+                    "subtitle",
+                    "Whisper STT",
+                    model_id,
+                    device_label,
+                    tok_s,
+                    elapsed_ms,
+                    Some(streamed_words),
+                    rt_live,
+                );
             }
         }
     }
@@ -1265,7 +1613,7 @@ async fn run_whisper_cli(
         });
     }
 
-    Ok(())
+    Ok(streamed_words)
 }
 
 #[tauri::command]
@@ -1276,17 +1624,90 @@ pub async fn generate_auto_subtitles(
 ) -> Result<GenerateSubtitlesResponse, String> {
     let (ffmpeg_bin, _) = get_ffmpeg_and_ffprobe(&app, &state)?;
     let storage_root = get_storage_root(&app, &state)?;
-    let whisper_cli = resolve_whisper_cli_path(&storage_root).ok_or_else(|| {
-        "Engine whisper-cli.exe tidak ditemukan di folder whisper-runtime.".to_string()
-    })?;
+    let bundled_cli = resolve_whisper_cli_path(&storage_root);
+    let requested_device = request
+        .compute_device
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_lowercase();
+    let allow_cuda = requested_device != "cpu" && requested_device != "vulkan";
+    let allow_vulkan = requested_device != "cpu";
+    let cuda_major = if allow_cuda {
+        detect_nvidia_cuda_major()
+    } else {
+        None
+    };
+
+    if bundled_cli.is_none() && cuda_major.is_none() {
+        return Err("Engine whisper-cli.exe tidak ditemukan di folder whisper-runtime.".to_string());
+    }
 
     let model_id = if request.model_id.trim().is_empty() {
         "small".to_string()
     } else {
         request.model_id.trim().to_string()
     };
+    let use_vulkan = allow_vulkan
+        && bundled_cli
+            .as_ref()
+            .and_then(|cli| cli.parent())
+            .map(|d| d.join("ggml-vulkan.dll").is_file())
+            .unwrap_or(false);
+    let initial_target_label = if !allow_cuda && !allow_vulkan {
+        "CPU (Manual)"
+    } else if cuda_major.is_some() {
+        "GPU CUDA"
+    } else if use_vulkan {
+        "GPU Vulkan"
+    } else {
+        "CPU"
+    };
+    emit_ai_loading_telemetry(
+        &app,
+        "subtitle",
+        "Whisper STT",
+        &model_id,
+        initial_target_label,
+        1,
+    );
+    let _ = app.emit(
+        "subtitle-progress",
+        SubtitleProgressEvent {
+            pct: 5,
+            message: format!("Menyiapkan {model_id} ({initial_target_label})..."),
+            speed_mbps: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            done: false,
+            error: None,
+        },
+    );
+
     let cancel_tok = create_cancel_token(&state, &state.cancel_subtitles);
     let model_path = ensure_whisper_model(&app, &storage_root, &model_id, false, Some(&cancel_tok)).await?;
+
+    let cuda_cli: Option<PathBuf> = if let Some(cuda_ver) = cuda_major {
+        if let Some(existing_cuda) = resolve_whisper_cuda_cli_path(&storage_root) {
+            Some(existing_cuda)
+        } else {
+            match ensure_whisper_cuda_runtime(&app, &storage_root, cuda_ver, &cancel_tok).await {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    if cancel_tok.is_cancelled() {
+                        return Err(err);
+                    }
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    if cuda_cli.is_none() && bundled_cli.is_none() {
+        return Err("Engine whisper-cli.exe tidak ditemukan di folder whisper-runtime.".to_string());
+    }
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1454,41 +1875,13 @@ pub async fn generate_auto_subtitles(
     }
 
     let out_prefix = work_dir.join("words_out");
-    let use_vulkan = whisper_cli
-        .parent()
-        .map(|d| d.join("ggml-vulkan.dll").is_file())
-        .unwrap_or(false);
-
     let whisper_prompt = build_whisper_initial_prompt(&request.language, request.director_rules.as_deref());
-    let mut device_used = if use_vulkan { "GPU Vulkan" } else { "CPU" };
-    let whisper_started = Instant::now();
-    let res = run_whisper_cli(
-        &app,
-        &whisper_cli,
-        &model_path,
-        &model_id,
-        &wav_path,
-        &out_prefix,
-        &request.language,
-        &whisper_prompt,
-        use_vulkan,
-        dur,
-        &cancel_tok,
-    )
-    .await;
-
-    if cancel_tok.is_cancelled() {
-        let _ = fs::remove_dir_all(&work_dir);
-        return Err("Proses Auto Caption dibatalkan.".to_string());
-    }
-
-    if res.is_err() && use_vulkan {
-        device_used = "CPU Fallback";
+    if cuda_cli.is_some() || use_vulkan {
         let _ = app.emit(
             "subtitle-progress",
             SubtitleProgressEvent {
-                pct: 45,
-                message: "GPU sibuk, beralih otomatis ke CPU Whisper...".to_string(),
+                pct: 44,
+                message: "Menyiapkan VRAM GPU untuk Whisper...".to_string(),
                 speed_mbps: None,
                 downloaded_bytes: None,
                 total_bytes: None,
@@ -1496,44 +1889,176 @@ pub async fn generate_auto_subtitles(
                 error: None,
             },
         );
-        if let Err(err) = run_whisper_cli(
+        unload_all_loaded_models().await;
+    }
+
+    let mut device_used = if requested_device == "cpu" { "CPU (Manual)" } else { "CPU" };
+    let mut gpu_attempted = false;
+    let mut completed = false;
+    let mut last_err: Option<String> = None;
+    let mut whisper_started: Option<Instant> = None;
+    let mut streamed_word_total: u64 = 0;
+
+    if let Some(ref cli) = cuda_cli {
+        gpu_attempted = true;
+        whisper_started = Some(Instant::now());
+        match run_whisper_cli(
             &app,
-            &whisper_cli,
+            cli,
             &model_path,
             &model_id,
             &wav_path,
             &out_prefix,
             &request.language,
             &whisper_prompt,
-            false,
+            Some("GPU CUDA"),
             dur,
             &cancel_tok,
         )
         .await
         {
-            let _ = fs::remove_dir_all(&work_dir);
-            return Err(err);
+            Ok(wc) => {
+                device_used = "GPU CUDA";
+                streamed_word_total = wc;
+                completed = true;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
         }
-    } else if let Err(err) = res {
-        let _ = fs::remove_dir_all(&work_dir);
-        return Err(err);
+        if cancel_tok.is_cancelled() {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err("Proses Auto Caption dibatalkan.".to_string());
+        }
+    }
+
+    if !completed && use_vulkan {
+        if let Some(ref cli) = bundled_cli {
+            if gpu_attempted {
+                let _ = fs::remove_file(work_dir.join("words_out.json"));
+                let _ = app.emit(
+                    "subtitle-progress",
+                    SubtitleProgressEvent {
+                        pct: 45,
+                        message: "GPU CUDA sibuk/gagal, mencoba GPU Vulkan...".to_string(),
+                        speed_mbps: None,
+                        downloaded_bytes: None,
+                        total_bytes: None,
+                        done: false,
+                        error: None,
+                    },
+                );
+            }
+            gpu_attempted = true;
+            whisper_started = Some(Instant::now());
+            match run_whisper_cli(
+                &app,
+                cli,
+                &model_path,
+                &model_id,
+                &wav_path,
+                &out_prefix,
+                &request.language,
+                &whisper_prompt,
+                Some("GPU Vulkan"),
+                dur,
+                &cancel_tok,
+            )
+            .await
+            {
+                Ok(wc) => {
+                    device_used = "GPU Vulkan";
+                    streamed_word_total = wc;
+                    completed = true;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+            if cancel_tok.is_cancelled() {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err("Proses Auto Caption dibatalkan.".to_string());
+            }
+        }
+    }
+
+    if !completed {
+        let Some(cpu_cli) = bundled_cli.as_ref().or(cuda_cli.as_ref()) else {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(last_err.unwrap_or_else(|| {
+                "Engine whisper-cli.exe tidak ditemukan di folder whisper-runtime.".to_string()
+            }));
+        };
+        if gpu_attempted {
+            let _ = fs::remove_file(work_dir.join("words_out.json"));
+            device_used = "CPU Fallback";
+            let _ = app.emit(
+                "subtitle-progress",
+                SubtitleProgressEvent {
+                    pct: 45,
+                    message: "GPU sibuk, beralih otomatis ke CPU Whisper...".to_string(),
+                    speed_mbps: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    done: false,
+                    error: None,
+                },
+            );
+        }
+        whisper_started = Some(Instant::now());
+        match run_whisper_cli(
+            &app,
+            cpu_cli,
+            &model_path,
+            &model_id,
+            &wav_path,
+            &out_prefix,
+            &request.language,
+            &whisper_prompt,
+            None,
+            dur,
+            &cancel_tok,
+        )
+        .await
+        {
+            Ok(wc) => {
+                streamed_word_total = wc;
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(err);
+            }
+        }
     }
 
     let json_path = work_dir.join("words_out.json");
     let raw_json = tokio::fs::read_to_string(&json_path)
         .await
         .map_err(|_| "Hasil transkripsi Whisper tidak ditemukan.".to_string())?;
-    let whisper_wall_ms = (whisper_started.elapsed().as_millis() as u64).max(1);
-    let rt_factor = ((dur / (whisper_wall_ms as f64 / 1000.0)) * 10.0).round() / 10.0;
+    let whisper_wall_ms = whisper_started
+        .map(|s| s.elapsed().as_millis() as u64)
+        .unwrap_or(0)
+        .max(1);
+    let whisper_wall_secs = (whisper_wall_ms as f64 / 1000.0).max(0.1);
+    let rt_factor = ((dur / whisper_wall_secs) * 10.0).round() / 10.0;
+    let final_tok_s = if streamed_word_total > 0 {
+        Some(((streamed_word_total as f64 / whisper_wall_secs) * 10.0).round() / 10.0)
+    } else {
+        None
+    };
     emit_ai_speed_telemetry(
         &app,
         "subtitle",
         "Whisper STT",
         &model_id,
         device_used,
-        None,
+        final_tok_s,
         whisper_wall_ms,
-        None,
+        if streamed_word_total > 0 {
+            Some(streamed_word_total)
+        } else {
+            None
+        },
         Some(rt_factor),
     );
     let rms_10ms = read_wav_rms_10ms(&wav_path);

@@ -9,8 +9,9 @@ use crate::env_manager::{
 };
 use crate::ollama_manager::{
     analyze_frame_vision, build_openai_http_client, generate_storyline_json, is_openai_provider,
-    next_random_unit, normalize_openai_base_url, shuffle_slice, unload_model, AudioVibeProfile,
-    AudioVibeSlot, OpenAiProviderConfig, SceneCandidateForDirector, VisionAnalysisResult,
+    next_random_unit, normalize_openai_base_url, prepare_gpu_vram_for_model, shuffle_slice,
+    unload_all_loaded_models, unload_model, AudioVibeProfile, AudioVibeSlot, OpenAiProviderConfig,
+    SceneCandidateForDirector, VisionAnalysisResult,
 };
 use crate::subtitle_engine::{
     build_ass_subtitle_document, SubtitleCue, SubtitleStyleSettings,
@@ -1929,6 +1930,9 @@ pub async fn auto_generate_cut(
     }
 
     if !pending_scenes.is_empty() {
+        if !use_openai {
+            prepare_gpu_vram_for_model(&request.vision_model).await;
+        }
         used_vision_api = true;
         let vision_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(if use_openai { 4 } else { 1 }));
         let done_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(success_count));
@@ -2137,21 +2141,23 @@ pub async fn auto_generate_cut(
         rank_by_seg_id.insert(a.scene.segment_id.clone(), out.raw_rank);
     }
 
-    if !use_openai && used_vision_api && request.vision_model != request.director_model {
-        let _ = app.emit(
-            "auto-cut-progress",
-            AutoCutProgressEvent {
-                stage: "director".to_string(),
-                video_id: None,
-                message: format!(
-                    "Mengosongkan VRAM {} sebelum memuat {}...",
-                    request.vision_model, request.director_model
-                ),
-                percent: 85.0,
-                done: false,
-            },
-        );
-        unload_model(&client, &request.vision_model).await;
+    if !use_openai {
+        if used_vision_api && request.vision_model != request.director_model {
+            let _ = app.emit(
+                "auto-cut-progress",
+                AutoCutProgressEvent {
+                    stage: "director".to_string(),
+                    video_id: None,
+                    message: format!(
+                        "Mengosongkan VRAM {} sebelum memuat {}...",
+                        request.vision_model, request.director_model
+                    ),
+                    percent: 85.0,
+                    done: false,
+                },
+            );
+        }
+        prepare_gpu_vram_for_model(&request.director_model).await;
     }
 
     let ff_vibe = ffmpeg_bin.clone();
@@ -3117,6 +3123,10 @@ pub async fn export_vertical_video(
 
     let mut used_encoder = primary_encoder.clone();
     let mut fallback_triggered = false;
+
+    if primary_encoder != "libx264" {
+        unload_all_loaded_models().await;
+    }
 
     if let Err(primary_err) = run_ffmpeg_export_attempt(
         &app,

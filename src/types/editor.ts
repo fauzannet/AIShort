@@ -13,7 +13,15 @@ export interface HardwareInfo {
   recommendedVisionModel: string;
   recommendedDirectorModel: string;
   recommendationReason: string;
+  whisperCudaSupported?: boolean;
+  whisperCudaReady?: boolean;
+  whisperVulkanSupported?: boolean;
+  whisperRecommendedDevice?: string;
+  whisperRecommendedModel?: string;
+  whisperRecommendationReason?: string;
 }
+
+export type WhisperComputeDevice = "auto" | "cuda" | "vulkan" | "cpu";
 
 export interface EnvironmentStatus {
   ffmpegInstalled: boolean;

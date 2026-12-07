@@ -5,15 +5,15 @@ use crate::env_manager::{
 };
 use crate::ollama_manager::{
     build_openai_http_client, call_openai_chat_completion, call_openai_chat_completion_with_schema,
-    emit_ai_speed_telemetry, emit_ai_telemetry_from_ollama_value, encode_image_data_url,
-    is_openai_provider, list_installed_models, normalize_openai_base_url, unload_model,
-    OpenAiProviderConfig,
+    emit_ai_speed_telemetry, encode_image_data_url, is_openai_provider, list_installed_models,
+    normalize_openai_base_url, prepare_gpu_vram_for_model, run_ollama_chat_streaming_with_metrics,
+    stream_ollama_endpoint, unload_model, OpenAiProviderConfig,
 };
 use crate::subtitle_engine::SubtitleCue;
 use crate::video_engine::extract_audio_waveform_and_beats;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use futures_util::{future::join_all, StreamExt};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -955,7 +955,7 @@ async fn extract_keywords_with_ollama(
                 }
             }
         });
-        let call_started = Instant::now();
+        let live_ctx = telemetry_app.map(|a| (a, "visual", "Evaluasi Transkrip"));
         if let Ok(content) = call_openai_chat_completion_with_schema(
             client,
             cfg,
@@ -968,13 +968,10 @@ async fn extract_keywords_with_ollama(
             true,
             Some(("visual_keyword_plan", extraction_schema)),
             cancel,
+            live_ctx,
         )
         .await
         {
-            if let Some(app_h) = telemetry_app {
-                let wall_ms = (call_started.elapsed().as_millis() as u64).max(1);
-                emit_ai_speed_telemetry(app_h, "visual", "Evaluasi Transkrip", model_name, "API Eksternal", None, wall_ms, None, None);
-            }
             if let Some(v) = extract_json_object_or_array(&content) {
                 parsed_opt = Some(v);
             }
@@ -1010,112 +1007,33 @@ async fn extract_keywords_with_ollama(
                     obj.insert("format".to_string(), json!("json"));
                 }
             }
-            let call_started = Instant::now();
-            let req_fut = client
-                .post(format!("{OLLAMA_BASE_URL}/api/chat"))
-                .json(&body)
-                .timeout(Duration::from_secs(75))
-                .send();
-            let resp_res = if let Some(tok) = cancel {
-                tokio::select! {
-                    _ = tok.cancelled() => return None,
-                    r = req_fut => r,
-                }
-            } else {
-                req_fut.await
-            };
-            let Ok(resp) = resp_res else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let mut stream = resp.bytes_stream();
-            let mut line_buf = String::new();
-            let mut acc_content = String::new();
-            let mut acc_thinking = String::new();
-            let mut first_tok_at: Option<Instant> = None;
-            let mut last_live_emit = Instant::now();
-            let mut chunk_tokens: u64 = 0;
-            let mut final_payload: Option<Value> = None;
-
-            loop {
+            let live_ctx = telemetry_app.map(|a| (a, "visual", "Evaluasi Transkrip"));
+            let Ok((acc_content, acc_thinking, metrics)) = run_ollama_chat_streaming_with_metrics(
+                client,
+                &body,
+                model_name,
+                75,
+                cancel,
+                live_ctx,
+            )
+            .await
+            else {
                 if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
                     return None;
                 }
-                let next_chunk = if let Some(tok) = cancel {
-                    tokio::select! {
-                        _ = tok.cancelled() => return None,
-                        item = stream.next() => item,
-                    }
-                } else {
-                    stream.next().await
-                };
-                let Some(Ok(bytes)) = next_chunk else {
-                    break;
-                };
-                line_buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl) = line_buf.find('\n') {
-                    let line = line_buf[..nl].trim().to_string();
-                    line_buf = line_buf[nl + 1..].to_string();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let Ok(chunk_val) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    let piece_c = chunk_val
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
-                    let piece_t = chunk_val
-                        .get("message")
-                        .and_then(|m| m.get("thinking"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("");
-                    if !piece_c.is_empty() || !piece_t.is_empty() {
-                        if first_tok_at.is_none() {
-                            first_tok_at = Some(Instant::now());
-                        }
-                        chunk_tokens += 1;
-                        acc_content.push_str(piece_c);
-                        acc_thinking.push_str(piece_t);
-                        if let (Some(app_h), Some(ft)) = (telemetry_app, first_tok_at) {
-                            if chunk_tokens >= 2 && last_live_emit.elapsed().as_millis() >= 350 {
-                                last_live_emit = Instant::now();
-                                let live_tps = ((chunk_tokens as f64 / ft.elapsed().as_secs_f64().max(0.05)) * 10.0).round() / 10.0;
-                                emit_ai_speed_telemetry(
-                                    app_h,
-                                    "visual",
-                                    "Evaluasi Transkrip",
-                                    model_name,
-                                    "Ollama Lokal",
-                                    Some(live_tps),
-                                    (call_started.elapsed().as_millis() as u64).max(1),
-                                    Some(chunk_tokens),
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    if chunk_val.get("done").and_then(|d| d.as_bool()) == Some(true) {
-                        final_payload = Some(chunk_val);
-                        break;
-                    }
-                }
-                if final_payload.is_some() {
-                    break;
-                }
-            }
-            if let (Some(app_h), Some(ref payload)) = (telemetry_app, final_payload) {
-                emit_ai_telemetry_from_ollama_value(
+                continue;
+            };
+            if let Some(app_h) = telemetry_app {
+                emit_ai_speed_telemetry(
                     app_h,
                     "visual",
                     "Evaluasi Transkrip",
                     model_name,
-                    payload,
-                    call_started.elapsed().as_millis() as u64,
+                    "Ollama Lokal",
+                    metrics.tokens_per_sec,
+                    metrics.latency_ms,
+                    metrics.eval_tokens,
+                    None,
                 );
             }
             let raw_candidate = if !acc_content.trim().is_empty() {
@@ -2140,6 +2058,7 @@ async fn score_candidate_with_vision(
     category: &str,
     ai_config: Option<&OpenAiProviderConfig>,
     cancel: Option<&CancelToken>,
+    telemetry_app: Option<&AppHandle>,
 ) -> Option<(f64, bool, bool)> {
     let topic_hint = if topic.trim().is_empty() {
         String::new()
@@ -2154,6 +2073,7 @@ async fn score_candidate_with_vision(
     let raw_text = if is_openai_provider(ai_config) {
         let cfg = ai_config.unwrap();
         let data_url = encode_image_data_url(image_path).ok()?;
+        let live_ctx = telemetry_app.map(|a| (a, "visual", "Vision Skor"));
         call_openai_chat_completion(
             client,
             cfg,
@@ -2165,6 +2085,7 @@ async fn score_candidate_with_vision(
             300,
             true,
             cancel,
+            live_ctx,
         )
         .await
         .ok()?
@@ -2180,7 +2101,7 @@ async fn score_candidate_with_vision(
             "system": system_prompt,
             "prompt": prompt,
             "images": [encoded],
-            "stream": false,
+            "stream": true,
             "keep_alive": "3m",
             "options": {
                 "temperature": 0.1,
@@ -2199,40 +2120,36 @@ async fn score_candidate_with_vision(
             }
         }
 
-        let req_fut = client
-            .post(format!("{OLLAMA_BASE_URL}/api/generate"))
-            .json(&payload)
-            .timeout(Duration::from_secs(30))
-            .send();
-
-        let resp = if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => return None,
-                r = req_fut => r.ok()?,
-            }
-        } else {
-            req_fut.await.ok()?
-        };
-
-        if !resp.status().is_success() {
-            return None;
+        let live_ctx = telemetry_app.map(|a| (a, "visual", "Vision Skor"));
+        let (content, thinking, metrics) = stream_ollama_endpoint(
+            client,
+            "/api/generate",
+            &payload,
+            vision_model,
+            Some(30),
+            cancel,
+            live_ctx,
+        )
+        .await
+        .ok()?;
+        if let Some(app_h) = telemetry_app {
+            emit_ai_speed_telemetry(
+                app_h,
+                "visual",
+                "Vision Skor",
+                vision_model,
+                "Ollama Lokal",
+                metrics.tokens_per_sec,
+                metrics.latency_ms,
+                metrics.eval_tokens,
+                None,
+            );
         }
-
-        let json_fut = resp.json::<Value>();
-        let payload_val = if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => return None,
-                j = json_fut => j.ok()?,
-            }
+        if !content.trim().is_empty() {
+            content
         } else {
-            json_fut.await.ok()?
-        };
-
-        payload_val
-            .get("response")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
+            thinking
+        }
     };
 
     let parsed = extract_json_object_or_array(&raw_text)?;
@@ -2325,6 +2242,7 @@ async fn rerank_grid_with_vision(
                 "is_any_relevant": { "type": "boolean" }
             }
         });
+        let live_ctx = telemetry_app.map(|a| (a, "visual", "Vision Grid 2x2"));
         call_openai_chat_completion_with_schema(
             client,
             cfg,
@@ -2337,6 +2255,7 @@ async fn rerank_grid_with_vision(
             true,
             Some(("vision_grid_rerank", grid_schema)),
             cancel,
+            live_ctx,
         )
         .await
         .ok()?
@@ -2352,7 +2271,7 @@ async fn rerank_grid_with_vision(
             "system": system_prompt,
             "prompt": prompt,
             "images": [encoded],
-            "stream": false,
+            "stream": true,
             "keep_alive": "3m",
             "options": {
                 "temperature": 0.1,
@@ -2370,47 +2289,36 @@ async fn rerank_grid_with_vision(
                 obj.insert("format".to_string(), json!("json"));
             }
         }
-        let call_started = Instant::now();
-        let req_fut = client
-            .post(format!("{OLLAMA_BASE_URL}/api/generate"))
-            .json(&payload)
-            .timeout(Duration::from_secs(35))
-            .send();
-        let resp = if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => return None,
-                r = req_fut => r.ok()?,
-            }
-        } else {
-            req_fut.await.ok()?
-        };
-        if !resp.status().is_success() {
-            return None;
-        }
-        let json_fut = resp.json::<Value>();
-        let payload_val = if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => return None,
-                j = json_fut => j.ok()?,
-            }
-        } else {
-            json_fut.await.ok()?
-        };
+        let live_ctx = telemetry_app.map(|a| (a, "visual", "Vision Grid 2x2"));
+        let (content, thinking, metrics) = stream_ollama_endpoint(
+            client,
+            "/api/generate",
+            &payload,
+            vision_model,
+            Some(35),
+            cancel,
+            live_ctx,
+        )
+        .await
+        .ok()?;
         if let Some(app_h) = telemetry_app {
-            emit_ai_telemetry_from_ollama_value(
+            emit_ai_speed_telemetry(
                 app_h,
                 "visual",
                 "Vision Grid 2x2",
                 vision_model,
-                &payload_val,
-                call_started.elapsed().as_millis() as u64,
+                "Ollama Lokal",
+                metrics.tokens_per_sec,
+                metrics.latency_ms,
+                metrics.eval_tokens,
+                None,
             );
         }
-        payload_val
-            .get("response")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
+        if !content.trim().is_empty() {
+            content
+        } else {
+            thinking
+        }
     };
 
     let parsed = extract_json_object_or_array(&raw_text)?;
@@ -2538,6 +2446,7 @@ async fn rerank_candidates_with_vision(
                 category,
                 ai_config,
                 cancel,
+                telemetry_app,
             )
             .await
             {
@@ -2622,6 +2531,7 @@ async fn verify_candidates_with_text_ai(
                 "is_any_relevant": { "type": "boolean" }
             }
         });
+        let live_ctx = telemetry_app.map(|a| (a, "visual", "Verifikasi Kandidat"));
         call_openai_chat_completion_with_schema(
             client,
             cfg,
@@ -2634,6 +2544,7 @@ async fn verify_candidates_with_text_ai(
             true,
             Some(("visual_text_rerank", schema)),
             cancel,
+            live_ctx,
         )
         .await
         .ok()
@@ -2646,7 +2557,7 @@ async fn verify_candidates_with_text_ai(
                 { "role": "user", "content": prompt }
             ],
             "format": "json",
-            "stream": false,
+            "stream": true,
             "keep_alive": "3m",
             "options": {
                 "temperature": 0.1,
@@ -2659,41 +2570,46 @@ async fn verify_candidates_with_text_ai(
                 obj.insert("think".to_string(), json!(false));
             }
         }
-        let call_started = Instant::now();
-        let req_fut = client
-            .post(format!("{OLLAMA_BASE_URL}/api/chat"))
-            .json(&body)
-            .timeout(Duration::from_secs(30))
-            .send();
-        let resp = if let Some(tok) = cancel {
-            tokio::select! {
-                _ = tok.cancelled() => return (candidates, 6.0, true, false),
-                r = req_fut => r.ok(),
-            }
-        } else {
-            req_fut.await.ok()
-        };
-        if let Some(r) = resp.filter(|r| r.status().is_success()) {
-            r.json::<Value>().await.ok().and_then(|v| {
+        prepare_gpu_vram_for_model(model_name).await;
+        let live_ctx = telemetry_app.map(|a| (a, "visual", "Verifikasi Kandidat"));
+        match run_ollama_chat_streaming_with_metrics(
+            client,
+            &body,
+            model_name,
+            30,
+            cancel,
+            live_ctx,
+        )
+        .await
+        {
+            Ok((c, t, metrics)) => {
                 if let Some(app_h) = telemetry_app {
-                    emit_ai_telemetry_from_ollama_value(
+                    emit_ai_speed_telemetry(
                         app_h,
                         "visual",
                         "Verifikasi Kandidat",
                         model_name,
-                        &v,
-                        call_started.elapsed().as_millis() as u64,
+                        "Ollama Lokal",
+                        metrics.tokens_per_sec,
+                        metrics.latency_ms,
+                        metrics.eval_tokens,
+                        None,
                     );
                 }
-                let c = v.get("message").and_then(|m| m.get("content")).and_then(|s| s.as_str()).unwrap_or("");
                 if !c.trim().is_empty() {
-                    Some(c.to_string())
+                    Some(c)
+                } else if !t.trim().is_empty() {
+                    Some(t)
                 } else {
-                    v.get("message").and_then(|m| m.get("thinking")).and_then(|s| s.as_str()).map(|s| s.to_string())
+                    None
                 }
-            })
-        } else {
-            None
+            }
+            Err(_) => {
+                if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+                    return (candidates, 6.0, true, false);
+                }
+                None
+            }
         }
     };
 
@@ -2963,6 +2879,9 @@ pub async fn generate_visual_sfx_overlays(
     let mut topic_summary = request.director_rules.as_deref().unwrap_or("").trim().to_string();
     let mut ai_judged = false;
     let plans = if let Some(ref model_name) = chosen_model {
+        if !use_openai {
+            prepare_gpu_vram_for_model(model_name).await;
+        }
         emit_visual_progress(
             &app,
             21,
@@ -3207,6 +3126,12 @@ pub async fn generate_visual_sfx_overlays(
     let mut sfx_clips = Vec::new();
     let mut used_urls = HashSet::new();
     let mut vision_verified_any = false;
+
+    if !use_openai {
+        if let Some(ref vm) = chosen_vision_model {
+            prepare_gpu_vram_for_model(vm).await;
+        }
+    }
 
     for (idx, plan, start, end, initial_cands) in prefetched_windows.into_iter() {
         if cancel_tok.is_cancelled() {
