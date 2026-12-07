@@ -1070,44 +1070,16 @@ fn build_whisper_initial_prompt(language: &str, director_rules: Option<&str>) ->
     }
 }
 
-fn resolve_whisper_dtw_preset(model_path: &Path) -> Option<&'static str> {
-    let fname = model_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let is_en = fname.contains(".en");
-    if fname.contains("turbo") {
-        Some("large.v3.turbo")
-    } else if fname.contains("large-v3") || fname.contains("large.v3") {
-        Some("large.v3")
-    } else if fname.contains("large-v2") || fname.contains("large.v2") {
-        Some("large.v2")
-    } else if fname.contains("large") {
-        Some("large.v1")
-    } else if fname.contains("medium") {
-        Some(if is_en { "medium.en" } else { "medium" })
-    } else if fname.contains("small") {
-        Some(if is_en { "small.en" } else { "small" })
-    } else if fname.contains("base") {
-        Some(if is_en { "base.en" } else { "base" })
-    } else if fname.contains("tiny") {
-        Some(if is_en { "tiny.en" } else { "tiny" })
-    } else {
-        None
-    }
-}
-
 async fn run_whisper_cli(
     app: &AppHandle,
     whisper_cli: &Path,
     model_path: &Path,
+    model_id: &str,
     wav_path: &Path,
     out_prefix: &Path,
     language: &str,
     initial_prompt: &str,
     use_gpu: bool,
-    dtw_preset: Option<&str>,
     total_duration: f64,
     cancel: &CancelToken,
 ) -> Result<(), String> {
@@ -1159,12 +1131,6 @@ async fn run_whisper_cli(
         out_prefix.to_string_lossy().into_owned(),
     ];
 
-    if let Some(preset) = dtw_preset {
-        args.push("-dtw".into());
-        args.push(preset.into());
-        args.push("-nfa".into());
-    }
-
     if !initial_prompt.trim().is_empty() {
         args.push("--prompt".into());
         args.push(initial_prompt.trim().to_string());
@@ -1196,6 +1162,22 @@ async fn run_whisper_cli(
         return Err("Proses Auto Caption dibatalkan.".to_string());
     }
 
+    let device_label = if use_gpu { "GPU Vulkan" } else { "CPU" };
+    let _ = app.emit(
+        "subtitle-progress",
+        SubtitleProgressEvent {
+            pct: 45,
+            message: format!("Memuat {model_id} ({device_label}) & memulai transkripsi..."),
+            speed_mbps: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            done: false,
+            error: None,
+        },
+    );
+
+    let run_started = Instant::now();
+    let mut last_telemetry_at = Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Gagal menjalankan whisper-cli: {e}"))?;
@@ -1237,6 +1219,23 @@ async fn run_whisper_cli(
                                     error: None,
                                 },
                             );
+                            if wpct > 0 && last_telemetry_at.elapsed().as_millis() >= 450 {
+                                last_telemetry_at = Instant::now();
+                                let elapsed_ms = (run_started.elapsed().as_millis() as u64).max(1);
+                                let processed_sec = total_duration * (wpct.min(100) as f64 / 100.0);
+                                let rt_live = ((processed_sec / (elapsed_ms as f64 / 1000.0)) * 10.0).round() / 10.0;
+                                emit_ai_speed_telemetry(
+                                    app,
+                                    "subtitle",
+                                    "Whisper STT",
+                                    model_id,
+                                    device_label,
+                                    None,
+                                    elapsed_ms,
+                                    None,
+                                    Some(rt_live),
+                                );
+                            }
                         } else if !trimmed.is_empty() {
                             last_err = trimmed.to_string();
                         }
@@ -1459,47 +1458,24 @@ pub async fn generate_auto_subtitles(
         .parent()
         .map(|d| d.join("ggml-vulkan.dll").is_file())
         .unwrap_or(false);
-    let dtw_preset = resolve_whisper_dtw_preset(&model_path);
 
     let whisper_prompt = build_whisper_initial_prompt(&request.language, request.director_rules.as_deref());
     let mut device_used = if use_vulkan { "GPU Vulkan" } else { "CPU" };
     let whisper_started = Instant::now();
-    let mut res = run_whisper_cli(
+    let res = run_whisper_cli(
         &app,
         &whisper_cli,
         &model_path,
+        &model_id,
         &wav_path,
         &out_prefix,
         &request.language,
         &whisper_prompt,
         use_vulkan,
-        dtw_preset,
         dur,
         &cancel_tok,
     )
     .await;
-
-    if cancel_tok.is_cancelled() {
-        let _ = fs::remove_dir_all(&work_dir);
-        return Err("Proses Auto Caption dibatalkan.".to_string());
-    }
-
-    if res.is_err() && dtw_preset.is_some() {
-        res = run_whisper_cli(
-            &app,
-            &whisper_cli,
-            &model_path,
-            &wav_path,
-            &out_prefix,
-            &request.language,
-            &whisper_prompt,
-            use_vulkan,
-            None,
-            dur,
-            &cancel_tok,
-        )
-        .await;
-    }
 
     if cancel_tok.is_cancelled() {
         let _ = fs::remove_dir_all(&work_dir);
@@ -1520,44 +1496,23 @@ pub async fn generate_auto_subtitles(
                 error: None,
             },
         );
-        let cpu_res = run_whisper_cli(
+        if let Err(err) = run_whisper_cli(
             &app,
             &whisper_cli,
             &model_path,
+            &model_id,
             &wav_path,
             &out_prefix,
             &request.language,
             &whisper_prompt,
             false,
-            dtw_preset,
             dur,
             &cancel_tok,
         )
-        .await;
-        if let Err(err) = cpu_res {
-            if dtw_preset.is_some() && !cancel_tok.is_cancelled() {
-                if let Err(err2) = run_whisper_cli(
-                    &app,
-                    &whisper_cli,
-                    &model_path,
-                    &wav_path,
-                    &out_prefix,
-                    &request.language,
-                    &whisper_prompt,
-                    false,
-                    None,
-                    dur,
-                    &cancel_tok,
-                )
-                .await
-                {
-                    let _ = fs::remove_dir_all(&work_dir);
-                    return Err(err2);
-                }
-            } else {
-                let _ = fs::remove_dir_all(&work_dir);
-                return Err(err);
-            }
+        .await
+        {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(err);
         }
     } else if let Err(err) = res {
         let _ = fs::remove_dir_all(&work_dir);

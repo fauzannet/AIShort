@@ -13,7 +13,7 @@ use crate::subtitle_engine::SubtitleCue;
 use crate::video_engine::extract_audio_waveform_and_beats;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use futures_util::future::join_all;
+use futures_util::{future::join_all, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -992,7 +992,7 @@ async fn extract_keywords_with_ollama(
                 "messages": [
                     { "role": "user", "content": prompt }
                 ],
-                "stream": false,
+                "stream": true,
                 "keep_alive": "3m",
                 "options": {
                     "temperature": 0.15,
@@ -1030,41 +1030,98 @@ async fn extract_keywords_with_ollama(
             if !resp.status().is_success() {
                 continue;
             }
-            let json_res = if let Some(tok) = cancel {
-                tokio::select! {
-                    _ = tok.cancelled() => return None,
-                    j = resp.json::<Value>() => j,
+            let mut stream = resp.bytes_stream();
+            let mut line_buf = String::new();
+            let mut acc_content = String::new();
+            let mut acc_thinking = String::new();
+            let mut first_tok_at: Option<Instant> = None;
+            let mut last_live_emit = Instant::now();
+            let mut chunk_tokens: u64 = 0;
+            let mut final_payload: Option<Value> = None;
+
+            loop {
+                if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+                    return None;
                 }
-            } else {
-                resp.json::<Value>().await
-            };
-            let Ok(payload) = json_res else {
-                continue;
-            };
-            if let Some(app_h) = telemetry_app {
+                let next_chunk = if let Some(tok) = cancel {
+                    tokio::select! {
+                        _ = tok.cancelled() => return None,
+                        item = stream.next() => item,
+                    }
+                } else {
+                    stream.next().await
+                };
+                let Some(Ok(bytes)) = next_chunk else {
+                    break;
+                };
+                line_buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(nl) = line_buf.find('\n') {
+                    let line = line_buf[..nl].trim().to_string();
+                    line_buf = line_buf[nl + 1..].to_string();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(chunk_val) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let piece_c = chunk_val
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("");
+                    let piece_t = chunk_val
+                        .get("message")
+                        .and_then(|m| m.get("thinking"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("");
+                    if !piece_c.is_empty() || !piece_t.is_empty() {
+                        if first_tok_at.is_none() {
+                            first_tok_at = Some(Instant::now());
+                        }
+                        chunk_tokens += 1;
+                        acc_content.push_str(piece_c);
+                        acc_thinking.push_str(piece_t);
+                        if let (Some(app_h), Some(ft)) = (telemetry_app, first_tok_at) {
+                            if chunk_tokens >= 2 && last_live_emit.elapsed().as_millis() >= 350 {
+                                last_live_emit = Instant::now();
+                                let live_tps = ((chunk_tokens as f64 / ft.elapsed().as_secs_f64().max(0.05)) * 10.0).round() / 10.0;
+                                emit_ai_speed_telemetry(
+                                    app_h,
+                                    "visual",
+                                    "Evaluasi Transkrip",
+                                    model_name,
+                                    "Ollama Lokal",
+                                    Some(live_tps),
+                                    (call_started.elapsed().as_millis() as u64).max(1),
+                                    Some(chunk_tokens),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    if chunk_val.get("done").and_then(|d| d.as_bool()) == Some(true) {
+                        final_payload = Some(chunk_val);
+                        break;
+                    }
+                }
+                if final_payload.is_some() {
+                    break;
+                }
+            }
+            if let (Some(app_h), Some(ref payload)) = (telemetry_app, final_payload) {
                 emit_ai_telemetry_from_ollama_value(
                     app_h,
                     "visual",
                     "Evaluasi Transkrip",
                     model_name,
-                    &payload,
+                    payload,
                     call_started.elapsed().as_millis() as u64,
                 );
             }
-            let content = payload
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            let thinking_txt = payload
-                .get("message")
-                .and_then(|m| m.get("thinking"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            let raw_candidate = if !content.trim().is_empty() {
-                content
+            let raw_candidate = if !acc_content.trim().is_empty() {
+                acc_content.as_str()
             } else {
-                thinking_txt
+                acc_thinking.as_str()
             };
             if let Some(v) = extract_json_object_or_array(raw_candidate) {
                 parsed_opt = Some(v);

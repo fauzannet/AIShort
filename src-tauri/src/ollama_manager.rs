@@ -113,6 +113,7 @@ pub struct AiSpeedTelemetryEvent {
     pub tokens_per_sec: Option<f64>,
     pub latency_ms: u64,
     pub eval_tokens: Option<u64>,
+    pub realtime_factor: Option<f64>,
     pub speed_tier: String,
     pub quality_hint: String,
 }
@@ -214,6 +215,7 @@ pub fn emit_ai_speed_telemetry(
             tokens_per_sec,
             latency_ms,
             eval_tokens,
+            realtime_factor,
             speed_tier,
             quality_hint,
         },
@@ -1072,11 +1074,15 @@ async fn run_ollama_generate_streaming_with_metrics(
     payload: &serde_json::Value,
     model: &str,
     cancel: Option<&CancelToken>,
+    live_telemetry: Option<(&AppHandle, &str, &str)>,
 ) -> Result<(String, OllamaStreamMetrics), String> {
     if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
         return Err("Proses Auto-Generate dibatalkan.".to_string());
     }
     let started = Instant::now();
+    let mut first_token_at: Option<Instant> = None;
+    let mut last_live_emit = Instant::now();
+    let mut streamed_chunks: u64 = 0;
 
     let resp = if let Some(tok) = cancel {
         tokio::select! {
@@ -1143,7 +1149,34 @@ async fn run_ollama_generate_streaming_with_metrics(
                 return Err(format!("Ollama ({model}) error: {err}"));
             }
             if let Some(piece) = parsed.response {
-                full_response.push_str(&piece);
+                if !piece.is_empty() {
+                    if first_token_at.is_none() {
+                        first_token_at = Some(Instant::now());
+                    }
+                    streamed_chunks += 1;
+                    full_response.push_str(&piece);
+                    if let (Some((app_h, task_name, stage_name)), Some(ft_at)) =
+                        (live_telemetry, first_token_at)
+                    {
+                        if streamed_chunks >= 2 && last_live_emit.elapsed().as_millis() >= 350 {
+                            last_live_emit = Instant::now();
+                            let gen_secs = ft_at.elapsed().as_secs_f64().max(0.05);
+                            let live_tps = ((streamed_chunks as f64 / gen_secs) * 10.0).round() / 10.0;
+                            let live_ms = (started.elapsed().as_millis() as u64).max(1);
+                            emit_ai_speed_telemetry(
+                                app_h,
+                                task_name,
+                                stage_name,
+                                model,
+                                "Ollama Lokal",
+                                Some(live_tps),
+                                live_ms,
+                                Some(streamed_chunks),
+                                None,
+                            );
+                        }
+                    }
+                }
             }
             if parsed.eval_count.is_some() {
                 eval_count = parsed.eval_count;
@@ -1183,7 +1216,34 @@ async fn run_ollama_generate_streaming_with_metrics(
                 return Err(format!("Ollama ({model}) error: {err}"));
             }
             if let Some(piece) = parsed.response {
-                full_response.push_str(&piece);
+                if !piece.is_empty() {
+                    if first_token_at.is_none() {
+                        first_token_at = Some(Instant::now());
+                    }
+                    streamed_chunks += 1;
+                    full_response.push_str(&piece);
+                    if let (Some((app_h, task_name, stage_name)), Some(ft_at)) =
+                        (live_telemetry, first_token_at)
+                    {
+                        if streamed_chunks >= 2 && last_live_emit.elapsed().as_millis() >= 350 {
+                            last_live_emit = Instant::now();
+                            let gen_secs = ft_at.elapsed().as_secs_f64().max(0.05);
+                            let live_tps = ((streamed_chunks as f64 / gen_secs) * 10.0).round() / 10.0;
+                            let live_ms = (started.elapsed().as_millis() as u64).max(1);
+                            emit_ai_speed_telemetry(
+                                app_h,
+                                task_name,
+                                stage_name,
+                                model,
+                                "Ollama Lokal",
+                                Some(live_tps),
+                                live_ms,
+                                Some(streamed_chunks),
+                                None,
+                            );
+                        }
+                    }
+                }
             }
             if parsed.eval_count.is_some() {
                 eval_count = parsed.eval_count;
@@ -1667,8 +1727,10 @@ pub async fn analyze_frame_vision(
             }
         }
 
+        let live_ctx = telemetry_app.map(|a| (a, "autocut", "Vision AI"));
         let (txt, metrics) =
-            run_ollama_generate_streaming_with_metrics(client, &payload, model, cancel).await?;
+            run_ollama_generate_streaming_with_metrics(client, &payload, model, cancel, live_ctx)
+                .await?;
         if let Some(app_h) = telemetry_app {
             emit_ai_speed_telemetry(
                 app_h,
@@ -2442,7 +2504,8 @@ pub async fn generate_storyline_json(
             }
         });
 
-        match run_ollama_generate_streaming_with_metrics(client, &payload, model, cancel).await {
+        let live_ctx = telemetry_app.map(|a| (a, "autocut", "Director AI"));
+        match run_ollama_generate_streaming_with_metrics(client, &payload, model, cancel, live_ctx).await {
             Ok((t, metrics)) => {
                 if let Some(app_h) = telemetry_app {
                     emit_ai_speed_telemetry(

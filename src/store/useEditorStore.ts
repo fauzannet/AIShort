@@ -1553,10 +1553,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }),
   setExportProgress: (evt) => set({ exportProgress: evt }),
   pushAiSpeedTelemetry: (evt) =>
-    set((state) => ({
-      aiSpeedTelemetry: evt,
-      aiTelemetryHistory: [evt, ...state.aiTelemetryHistory].slice(0, 6),
-    })),
+    set((state) => {
+      const filtered = state.aiTelemetryHistory.filter(
+        (h) => !(h.task === evt.task && h.stage === evt.stage && h.model === evt.model)
+      );
+      return {
+        aiSpeedTelemetry: evt,
+        aiTelemetryHistory: [evt, ...filtered].slice(0, 6),
+      };
+    }),
 
   refreshEnvironment: async () => {
     set({ checkingEnv: true, setupError: null });
@@ -2460,6 +2465,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
     set((state) => ({
       isGeneratingCut: true,
+      aiSpeedTelemetry: null,
       processStartedAt: state.isRunningFullAutoEdit ? state.processStartedAt ?? stepStartedAt : stepStartedAt,
       isPlaying: false,
       currentTime: 0,
@@ -2955,6 +2961,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const stepStartedAt = Date.now();
     set((state) => ({
       isGeneratingSubtitles: true,
+      aiSpeedTelemetry: null,
       processStartedAt: state.isRunningFullAutoEdit ? state.processStartedAt ?? stepStartedAt : stepStartedAt,
       subtitleProgress: {
         pct: 5,
@@ -3225,6 +3232,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const stepStartedAt = Date.now();
     set((state) => ({
       isGeneratingVisualSfx: true,
+      aiSpeedTelemetry: null,
       processStartedAt: state.isRunningFullAutoEdit ? state.processStartedAt ?? stepStartedAt : stepStartedAt,
       visualSfxProgress: {
         pct: 5,

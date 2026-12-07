@@ -359,6 +359,7 @@ export interface AiSpeedTelemetryEvent {
   tokensPerSec?: number | null;
   latencyMs: number;
   evalTokens?: number | null;
+  realtimeFactor?: number | null;
   speedTier: string;
   qualityHint: string;
 }

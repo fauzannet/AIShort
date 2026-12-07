@@ -2,6 +2,11 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.2.9] - 2026-12-07
+### Pembaruan Utama
+- **UI Floating Progress Solid & Dropdown Collapse Halus**: Memperbaiki background kartu proses mengambang dan panel diagnostik `!` agar solid tidak transparan, serta menyatukan panel **Diagnostik Kecepatan AI Lokal** ke dalam animasi collapse dropdown ke bawah.
+- **Telemetri Kecepatan AI Lokal & Whisper Real-Time**: Kecepatan `tok/s` Ollama (`/api/generate` & `/api/chat`) dan `realtimeFactor` Whisper kini diperbarui secara live selama proses berlangsung, sekaligus mengaktifkan kembali Flash Attention penuh di GPU agar transkripsi lebih cepat.
+
 ## [v1.2.8] - 2026-12-07
 ### Pembaruan Utama
 - **Indikator Kecepatan AI Lokal & Tombol Cek (`!`) di Floating Progress**: Menampilkan kecepatan token per detik (`tok/s`), latensi respons, nama model aktif, dan status kelayakan model (*Sangat Cepat / Bagus / Sedang / Lambat*) melalui ikon `!` di sebelah kanan kartu progress mengambang.
