@@ -1198,7 +1198,7 @@ fn detect_video_scenes(
     let mut clean_times: Vec<f64> = Vec::new();
     clean_times.push(safe_min_t);
 
-    for &raw_t in &raw_scene_cuts {
+    for &raw_t in raw_scene_cuts {
         let settled_t = (raw_t + 0.16).min(safe_max_t);
         if settled_t >= safe_min_t && settled_t <= safe_max_t {
             let too_close = clean_times.iter().any(|&prev| (settled_t - prev).abs() < 2.0);
