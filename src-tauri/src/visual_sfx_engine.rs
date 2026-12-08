@@ -2228,12 +2228,12 @@ async fn compose_vision_comparison_grid(
         cmd.arg("-i").arg(&c.local_path);
     }
     for _ in count..4 {
-        cmd.args(["-f", "lavfi", "-i", "color=c=black:s=420x420:d=1"]);
+        cmd.args(["-f", "lavfi", "-i", "color=c=black:s=320x320:d=1"]);
     }
-    let filter = "[0:v]scale=420:420:force_original_aspect_ratio=decrease,pad=420:420:(ow-iw)/2:(oh-ih)/2:color=#101014[a];\
-                  [1:v]scale=420:420:force_original_aspect_ratio=decrease,pad=420:420:(ow-iw)/2:(oh-ih)/2:color=#101014[b];\
-                  [2:v]scale=420:420:force_original_aspect_ratio=decrease,pad=420:420:(ow-iw)/2:(oh-ih)/2:color=#101014[c];\
-                  [3:v]scale=420:420:force_original_aspect_ratio=decrease,pad=420:420:(ow-iw)/2:(oh-ih)/2:color=#101014[d];\
+    let filter = "[0:v]scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#101014[a];\
+                  [1:v]scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#101014[b];\
+                  [2:v]scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#101014[c];\
+                  [3:v]scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=#101014[d];\
                   [a][b]hstack=inputs=2[top];[c][d]hstack=inputs=2[bot];[top][bot]vstack=inputs=2[v]";
     cmd.args(["-filter_complex", filter, "-map", "[v]", "-frames:v", "1", "-q:v", "4"])
         .arg(&grid_path);
@@ -2477,7 +2477,7 @@ async fn rerank_candidates_with_vision(
             continue;
         }
         let path = Path::new(&cand.local_path);
-        if idx < 4 {
+        if idx < 2 {
             if let Some((m_score, is_rel, heavy_text)) = score_candidate_with_vision(
                 client,
                 vision_model,

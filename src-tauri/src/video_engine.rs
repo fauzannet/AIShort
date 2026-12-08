@@ -524,7 +524,7 @@ fn extract_scene_visual_assets(
             .arg(video_path)
             .args([
                 "-filter_complex",
-                "[0:v]split=2[v_th][v_lm];[v_th]scale=320:320:force_original_aspect_ratio=decrease[out_th];[v_lm]scale=64:64,format=gray[out_lm];[1:v]scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=black[a];[2:v]scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=black[b];[3:v]scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2:color=black[c];[a][b][c]hstack=inputs=3[out_st]",
+                "[0:v]split=2[v_th][v_lm];[v_th]scale=320:320:force_original_aspect_ratio=decrease[out_th];[v_lm]scale=64:64,format=gray[out_lm];[1:v]scale=224:224:force_original_aspect_ratio=decrease,pad=224:224:(ow-iw)/2:(oh-ih)/2:color=black[a];[2:v]scale=224:224:force_original_aspect_ratio=decrease,pad=224:224:(ow-iw)/2:(oh-ih)/2:color=black[b];[3:v]scale=224:224:force_original_aspect_ratio=decrease,pad=224:224:(ow-iw)/2:(oh-ih)/2:color=black[c];[a][b][c]hstack=inputs=3[out_st]",
                 "-map",
                 "[out_th]",
                 "-frames:v",
@@ -1153,26 +1153,6 @@ fn analyze_audio_vibe(
     }
 }
 
-fn parse_pts_times_from_showinfo(stderr_text: &str) -> Vec<f64> {
-    let mut times = Vec::new();
-    for line in stderr_text.lines() {
-        if let Some(pos) = line.find("pts_time:") {
-            let rest = &line[pos + "pts_time:".len()..];
-            let num_str = rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
-            if let Ok(t) = num_str.parse::<f64>() {
-                if t.is_finite() && t >= 0.0 {
-                    times.push(t);
-                }
-            }
-        }
-    }
-    times
-}
-
 fn detect_video_scenes(
     ffmpeg_bin: &Path,
     cache_root: &Path,
@@ -1195,61 +1175,7 @@ fn detect_video_scenes(
         return Err("Proses Auto-Generate dibatalkan.".to_string());
     }
 
-    let mut hw_cmd = create_std_command(ffmpeg_bin);
-    hw_cmd
-        .args(["-hide_banner", "-threads", "2", "-hwaccel", "auto", "-i"])
-        .arg(&video_path)
-        .args([
-            "-vf",
-            "fps=1.5,scale=256:-2,select='gt(scene,0.20)',showinfo",
-            "-vsync",
-            "vfr",
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdin(Stdio::null());
-    let hw_output = cancel
-        .run_std_cmd(hw_cmd)
-        .map_err(|e| {
-            if cancel.is_cancelled() {
-                "Proses Auto-Generate dibatalkan.".to_string()
-            } else {
-                format!("Gagal menjalankan scene detection FFmpeg: {e}")
-            }
-        })?;
-
-    let output = if hw_output.status.success() {
-        hw_output
-    } else {
-        let mut sw_cmd = create_std_command(ffmpeg_bin);
-        sw_cmd
-            .args(["-hide_banner", "-threads", "2", "-i"])
-            .arg(&video_path)
-            .args([
-                "-vf",
-                "fps=1.5,scale=256:-2,select='gt(scene,0.20)',showinfo",
-                "-vsync",
-                "vfr",
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdin(Stdio::null());
-        cancel
-            .run_std_cmd(sw_cmd)
-            .map_err(|e| {
-                if cancel.is_cancelled() {
-                    "Proses Auto-Generate dibatalkan.".to_string()
-                } else {
-                    format!("Gagal menjalankan scene detection FFmpeg: {e}")
-                }
-            })?
-    };
-
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    let mut raw_scene_cuts = parse_pts_times_from_showinfo(&stderr_text);
-    raw_scene_cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let raw_scene_cuts = &timelines.scene_cuts;
 
     let safe_min_t = if video.duration > 10.0 { 0.45 } else { 0.20 };
     let safe_max_t = if video.duration > 12.0 {
@@ -1331,7 +1257,7 @@ fn detect_video_scenes(
         }
     }
 
-    let sample_cap = (max_scenes + 1).max(4);
+    let sample_cap = max_scenes.max(3);
     if clean_times.len() > sample_cap {
         let mut ranked_times: Vec<(f64, f64, usize)> = clean_times
             .iter()
@@ -1368,9 +1294,12 @@ fn detect_video_scenes(
                 selected.push(t);
             }
         }
-        for &(_sc, t, _) in &ranked_times {
+        for &(sc, t, _) in &ranked_times {
             if selected.len() >= sample_cap {
                 break;
+            }
+            if selected.len() >= 2 && sc < 0.22 {
+                continue;
             }
             if !selected.iter().any(|&st| (t - st).abs() < 2.0) {
                 selected.push(t);
@@ -1905,13 +1834,13 @@ pub async fn auto_generate_cut(
     );
 
     let max_scenes_per_video = if request.videos.len() <= 2 {
-        8
+        7
     } else if request.videos.len() <= 4 {
-        5
-    } else {
         4
+    } else {
+        3
     };
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
 
     let scene_tasks = request.videos.iter().map(|video| {
         let ff_clone = ffmpeg_bin.clone();

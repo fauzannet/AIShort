@@ -22,6 +22,7 @@ pub struct VisualDynamicsTimeline {
 pub struct VideoSignalTimelines {
     pub audio: AudioDynamicsTimeline,
     pub visual: VisualDynamicsTimeline,
+    pub scene_cuts: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,47 +216,129 @@ fn compute_audio_timeline(
     }
 }
 
-fn compute_visual_timeline(
+fn parse_pts_times_from_showinfo(stderr_text: &str) -> Vec<f64> {
+    let mut times = Vec::new();
+    for line in stderr_text.lines() {
+        if let Some(pos) = line.find("pts_time:") {
+            let rest = &line[pos + "pts_time:".len()..];
+            let num_str = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if let Ok(t) = num_str.parse::<f64>() {
+                if t.is_finite() && t >= 0.0 {
+                    times.push(t);
+                }
+            }
+        }
+    }
+    times
+}
+
+fn run_visual_and_scene_pass(
+    ffmpeg_bin: &Path,
+    media_path: &Path,
+    use_hwaccel: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<std::process::Output, String> {
+    let mut cmd = create_std_command(ffmpeg_bin);
+    cmd.args(["-y", "-hide_banner", "-threads", "2"]);
+    if use_hwaccel {
+        cmd.args(["-hwaccel", "auto"]);
+    }
+    cmd.arg("-i")
+        .arg(media_path)
+        .args([
+            "-an",
+            "-filter_complex",
+            "[0:v]split=2[v_tm][v_sc];[v_tm]fps=1,scale=64:64,format=gray[out_tm];[v_sc]fps=1.5,scale=256:-2,select='gt(scene,0.20)',showinfo[out_sc]",
+            "-map",
+            "[out_tm]",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+            "-map",
+            "[out_sc]",
+            "-vsync",
+            "vfr",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null());
+    match cancel {
+        Some(tok) => tok.run_std_cmd(cmd),
+        None => cmd.output().map_err(|e| e.to_string()),
+    }
+}
+
+fn compute_visual_timeline_with_cuts(
     ffmpeg_bin: &Path,
     media_path: &Path,
     duration: f64,
     cancel: Option<&CancelToken>,
-) -> VisualDynamicsTimeline {
+) -> (VisualDynamicsTimeline, Vec<f64>) {
     let n_secs = (duration.max(1.0).ceil() as usize).max(1);
     let zeros = vec![0.0_f64; n_secs];
     if !media_path.is_file() || duration > 2400.0 || cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
-        return VisualDynamicsTimeline {
-            motion_jump: zeros,
-            clarity_score: vec![0.6; n_secs],
-            has_visual: false,
-        };
+        return (
+            VisualDynamicsTimeline {
+                motion_jump: zeros,
+                clarity_score: vec![0.6; n_secs],
+                has_visual: false,
+            },
+            Vec::new(),
+        );
     }
 
-    let mut cmd = create_std_command(ffmpeg_bin);
-    cmd.args(["-y", "-loglevel", "error", "-threads", "2", "-i"])
-        .arg(media_path)
-        .args(["-an", "-vf", "fps=1,scale=64:64", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
-        .stdin(Stdio::null());
-    let out_res = match cancel {
-        Some(tok) => tok.run_std_cmd(cmd),
-        None => cmd.output().map_err(|e| e.to_string()),
+    let hw_res = run_visual_and_scene_pass(ffmpeg_bin, media_path, true, cancel);
+    let out = match hw_res {
+        Ok(o) if o.status.success() => o,
+        _ => {
+            if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
+                return (
+                    VisualDynamicsTimeline {
+                        motion_jump: zeros,
+                        clarity_score: vec![0.6; n_secs],
+                        has_visual: false,
+                    },
+                    Vec::new(),
+                );
+            }
+            match run_visual_and_scene_pass(ffmpeg_bin, media_path, false, cancel) {
+                Ok(o) => o,
+                Err(_) => {
+                    return (
+                        VisualDynamicsTimeline {
+                            motion_jump: zeros,
+                            clarity_score: vec![0.6; n_secs],
+                            has_visual: false,
+                        },
+                        Vec::new(),
+                    );
+                }
+            }
+        }
     };
-    let Ok(out) = out_res else {
-        return VisualDynamicsTimeline {
-            motion_jump: zeros,
-            clarity_score: vec![0.6; n_secs],
-            has_visual: false,
-        };
-    };
+
+    let stderr_text = String::from_utf8_lossy(&out.stderr);
+    let mut scene_cuts = parse_pts_times_from_showinfo(&stderr_text);
+    scene_cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
     let frame_bytes = 64usize * 64usize;
     let actual_frames = (out.stdout.len() / frame_bytes).min(n_secs);
     if !out.status.success() || actual_frames == 0 {
-        return VisualDynamicsTimeline {
-            motion_jump: zeros,
-            clarity_score: vec![0.6; n_secs],
-            has_visual: false,
-        };
+        return (
+            VisualDynamicsTimeline {
+                motion_jump: zeros,
+                clarity_score: vec![0.6; n_secs],
+                has_visual: false,
+            },
+            scene_cuts,
+        );
     }
 
     let mut motion_raw = vec![0.0_f64; actual_frames];
@@ -329,11 +412,14 @@ fn compute_visual_timeline(
         motion_out[f] = (motion_raw[f] / m_norm).clamp(0.0, 1.0);
     }
 
-    VisualDynamicsTimeline {
-        motion_jump: motion_out,
-        clarity_score: clarity_out,
-        has_visual: true,
-    }
+    (
+        VisualDynamicsTimeline {
+            motion_jump: motion_out,
+            clarity_score: clarity_out,
+            has_visual: true,
+        },
+        scene_cuts,
+    )
 }
 
 pub fn compute_video_timelines(
@@ -342,9 +428,21 @@ pub fn compute_video_timelines(
     duration: f64,
     cancel: Option<&CancelToken>,
 ) -> VideoSignalTimelines {
-    let audio = compute_audio_timeline(ffmpeg_bin, media_path, duration, cancel);
-    let visual = compute_visual_timeline(ffmpeg_bin, media_path, duration, cancel);
-    VideoSignalTimelines { audio, visual }
+    std::thread::scope(|s| {
+        let aud_handle = s.spawn(|| compute_audio_timeline(ffmpeg_bin, media_path, duration, cancel));
+        let (visual, scene_cuts) =
+            compute_visual_timeline_with_cuts(ffmpeg_bin, media_path, duration, cancel);
+        let audio = aud_handle.join().unwrap_or_else(|_| AudioDynamicsTimeline {
+            loudness_jump: vec![0.0; (duration.max(1.0).ceil() as usize).max(1)],
+            excite_2_4k: vec![0.0; (duration.max(1.0).ceil() as usize).max(1)],
+            has_audio: false,
+        });
+        VideoSignalTimelines {
+            audio,
+            visual,
+            scene_cuts,
+        }
+    })
 }
 
 pub fn pre_score_timestamp(timelines: &VideoSignalTimelines, start_t: f64, end_t: f64, duration: f64) -> f64 {

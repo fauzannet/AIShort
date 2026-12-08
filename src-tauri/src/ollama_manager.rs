@@ -2413,7 +2413,7 @@ pub async fn analyze_frame_vision(
 
         let low_model = model.to_lowercase();
         let is_moondream = low_model.contains("moondream");
-        let is_thinking_vision = low_model.contains("qwen3");
+        let is_thinking_vision = low_model.contains("qwen3") || low_model.contains("deepseek-r1");
 
         let keep_alive_val = if unload_after {
             serde_json::json!(0)
@@ -2431,9 +2431,15 @@ pub async fn analyze_frame_vision(
             "options": {
                 "temperature": 0.15,
                 "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
-                "num_predict": if is_thinking_vision { 290 } else { 160 }
+                "num_predict": 170
             }
         });
+
+        if is_thinking_vision {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("think".to_string(), serde_json::json!(false));
+            }
+        }
 
         if !is_moondream {
             if let Some(obj) = payload.as_object_mut() {
@@ -3084,12 +3090,17 @@ pub async fn generate_storyline_json(
         ranked_candidates.push(item);
     }
 
+    let mut alias_to_cand: HashMap<String, &SceneCandidateForDirector> =
+        HashMap::with_capacity(ranked_candidates.len());
     let compact_candidates: Vec<serde_json::Value> = ranked_candidates
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(idx, c)| {
+            let alias = idx.to_string();
+            alias_to_cand.insert(alias.clone(), c);
             let short_desc: String = c.action_description.chars().take(72).collect();
             serde_json::json!({
-                "id": c.segment_id,
+                "id": alias,
                 "vid": c.video_name,
                 "dur": (c.max_duration * 10.0).round() / 10.0,
                 "score": c.clip_score.round(),
@@ -3205,6 +3216,11 @@ pub async fn generate_storyline_json(
 
         let low_dir = model.to_lowercase();
         let is_thinking_dir = low_dir.contains("deepseek-r1") || low_dir.contains("qwen3");
+        let dir_predict = if is_thinking_dir {
+            ((recommended_clips as u64) * 24 + 900).clamp(1350, 1800)
+        } else {
+            ((recommended_clips as u64) * 28 + 300).clamp(850, 1200)
+        };
 
         let payload = serde_json::json!({
             "model": model,
@@ -3216,7 +3232,7 @@ pub async fn generate_storyline_json(
             "options": {
                 "temperature": 0.45,
                 "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
-                "num_predict": if is_thinking_dir { 1350 } else { 850 }
+                "num_predict": dir_predict
             }
         });
 
@@ -3277,13 +3293,21 @@ pub async fn generate_storyline_json(
 
     if let Some(arr) = v.get("clips").and_then(|c| c.as_array()) {
         for (idx, item) in arr.iter().enumerate() {
-            let Some(seg_id) = item.get("segment_id").and_then(|s| s.as_str()) else {
+            let Some(seg_raw) = item
+                .get("segment_id")
+                .or_else(|| item.get("id"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+            else {
                 continue;
             };
-            let Some(cand) = cand_map.get(seg_id) else {
+            let Some(&cand) = alias_to_cand
+                .get(seg_raw)
+                .or_else(|| cand_map.get(seg_raw))
+            else {
                 continue;
             };
-            if !used.insert(seg_id.to_string()) {
+            if !used.insert(cand.segment_id.clone()) {
                 continue;
             }
             let role_raw = item
@@ -3435,7 +3459,9 @@ pub async fn proofread_subtitle_cues_with_ai(
             .await
             .ok()
         } else {
-            let payload = serde_json::json!({
+            let low_pf = director_model.to_lowercase();
+            let is_thinking_pf = low_pf.contains("deepseek-r1") || low_pf.contains("qwen3");
+            let mut payload = serde_json::json!({
                 "model": director_model,
                 "system": system_prompt,
                 "prompt": prompt,
@@ -3448,6 +3474,11 @@ pub async fn proofread_subtitle_cues_with_ai(
                     "num_predict": 900
                 }
             });
+            if is_thinking_pf {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("think".to_string(), serde_json::json!(false));
+                }
+            }
             prepare_gpu_vram_for_model(director_model).await;
             let live_ctx = telemetry_app.map(|a| (a, "subtitle", "AI Proofread"));
             match run_ollama_generate_streaming_with_metrics(

@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.2] - 2026-12-08
+### Pembaruan Utama
+- **Optimasi Thinking AI (Vision Cepat + Director Tetap Cerdas)**: Menambahkan `"think": false` pada analisis frame Vision (`qwen3`/`deepseek-r1`) dan `AI Proofread` agar output JSON tidak terpotong atau memicu retry, sambil tetap mempertahankan mode *thinking* penuh pada **AI Director** (`generate_storyline_json`) dengan alias ID pendek (`"0"`, `"1"`, dst.) serta batas `num_predict` proporsional.
+- **Deteksi Adegan FFmpeg 1-Pass Paralel Audio & Video**: Menggabungkan ekstraksi timeline visual `64x64` gray dan deteksi cut `select='gt(scene,0.20)'` ke dalam 1 proses FFmpeg (`split=2` + `-hwaccel auto`) yang berjalan paralel bersama analisis audio timeline lewat `std::thread::scope`.
+- **Pre-Filter Segmen & Grid Vision Lebih Ringan**: Menyaring segmen lemah (`pre_score < 0.22`) dengan tetap menjaga sebaran zona Awal/Tengah/Akhir, mengatur batas adegan per video untuk multi-klip (`7`/`4`/`3`), menaikkan konkurensi FFmpeg ke `3`, serta memperkecil tile strip Auto-Cut (`224x224`) dan grid 2×2 Auto Image (`320x320` + fallback `idx < 2`).
+
 ## [v1.3.1] - 2026-12-08
 ### Pembaruan Utama
 - **VRAM Hangat Tanpa Reload Berulang & Pemisahan Status Input**: Menyeragamkan `UNIFIED_OLLAMA_NUM_CTX = 3072` dan `keep_alive: "5m"` di seluruh tahap Ollama serta mempertahankan model tetap hangat di VRAM saat model tidak berganti, membedakan status `"Memuat Model"` vs `"Membaca Input"`, dan menyaring heartbeat tunggu dari **Riwayat Sampel Terakhir**.

@@ -2,9 +2,9 @@
 
 # AIShort-Form Video Editor
 
-**Desktop Video Auto-Editor AI untuk TikTok, Instagram Reels, dan YouTube Shorts.**
+**Desktop Video Auto-Editor bertenaga AI lokal untuk TikTok, Instagram Reels, dan YouTube Shorts.**
 
-Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisper Float16**.
+Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisper**.
 
 ![Studio Workspace](docs/screenshots/studio-workspace.png)
 
@@ -12,30 +12,38 @@ Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisp
 
 ---
 
-## Ringkasan & Core Updates Terbaru
+## Tentang Proyek Ini
 
-**AIShort (`v1.2.0`)** dirancang agar kreator bisa mengubah rekaman video mentah dan narasi *voiceover* menjadi video pendek vertikal siap upload secara otomatis di PC sendiri (baik 100% lokal dengan **Ollama & Whisper Float16** maupun lewat **OpenAI-Compatible API / 9router**).
+**AIShort** dibuat untuk memangkas waktu editing video vertikal (9:16). Cukup masukkan stok video mentah (*footage*) dan rekaman suara (*voiceover*), aplikasi ini akan menganalisis visual video, memotong adegan terbaik mengikuti ritme narasi, membuatkan *auto-caption* per kata, hingga mencarikan gambar pendukung secara otomatis.
 
-### Fitur & Update Inti
+Semuanya berjalan **100% lokal di PC kamu** lewat **Ollama** dan **Whisper** tanpa biaya langganan bulanan (tetap mendukung endpoint *OpenAI-Compatible API / 9router* kalau mau pakai cloud/gateway sendiri).
 
-- **Zero-Config Environment Setup & GPU Detection**
-  - Deteksi otomatis spesifikasi CPU, RAM, GPU, dan VRAM untuk memilih encoder hardware terbaik (**NVIDIA NVENC**, **AMD AMF**, **Intel QSV**, atau fallback CPU `libx264`) serta rekomendasi model AI paling sesuai.
-  - Manajemen lokasi penyimpanan fleksibel (**Mode Portable** di samping `.exe` atau **Custom Folder**) untuk engine FFmpeg, model Ollama, model Whisper, dan cache frame.
-- **Parallel Vision AI & AI Director (`Auto-Generate Cut`)**
-  - Mengekstrak dan menganalisis scene video mentah secara paralel dengan multimodal Vision model (`visualScore`, `hookPotential`, `energyScore`, `vibeTag`, serta *caching* hasil analisis).
-  - Profiling ketukan/energi audio (*onset & beat detection*) lalu menyusun alur **HOOK → BODY → OUTRO** oleh AI Director agar selaras dengan panjang **Master Audio**.
-- **Auto Caption Presisi Penuh (`Whisper Float16` via `whisper.cpp`)**
-  - Transkripsi audio lokal berakselerasi **Vulkan GPU / CPU** dengan timestamp per kata (*word-level timing*).
-  - Mendukung mode tampilan **Karaoke**, **1 Kata**, dan **Kalimat**, serta preset gaya cepat (**TikTok**, **YouTube**, **Cinema**) dengan kalibrasi ukuran font, ketebalan outline solid tajam tanpa blur, padding box, dan posisi tengah (`\an5\pos`) yang **presisi 1:1 antara Preview dan hasil Export `1080×1920`**.
-- **Auto Gambar Referensi & Auto SFX (Tanpa API Key)**
-  - AI menganalisis transkrip caption untuk memilih **entitas visual bernilai hook** (peta negara/kota, bahan makanan berurutan satu per satu, toko/brand, tokoh sejarah, dan objek nyata) sembari menyaring kata sambung/keterangan waktu yang tidak relevan.
-  - Sinkronisasi waktu berbasis timestamp kata (*word-level matching*) sehingga gambar muncul tepat saat kata diucapkan.
-  - Pencarian gambar otomatis tanpa API key menggunakan **Wikimedia Commons**, **Wikipedia PageImages (EN & ID)**, **Bing Web Images**, dan **DuckDuckGo Images** lengkap dengan penyaringan domain *watermark stock*, normalisasi resolusi via FFmpeg, serta opsi ganti kandidat atau upload gambar lokal.
-  - Dilengkapi generator **SFX Pack Lokal** berbasis FFmpeg (*Soft Pop*, *Soft Ding*, *Soft Whoosh*, *Soft Swing*) yang otomatis ditempatkan pada setiap kemunculan gambar dengan volume default halus (`22%–25%`).
-- **CapCut-Style Multi-Track Magnetic Timeline & Focused Workspace**
-  - Layout timeline 7 trek (**Subtitle**, **Teks**, **Gambar**, **Video**, **Master Audio**, **Backsound/BGM**, **SFX**) dengan tinggi trek konsisten dan **scroll vertikal** saat panel diperkecil sementara bar **Timecode & Ruler** tetap *pinned* di atas.
-  - Tool **Select (`A`)**, **Blade/Split (`B`)**, **Slip (`Y`)**, **Magnetic Snap**, **Beat-Sync**, **Audio Lock**, **Undo/Redo (`Ctrl+Z`/`Ctrl+Y`)**, **Safe-Zone Overlay** (TikTok, IG Reels, YT Shorts), serta **Focused Right Inspector** (klik item untuk edit pengaturan, klik area kosong untuk kembali ke Project Details).
-  - **Floating Process Cards** di kanan atas untuk progres proses AI yang tidak menghalangi kanvas video, serta **Lonceng Notifikasi Sesi** di header kanan atas yang hanya mencatat ringkasan penting dan error.
+---
+
+## Fitur Utama
+
+### 1. Setup Otomatis & Deteksi Hardware
+* **Deteksi GPU Otomatis:** Saat pertama kali dibuka, aplikasi langsung mengecek spesifikasi CPU, RAM, GPU, dan VRAM kamu untuk menentukan *hardware encoder* tercepat (**NVIDIA NVENC**, **AMD AMF**, **Intel QSV**, atau fallback CPU `libx264`) sekaligus merekomendasikan model AI yang kuat dijalankan PC-mu.
+* **Penyimpanan Fleksibel:** Bisa jalan dalam **Mode Portable** (semua file disimpan di folder yang sama dengan `.exe`) atau pilih folder *custom* sendiri untuk menyimpan binary FFmpeg, model Ollama, model Whisper, dan *cache* frame.
+
+### 2. Vision AI & AI Director (`Auto-Generate Cut`)
+* **Analisis Scene Paralel:** Model *Vision* memindai video mentah untuk menilai potensi *hook*, tingkat energi, komposisi visual, dan *vibe* tiap adegan (lengkap dengan *caching* agar tidak perlu analisis ulang).
+* **Auto-Cut Mengikuti Ritme:** Sistem mendeteksi ketukan/dinamika audio (*onset & beat detection*), lalu **AI Director** menyusun urutan klip dengan pola **HOOK → BODY → OUTRO** yang pas dengan durasi *Master Audio*.
+
+### 3. Auto-Caption Presisi (`Whisper Float16` via `whisper.cpp`)
+* Transkripsi lokal dengan akselerasi **Vulkan GPU / CPU** yang menghasilkan *timestamp* akurat per kata (*word-level timing*).
+* Mendukung gaya tampilan **Karaoke**, **1 Kata**, dan **Kalimat**, lengkap dengan preset cepat (**TikTok**, **YouTube**, **Cinema**).
+* Rendering subtitle menggunakan kalibrasi ukuran font, *outline* solid tajam tanpa blur, dan posisi tengah (`\an5\pos`) sehingga tampilan di layar **Preview 100% sama dengan hasil Export `1080×1920`**.
+
+### 4. Auto Gambar Referensi & SFX (Tanpa API Key)
+* **Pencarian Gambar Otomatis:** AI membaca transkrip narasi dan mengambil entitas visual yang relevan (seperti peta kota/negara, bahan makanan, tokoh, atau objek tertentu) sambil menyaring kata sambung yang tidak perlu.
+* **Sinkronisasi Tepat Waktu:** Gambar otomatis muncul di layar tepat saat kata kuncinya diucapkan, lengkap dengan efek suara halus bawaan (*Soft Pop*, *Ding*, *Whoosh*, *Swing* yang di-generate langsung lewat FFmpeg).
+* **Multi-Sumber Gratis:** Mengambil gambar dari **Wikimedia Commons**, **Wikipedia PageImages (EN & ID)**, **Bing Images**, dan **DuckDuckGo Images**—sudah dilengkapi filter domain *watermark* berbayar, auto-resize, serta opsi ganti gambar kandidat atau upload manual.
+
+### 5. Multi-Track Timeline ala CapCut
+* **7 Trek Terpisah:** *Subtitle*, *Teks*, *Gambar*, *Video*, *Master Audio*, *Backsound (BGM)*, dan *SFX* dengan *scroll* vertikal sementara *Timecode & Ruler* tetap menempel di atas.
+* **Alat Editing Lengkap:** Mendukung *Select* (`A`), *Blade/Split* (`B`), *Slip* (`Y`), *Magnetic Snap*, *Beat-Sync*, *Audio Lock*, *Undo/Redo* (`Ctrl+Z`/`Ctrl+Y`), serta *Safe-Zone Overlay* agar teks tidak tertutup tombol UI TikTok/Reels/Shorts.
+* **UI Bersih & Tidak Mengganggu:** Progres proses AI ditampilkan lewat kartu kecil di pojok kanan atas tanpa menutupi layar preview video.
 
 ---
 
@@ -57,59 +65,49 @@ Dibangun dengan **Tauri v2 + Rust + React + TypeScript + FFmpeg + Ollama + Whisp
 
 ## Tech Stack
 
-| Layer | Teknologi | Versi / Keterangan |
+| Bagian | Teknologi | Keterangan |
 | :--- | :--- | :--- |
-| **Desktop Shell & IPC** | Tauri | `^2.2.0`|
-| **Backend Core** | Rust | Edition `2021` (`tokio`, `reqwest`, `serde`, `serde_json`, `sysinfo`, `uuid`) |
-| **Frontend Framework** | React + TypeScript | React `^18.3.1`, TypeScript `~5.6.2` |
-| **State Management** | Zustand | `^4.5.5` (`useShallow`, 40-step Undo/Redo timeline snapshot) |
-| **Styling & Icons** | Tailwind CSS + Lucide | Tailwind `^3.4.17`, `lucide-react ^0.468.0` |
-| **Bundler** | Vite | `^6.0.3` |
-| **Video & Audio Engine** | FFmpeg & FFprobe | `ffmpeg-sidecar ^2.0` (NVENC / AMF / QSV / libx264, `libass` subtitle burn, `drawtext`, `amix`, `lavfi` SFX synth) |
-| **Local LLM & Vision** | Ollama REST API | Daemon lokal `127.0.0.1:11434` (`/api/chat`, `/api/generate`, `/api/pull`) |
-| **Speech-to-Text** | whisper.cpp (`whisper-cli`) | Model GGML dengan dukungan akselerasi Vulkan GPU / CPU |
-| **Image Reference Search** | Keyless Multi-Source HTTP | Wikimedia Commons API, Wikipedia PageImages (EN/ID), Bing Images, DuckDuckGo Images |
+| **Desktop & IPC** | Tauri `^2.2.0` | Ringan, ukuran *bundle* kecil, akses native OS |
+| **Backend Core** | Rust (`2021`) | `tokio`, `reqwest`, `serde`, `sysinfo`, `uuid` |
+| **Frontend** | React `^18.3` + TypeScript | Vite `^6.0.3`, Tailwind CSS `^3.4`, Lucide Icons |
+| **State Management** | Zustand `^4.5.5` | Menggunakan `useShallow` + riwayat 40-step Undo/Redo |
+| **Video & Audio** | FFmpeg & FFprobe | `ffmpeg-sidecar ^2.0` (NVENC/AMF/QSV/libx264, `libass`, `amix`, `lavfi`) |
+| **Local LLM & Vision** | Ollama REST API | Terhubung ke daemon lokal `127.0.0.1:11434` |
+| **Speech-to-Text** | `whisper.cpp` | Binary `whisper-cli` dengan akselerasi Vulkan GPU / CPU |
+| **Image Scraper** | Keyless HTTP Client | Wikimedia, Wikipedia (EN/ID), Bing Images, DuckDuckGo |
 
 ---
 
-## Katalog Model AI yang Didukung
+## Pilihan Model AI
+
+Kamu bisa memakai model Ollama kustom apa saja, atau langsung mengunduh daftar model rekomendasi berikut dari menu **AI Model Manager** di dalam aplikasi:
 
 ### 1. Model Vision & Director (Ollama)
 
-Selain memasukkan nama model Ollama custom apa pun secara manual, aplikasi menyediakan katalog terkurasi siap unduh di **AI Model Manager**:
-
-| Model | Peran | Ukuran | Karakteristik |
+| Model | Peran | Ukuran | Cocok Untuk |
 | :--- | :--- | :--- | :--- |
-| `qwen3-vl:2b` | **Vision** | `1.9 GB` | Ringan untuk GPU 4 GB VRAM, pemahaman objek & teks layar tajam |
-| `qwen3-vl:4b` | **Vision** | `3.3 GB` | Presisi tinggi untuk mengenali aksi, komposisi frame, & teks besar |
-| `qwen3-vl:8b` | **Vision** | `6.1 GB` | Flagship akurasi tinggi untuk GPU 8+ GB VRAM |
-| `minicpm-v` | **Vision** | `5.5 GB` | Unggul membaca teks overlay, detail visual rapat, & pencahayaan |
-| `qwen2.5vl:3b` | **Vision** | `3.2 GB` | Multimodal stabil & cepat tanpa fase thinking untuk GPU 4–6 GB VRAM |
-| `moondream` | **Vision** | `1.7 GB` | Ultra ringan & cepat untuk PC spesifikasi hemat |
-| `qwen3:4b` | **Director** | `2.6 GB` | Penalaran cepat & patuh format JSON untuk alur Hook → Body → Outro |
-| `deepseek-r1:1.5b` | **Director** | `1.1 GB` | Model reasoning paling ringan untuk RAM/VRAM terbatas |
-| `deepseek-r1:8b` | **Director** | `5.2 GB` | Reasoning mendalam untuk penyusunan narasi dinamis & emosional |
-| `qwen3:8b` | **Director** | `5.2 GB` | Kepatuhan aturan editing kompleks & pemilihan klip berpresisi tinggi |
-| `glm4:9b` | **Director** | `5.5 GB` | Zhipu GLM-4 dengan konteks panjang untuk skrip ritmis |
-| `llama3.2:3b` | **Director** | `2.0 GB` | Model teks ringan berlatensi rendah untuk JSON storyline |
+| `qwen3-vl:2b` | **Vision** | `1.9 GB` | GPU 4 GB VRAM; ringan tapi tajam membaca objek & teks layar |
+| `qwen3-vl:4b` | **Vision** | `3.3 GB` | Keseimbangan terbaik untuk mengenali aksi & komposisi frame |
+| `qwen3-vl:8b` | **Vision** | `6.1 GB` | Akurasi tinggi untuk GPU dengan VRAM 8 GB ke atas |
+| `minicpm-v` | **Vision** | `5.5 GB` | Sangat detail membaca teks kecil & kondisi pencahayaan |
+| `qwen2.5vl:3b` | **Vision** | `3.2 GB` | Stabil & cepat (tanpa fase *thinking*) untuk GPU 4–6 GB |
+| `moondream` | **Vision** | `1.7 GB` | Paling ringan untuk laptop/PC spesifikasi terbatas |
+| `qwen3:4b` | **Director** | `2.6 GB` | Cepat & patuh format JSON untuk menyusun alur klip |
+| `deepseek-r1:1.5b` | **Director** | `1.1 GB` | Model *reasoning* paling hemat RAM/VRAM |
+| `deepseek-r1:8b` | **Director** | `5.2 GB` | Penalaran mendalam untuk menyusun alur cerita dinamis |
+| `qwen3:8b` | **Director** | `5.2 GB` | Akurat mengikuti aturan editing kompleks |
+| `glm4:9b` | **Director** | `5.5 GB` | Konteks panjang untuk naskah narasi yang padat |
+| `llama3.2:3b` | **Director** | `2.0 GB` | Latensi rendah untuk generasi JSON storyline |
 
-### 2. Model Auto Caption (`Whisper Float16`)
+### 2. Model Auto-Caption (`Whisper Float16`)
 
-| ID Model | Label | Estimasi Ukuran | Penggunaan |
-| :--- | :--- | :--- | :--- |
-| `tiny` | Tiny Float16 | `~75 MB` | Uji coba super cepat / audio sangat jernih |
-| `base` | Base Float16 | `~142 MB` | Narasi pendek bahasa Indonesia / Inggris |
-| `small` | Small Float16 | `~466 MB` | Keseimbangan optimal kecepatan GPU/CPU & akurasi harian *(Default)* |
-| `medium` | Medium Float16 | `~1.46 GB` | Akurasi tinggi untuk ucapan cepat & bahasa campuran |
-| `large-v3-turbo` | Large v3 Turbo Float16 | `~1.55 GB` | Kualitas tinggi setara Large v3 dengan latensi jauh lebih cepat |
-| `large-v3` | Large v3 Float16 | `~2.95 GB` | Akurasi maksimal kelas studio |
+| ID Model | Ukuran | Rekomendasi Penggunaan |
+| :--- | :--- | :--- |
+| `tiny` | `~75 MB` | Uji coba cepat atau audio studio yang sangat jernih |
+| `base` | `~142 MB` | Narasi pendek bahasa Indonesia / Inggris |
+| `small` | `~466 MB` | **Default** — paling pas antara kecepatan & akurasi harian |
+| `medium` | `~1.46 GB` | Ucapan cepat atau bahasa campuran (Indo-Inggris) |
+| `large-v3-turbo` | `~1.55 GB` | Kualitas mendekati `large-v3` tapi jauh lebih ngebut |
+| `large-v3` | `~2.95 GB` | Akurasi maksimal untuk kebutuhan produksi serius |
 
 ---
-
-## Menjalankan & Build dari Source
-
-### Prasyarat
-- **Node.js** `>= 18` & `npm`
-- **Rust Toolchain** (`rustup`, `cargo`, MSVC Build Tools di Windows)
-- **Whisper CLI Runtime**: letakkan biner `whisper-cli.exe`, `whisper.dll`, dan `ggml-*.dll` (dari rilis `whisper.cpp` Windows Vulkan/CPU) ke dalam `src-tauri/whisper-runtime/` sebelum build.
-- **FFmpeg & Ollama**: akan dideteksi/diunduh otomatis melalui **Zero-Config Environment Setup** saat aplikasi pertama kali dijalankan.
