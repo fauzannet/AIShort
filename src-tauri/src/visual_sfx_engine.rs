@@ -95,6 +95,8 @@ pub struct GenerateVisualSfxRequest {
     pub director_model: Option<String>,
     pub vision_model: Option<String>,
     pub director_rules: Option<String>,
+    #[serde(default)]
+    pub suggested_words: Option<Vec<String>>,
     pub max_duration: Option<f64>,
     pub video_clips: Option<Vec<VisualSceneContextInput>>,
     #[serde(default)]
@@ -137,6 +139,7 @@ struct KeywordPlanItem {
     sfx_type: String,
     duration: f64,
     importance: f64,
+    is_user_suggested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +159,7 @@ struct MatchedVisualPlan {
     timeline_start: f64,
     spoken_end: f64,
     importance: f64,
+    is_user_suggested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -420,8 +424,27 @@ fn extract_json_object_or_array(raw: &str) -> Option<Value> {
     None
 }
 
+fn fold_latin_accents(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ñ' | 'Ñ' => 'n',
+            'ç' | 'Ç' => 'c',
+            'ý' | 'ÿ' | 'Ý' => 'y',
+            _ => ch,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
 fn clean_token(raw: &str) -> String {
-    raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+    fold_latin_accents(raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
         .to_lowercase()
 }
 
@@ -464,7 +487,8 @@ fn is_stopword(word: &str) -> bool {
 }
 
 fn concept_tokens(text: &str) -> HashSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+    fold_latin_accents(text)
+        .split(|c: char| !c.is_alphanumeric())
         .map(|s| s.to_lowercase())
         .filter(|s| s.chars().count() >= 3 && (is_phrase_head_noun(s) || !is_stopword(s)))
         .collect()
@@ -562,7 +586,9 @@ fn map_country_to_english(word: &str) -> Option<&'static str> {
         "brasil" | "brazil" => Some("Brazil"),
         "meksiko" | "mexico" => Some("Mexico"),
         "yunani" | "greece" => Some("Greece"),
-        "roma" | "romawi" => Some("Rome Italy"),
+        "roma" | "romawi" => Some("Roman Empire Rome Italy"),
+        "perigord" => Some("Perigord Dordogne France"),
+        "dordogne" => Some("Dordogne France"),
         "palestina" | "palestine" => Some("Palestine"),
         "kamboja" | "cambodia" => Some("Cambodia"),
         "brunei" => Some("Brunei"),
@@ -587,6 +613,7 @@ fn is_phrase_head_noun(word: &str) -> bool {
             | "motor" | "pesawat" | "baju" | "pakaian" | "tarian" | "tari" | "alat" | "senjata"
             | "kue" | "roti" | "nasi" | "mie" | "sate" | "soto" | "sup" | "sambal" | "bumbu"
             | "garam" | "gula" | "cuka" | "minyak" | "tepung" | "susu" | "keju" | "es"
+            | "wilayah" | "daerah" | "kota" | "negara" | "kekaisaran" | "kerajaan" | "jamur"
     )
 }
 
@@ -598,6 +625,16 @@ fn is_phrase_modifier_descriptor(phrase: &str) -> bool {
         "baju ", "tarian ", "senjata ", "kapal ",
     ];
     prefix_words.iter().any(|p| lower.starts_with(p))
+}
+
+fn find_country_alias_in_keyword(keyword: &str) -> Option<&'static str> {
+    for tok in keyword.split_whitespace() {
+        let ct = clean_token(tok);
+        if let Some(en) = map_country_to_english(&ct) {
+            return Some(en);
+        }
+    }
+    None
 }
 
 fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<KeywordPlanItem> {
@@ -668,9 +705,10 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                             category: cat,
                             sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
                             duration: 2.2,
-                            importance: if plans.is_empty() { 8.5 } else { 6.5 },
+                            importance: if plans.is_empty() { 8.5 } else { 7.5 },
+                            is_user_suggested: false,
                         });
-                        if plans.len() >= 5 {
+                        if plans.len() >= 10 {
                             return plans;
                         }
                         word_pos += 2;
@@ -717,9 +755,10 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                 sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
                 duration: 2.2,
                 importance: if country_en.is_some() { 8.5 } else { 7.5 },
+                is_user_suggested: false,
             });
 
-            if plans.len() >= 5 {
+            if plans.len() >= 10 {
                 return plans;
             }
             word_pos += 1;
@@ -836,7 +875,7 @@ fn build_sentence_context_blocks(
             continue;
         }
         group_indices.push(idx);
-        group_marked_parts.push(format!("[{idx}] {txt}"));
+        group_marked_parts.push(format!("[{idx}@{:.1}s] {txt}", cue.timeline_start));
         group_plain_parts.push(txt.to_string());
 
         let ends_punct = txt.ends_with('.') || txt.ends_with('!') || txt.ends_with('?');
@@ -845,7 +884,7 @@ fn build_sentence_context_blocks(
         } else {
             true
         };
-        let too_long = group_indices.len() >= 14;
+        let too_long = group_indices.len() >= 10;
 
         if ends_punct || big_gap || too_long {
             flush_group(
@@ -902,11 +941,143 @@ fn build_scene_context_block(video_clips: &[VisualSceneContextInput]) -> String 
     }
 }
 
+fn build_suggested_query_and_category(raw: &str) -> (String, Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some(country_en) = find_country_alias_in_keyword(trimmed) {
+        return (
+            format!("{country_en} map location"),
+            Some(country_en.to_string()),
+            "map".to_string(),
+        );
+    }
+    let folded = fold_latin_accents(trimmed).to_lowercase();
+    let direct = match folded.as_str() {
+        "pohon ek" => Some(("oak tree forest", "object")),
+        "ek" => Some(("oak tree", "object")),
+        "jamur truffle" | "black truffle" => Some(("black truffle mushroom", "food")),
+        "babi betina" | "babi" => Some(("truffle hog pig", "object")),
+        "anjing terlatih" | "anjing" => Some(("trained hunting dog", "object")),
+        "hazelnut" => Some(("hazelnut nuts tree", "food")),
+        "pasta" => Some(("truffle pasta dish", "food")),
+        "risotto" => Some(("truffle risotto dish", "food")),
+        "gunung" => Some(("mountain landscape", "place")),
+        "hutan" => Some(("forest nature", "place")),
+        "laut" | "samudra" => Some(("ocean sea", "place")),
+        "kota" => Some(("city skyline", "place")),
+        _ => None,
+    };
+    if let Some((q, cat)) = direct {
+        return (q.to_string(), Some(trimmed.to_string()), cat.to_string());
+    }
+    if let Some(rest) = folded.strip_prefix("pohon ") {
+        return (format!("{rest} tree"), Some(trimmed.to_string()), "object".to_string());
+    }
+    if let Some(rest) = folded.strip_prefix("wilayah ") {
+        return (format!("{rest} region map"), Some(rest.to_string()), "map".to_string());
+    }
+    if let Some(rest) = folded.strip_prefix("jamur ") {
+        return (format!("{rest} mushroom"), Some(trimmed.to_string()), "food".to_string());
+    }
+    (trimmed.to_string(), None, "object".to_string())
+}
+
+fn find_best_cue_index_for_keyword(cues: &[SubtitleCue], kw: &str, min_start_sec: f64) -> Option<(usize, String)> {
+    let probe = KeywordPlanItem {
+        cue_index: 0,
+        keyword: kw.to_string(),
+        context_sentence: String::new(),
+        search_query: kw.to_string(),
+        fallback_query: None,
+        category: "object".to_string(),
+        sfx_type: "pop".to_string(),
+        duration: 2.2,
+        importance: 9.8,
+        is_user_suggested: true,
+    };
+    let (s, _) = resolve_precise_word_timing(cues, &probe, min_start_sec)?;
+    let best_ci = cues
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let da = ((a.timeline_start + a.timeline_end) * 0.5 - s).abs();
+            let db = ((b.timeline_start + b.timeline_end) * 0.5 - s).abs();
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i)?;
+    let lo = best_ci.saturating_sub(1);
+    let hi = (best_ci + 1).min(cues.len().saturating_sub(1));
+    let ctx = cues[lo..=hi]
+        .iter()
+        .map(|c| c.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((best_ci, ctx))
+}
+
+fn merge_suggested_keyword_plans(
+    cues: &[SubtitleCue],
+    suggested_words: &[String],
+    plans: &mut Vec<KeywordPlanItem>,
+    min_start_sec: f64,
+) {
+    let clean_sw: Vec<String> = suggested_words
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_sw.is_empty() {
+        return;
+    }
+
+    let sfx_cycle = ["pop", "whoosh", "ding", "swing"];
+    for (idx, sw) in clean_sw.iter().enumerate() {
+        let sw_fold = fold_latin_accents(sw).to_lowercase();
+        let sw_toks = concept_tokens(sw);
+        let mut found_in_plans = false;
+        for existing in plans.iter_mut() {
+            let ex_fold = fold_latin_accents(&existing.keyword).to_lowercase();
+            let ex_toks = concept_tokens(&existing.keyword);
+            let toks_match = !sw_toks.is_empty()
+                && !ex_toks.is_empty()
+                && (sw_toks == ex_toks
+                    || sw_toks.is_subset(&ex_toks)
+                    || ex_toks.is_subset(&sw_toks));
+            if ex_fold == sw_fold || toks_match {
+                existing.is_user_suggested = true;
+                existing.importance = existing.importance.max(9.8);
+                found_in_plans = true;
+                break;
+            }
+        }
+        if !found_in_plans {
+            if let Some((best_ci, ctx_sentence)) =
+                find_best_cue_index_for_keyword(cues, sw, min_start_sec)
+            {
+                let (search_query, fallback_query, category) = build_suggested_query_and_category(sw);
+                plans.push(KeywordPlanItem {
+                    cue_index: best_ci,
+                    keyword: sw.clone(),
+                    context_sentence: ctx_sentence,
+                    search_query,
+                    fallback_query,
+                    category,
+                    sfx_type: sfx_cycle[idx % sfx_cycle.len()].to_string(),
+                    duration: 2.2,
+                    importance: 9.8,
+                    is_user_suggested: true,
+                });
+            }
+        }
+    }
+}
+
 async fn extract_keywords_with_ollama(
     client: &reqwest::Client,
     cues: &[SubtitleCue],
     model_name: &str,
     director_rules: &str,
+    suggested_words: &[String],
     video_clips: &[VisualSceneContextInput],
     visual_style_preset: &str,
     min_start_sec: f64,
@@ -924,6 +1095,19 @@ async fn extract_keywords_with_ollama(
     } else {
         format!("\nArahan/Topik dari user: {}", director_rules.trim())
     };
+    let clean_suggested: Vec<String> = suggested_words
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let suggested_hint = if clean_suggested.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nDAFTAR SUGGEST WORD WAJIB DARI USER (setiap kata berikut yang muncul pada waktu >= {min_start_sec:.1}s WAJIB dimasukkan ke items dengan cueIndex persis, keyword sama/persis di cue, dan searchQuery Bahasa Inggris akurat): {}",
+            clean_suggested.join(", ")
+        )
+    };
     let style_hint = match visual_style_preset.trim().to_lowercase().as_str() {
         "editorial" => "\nGaya Visual Utama (Style Lock): Foto dokumenter/editorial jurnalisme nyata, utamakan foto peristiwa, lokasi asli, atau peta faktual.",
         "food" => "\nGaya Visual Utama (Style Lock): Foto kuliner close-up tajam, bahan masakan segar, hidangan tersaji, hindari diagram atau teks.",
@@ -933,7 +1117,9 @@ async fn extract_keywords_with_ollama(
     };
     let scene_block = build_scene_context_block(video_clips);
     let active_span = (max_tl_end - min_start_sec).max(6.0);
-    let max_suggestions = ((active_span / 8.0).round() as usize).clamp(2, 6);
+    let max_suggestions = ((active_span / 3.8).round() as usize)
+        .clamp(4, 12)
+        .max(clean_suggested.len().min(16));
     let time_rule = if min_start_sec > 0.5 {
         format!(
             "DILARANG KERAS memilih segmen di {min_start_sec:.0} detik pertama (< {min_start_sec:.1}s / zona INTRO). HANYA pilih anchor pada detik >= {min_start_sec:.1}s sampai {max_tl_end:.1}s!"
@@ -945,26 +1131,26 @@ async fn extract_keywords_with_ollama(
     };
 
     let prompt = format!(
-        "Kamu adalah AI Editor Lokal yang sangat selektif untuk menentukan bagian PENTING SAJA pada hasil transkrip Whisper yang layak diberi GAMBAR REFERENSI / KONTEKS.\n\
+        "Kamu adalah AI Editor Lokal yang akurat untuk menentukan entitas & konsep visual PENTING pada transkrip Whisper yang layak diberi GAMBAR REFERENSI / KONTEKS.\n\
         Tugas utamamu:\n\
         A. Baca seluruh kalimat S1..Sn untuk memahami TOPIK UTAMA video.\n\
-        B. BERSIKAP SANGAT SELEKTIF: HANYA pilih konsep/entitas PENTING yang benar-benar memperjelas isi informasi dan tidak cukup dijelaskan lewat video biasa — contohnya: tokoh terkenal, negara/kota/peta lokasi, monumen/bangunan bersejarah, spesies/makanan khas spesifik, peristiwa sejarah, atau istilah/produk khusus.\n\
-        C. DILARANG KERAS memilih kata kerja/kiasan/abstrak (seperti \"akar\", \"berakar\", \"tumbuh\", \"proses\"), bagian tubuh umum (\"tangan\", \"wajah\", \"mata\"), alat dapur/benda generik sehari-hari yang sudah biasa atau terlihat di rekaman video (\"blender\", \"pisau\", \"panci\", \"meja\", \"sambal\"), maupun basa-basi.\n\
-        D. Lebih baik memilih 2-4 gambar yang benar-benar penting daripada banyak gambar tidak penting (maksimal {max_suggestions} item; jika tidak ada yang layak, kembalikan items kosong []).\n\
-        E. Kenali bila Whisper salah eja dari konteksnya (misal \"balot\" -> \"balut\", \"borobudor\" -> \"Borobudur\"). Pertahankan kata di Whisper pada \"keyword\", dan tulis makna BENAR dalam Bahasa Inggris di \"searchQuery\".\n\
+        B. EKSTRAK SEMUA entitas visual penting & spesifik yang diucapkan SETELAH batas intro (>= {min_start_sec:.1}s), maksimal {max_suggestions} item: termasuk topik/subjek utama saat pertama kali disebut setelah intro, tumbuhan/hewan/bahan khusus (contoh: \"Black Truffle\", \"pohon ek\", \"hazelnut\", \"pasta\", \"risotto\"), negara/peradaban/kota/wilayah/peta (contoh: \"Yunani\", \"Romawi\", \"Wilayah Périgord\"), tokoh terkenal, monumen bersejarah, atau produk spesifik.\n\
+        C. DILARANG KERAS memilih kata kerja/kiasan/abstrak (seperti \"akar\", \"berakar\", \"tumbuh\", \"sejarahnya\", \"peradaban\", \"kuno\", \"proses\"), bagian tubuh umum (\"tangan\", \"wajah\", \"mata\"), alat/benda generik sehari-hari (\"blender\", \"pisau\", \"panci\", \"meja\", \"sambal\"), maupun nama channel/basa-basi intro.\n\
+        D. Jangan menggabungkan 2 entitas berbeda menjadi 1 item — pisahkan masing-masing ke anchor [index@detik] saat kata itu benar-benar diucapkan (misal \"pohon ek\" dan \"hazelnut\" masing-masing item sendiri; \"Yunani\" dan \"Romawi\" masing-masing item sendiri).\n\
+        E. Kenali bila Whisper salah eja dari konteksnya (misal \"balot\" -> \"balut\", \"borobudor\" -> \"Borobudur\", \"Perigord\" -> \"Périgord\"). Pertahankan kata yang mirip/persis di Whisper pada \"keyword\", dan tulis makna BENAR dalam Bahasa Inggris spesifik di \"searchQuery\".\n\
         F. {time_rule}\n\n\
         ATURAN WAJIB:\n\
-        1. \"cueIndex\" HARUS nomor anchor [index] dengan waktu >= {min_start_sec:.1}s.\n\
-        2. \"keyword\" HARUS potongan kata persis (1-3 kata berurutan) pada segmen [cueIndex].\n\
-        3. \"searchQuery\" HARUS 2-4 kata benda Bahasa Inggris yang spesifik pada objek + konteks topik (contoh: \"balut duck egg\", \"Borobudur temple Indonesia\", \"Philippines location map\"). Hindari kata klise.\n\
+        1. \"cueIndex\" WAJIB nomor index [index@detik] TEMPAT kata \"keyword\" tersebut BENAR-BENAR TERTULIS (bukan index kalimat lain atau awal paragraf!) dengan waktu >= {min_start_sec:.1}s.\n\
+        2. \"keyword\" HARUS potongan kata persis (1-3 kata berurutan) yang ada di dalam cue [cueIndex] tersebut.\n\
+        3. \"searchQuery\" HARUS 2-4 kata benda Bahasa Inggris yang spesifik pada objek + konteks topik (contoh: \"black truffle mushroom\", \"oak tree forest\", \"hazelnut nuts\", \"Ancient Greece map\", \"Roman Empire map\", \"Perigord France map\", \"risotto dish\"). Hindari kata klise.\n\
         4. \"fallbackQuery\": 1-3 kata Bahasa Inggris inti sebagai cadangan pencarian.\n\
-        5. \"category\": \"map\" HANYA untuk negara/kota/wilayah; lainnya pilih \"food\", \"place\", \"history\", atau \"object\".\n\
-        6. \"importance\" (1-10): berikan >= 8 HANYA untuk momen sangat penting/spesifik; beri <= 5 untuk benda umum/kata biasa agar tersaring.\n\
-        7. Sertakan \"contextSentence\" (ringkasan kalimat Whisper tersebut).\n\n\
+        5. \"category\": \"map\" untuk negara/kota/wilayah/peradaban geografis; lainnya pilih \"food\", \"place\", \"history\", atau \"object\".\n\
+        6. \"importance\" (1-10): berikan 7-10 untuk semua entitas konkret yang spesifik dan layak divisualkan; beri <= 4 untuk kata biasa/abstrak agar tersaring.\n\
+        7. Sertakan \"contextSentence\" (kalimat Whisper persis tempat kata tersebut berada).\n\n\
         Format output HARUS JSON valid:\n\
-        {{\"topic\":\"topik utama video 3-8 kata\",\"items\":[{{\"cueIndex\":18,\"keyword\":\"Telur Bebek\",\"contextSentence\":\"Makanan ini dibuat dari telur bebek yang dierami\",\"searchQuery\":\"balut duck egg\",\"fallbackQuery\":\"balut egg\",\"category\":\"food\",\"sfx\":\"pop\",\"importance\":9}}]}}\n\
-        Nilai sfx: \"pop\", \"ding\", \"whoosh\", \"swing\".{rules_hint}{style_hint}{scene_block}\n\n\
-        Transkrip Whisper Lengkap (dengan anchor [cueIndex]):\n{transcript_block}"
+        {{\"topic\":\"topik utama video 3-8 kata\",\"items\":[{{\"cueIndex\":18,\"keyword\":\"pohon ek\",\"contextSentence\":\"terutama di sekitar akar pohon ek dan hazelnut\",\"searchQuery\":\"oak tree nature\",\"fallbackQuery\":\"oak tree\",\"category\":\"object\",\"sfx\":\"pop\",\"importance\":8}}]}}\n\
+        Nilai sfx: \"pop\", \"ding\", \"whoosh\", \"swing\".{rules_hint}{suggested_hint}{style_hint}{scene_block}\n\n\
+        Transkrip Whisper Lengkap (dengan anchor [cueIndex@detik]):\n{transcript_block}"
     );
 
     let mut parsed_opt: Option<Value> = None;
@@ -1020,7 +1206,7 @@ async fn extract_keywords_with_ollama(
         }
     } else {
         let is_thinking = is_thinking_model_name(model_name);
-        let ctx_size = if cues.len() > 75 { 4608 } else { UNIFIED_OLLAMA_NUM_CTX };
+        let ctx_size = UNIFIED_OLLAMA_NUM_CTX;
 
         for use_json_format in [true, false] {
             if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
@@ -1174,7 +1360,7 @@ async fn extract_keywords_with_ollama(
                     search_query = keyword.clone();
                 }
             }
-        } else if let Some(country_en) = map_country_to_english(&keyword) {
+        } else if let Some(country_en) = find_country_alias_in_keyword(&keyword) {
             category = "map".to_string();
             if !search_query.to_lowercase().contains("map") {
                 search_query = format!("{country_en} map location");
@@ -1194,12 +1380,23 @@ async fn extract_keywords_with_ollama(
             .and_then(|v| v.as_f64())
             .unwrap_or(2.2)
             .clamp(1.1, 3.4);
-        let importance = item
+        let is_user_suggested = clean_suggested.iter().any(|sw| {
+            let sw_f = fold_latin_accents(sw).to_lowercase();
+            let kw_f = fold_latin_accents(&keyword).to_lowercase();
+            if sw_f == kw_f {
+                return true;
+            }
+            let st = concept_tokens(sw);
+            let kt = concept_tokens(&keyword);
+            !st.is_empty() && !kt.is_empty() && (st == kt || st.is_subset(&kt) || kt.is_subset(&st))
+        });
+        let raw_imp = item
             .get("importance")
             .and_then(|v| v.as_f64())
             .unwrap_or(6.5)
             .clamp(1.0, 10.0);
-        if importance < 7.2 {
+        let importance = if is_user_suggested { raw_imp.max(9.8) } else { raw_imp };
+        if !is_user_suggested && importance < 5.8 {
             continue;
         }
 
@@ -1213,6 +1410,7 @@ async fn extract_keywords_with_ollama(
             sfx_type,
             duration,
             importance,
+            is_user_suggested,
         });
     }
 
@@ -1227,7 +1425,10 @@ fn resolve_precise_word_timing(
     cues: &[SubtitleCue],
     plan: &KeywordPlanItem,
     min_allowed_start: f64,
-) -> (f64, f64) {
+) -> Option<(f64, f64)> {
+    if cues.is_empty() {
+        return None;
+    }
     let cue_idx = plan.cue_index.min(cues.len().saturating_sub(1));
     let kw_tokens: Vec<String> = plan
         .keyword
@@ -1235,6 +1436,9 @@ fn resolve_precise_word_timing(
         .map(clean_token)
         .filter(|t| !t.is_empty())
         .collect();
+    if kw_tokens.is_empty() {
+        return None;
+    }
 
     let tokens_match = |wt: &str, kt: &str| -> bool {
         wt == kt
@@ -1242,114 +1446,126 @@ fn resolve_precise_word_timing(
             || (wt.len() >= 4 && kt.contains(wt))
     };
 
-    if !kw_tokens.is_empty() {
-        let local_lo = cue_idx.saturating_sub(1);
-        let local_hi = (cue_idx + 1).min(cues.len().saturating_sub(1));
-        let mut local_words: Vec<(f64, f64, String)> = Vec::new();
-        for ci in local_lo..=local_hi {
-            for w in &cues[ci].words {
-                let wt = clean_token(&w.word);
-                if !wt.is_empty() {
-                    local_words.push((w.start, w.end, wt));
-                }
-            }
-        }
-        if kw_tokens.len() >= 2 && local_words.len() >= kw_tokens.len() {
-            for wi in 0..=local_words.len() - kw_tokens.len() {
-                let mut all_match = true;
-                for ti in 0..kw_tokens.len() {
-                    if !tokens_match(&local_words[wi + ti].2, &kw_tokens[ti]) {
-                        all_match = false;
-                        break;
-                    }
-                }
-                if all_match {
-                    let s = local_words[wi].0.max(min_allowed_start);
-                    let spoken_e = local_words[wi + kw_tokens.len() - 1].1.max(s + 0.35);
-                    return (s, spoken_e);
-                }
-            }
-        }
-        let target_cue = &cues[cue_idx];
-        let primary_tok = kw_tokens
-            .iter()
-            .max_by_key(|t| t.len())
-            .cloned()
-            .unwrap_or_else(|| kw_tokens[0].clone());
-        for w in &target_cue.words {
-            let wt = clean_token(&w.word);
-            if tokens_match(&wt, &primary_tok) {
-                let s = w.start.max(min_allowed_start);
-                let spoken_e = w.end.max(s + 0.35);
-                return (s, spoken_e);
-            }
-        }
-        for ci in local_lo..=local_hi {
-            if ci == cue_idx {
-                continue;
-            }
-            for w in &cues[ci].words {
-                let wt = clean_token(&w.word);
-                if tokens_match(&wt, &primary_tok) {
-                    let s = w.start.max(min_allowed_start);
-                    let spoken_e = w.end.max(s + 0.35);
-                    return (s, spoken_e);
-                }
-            }
-        }
+    let ctx_tokens = concept_tokens(&plan.context_sentence);
+    let min_gate = (min_allowed_start - 0.15).max(0.0);
 
-        let search_floor = (cues[cue_idx].timeline_start - 1.2).max(min_allowed_start);
-        let search_ceil = (cues[cue_idx].timeline_end + 3.5).max(search_floor + 4.0);
-        let mut flat_words: Vec<(f64, f64, String)> = Vec::new();
-        for cue in cues {
+    let mut flat_words: Vec<(usize, f64, f64, String)> = Vec::new();
+    for (ci, cue) in cues.iter().enumerate() {
+        if !cue.words.is_empty() {
             for w in &cue.words {
                 let wt = clean_token(&w.word);
                 if !wt.is_empty() {
-                    flat_words.push((w.start, w.end, wt));
+                    flat_words.push((ci, w.start, w.end, wt));
+                }
+            }
+        } else {
+            let raw_toks: Vec<&str> = cue.text.split_whitespace().collect();
+            let count = raw_toks.len().max(1) as f64;
+            let span = (cue.timeline_end - cue.timeline_start).max(0.2);
+            for (wi, raw_w) in raw_toks.into_iter().enumerate() {
+                let wt = clean_token(raw_w);
+                if !wt.is_empty() {
+                    let s = cue.timeline_start + span * (wi as f64 / count);
+                    let e = cue.timeline_start + span * ((wi + 1) as f64 / count);
+                    flat_words.push((ci, s, e, wt));
                 }
             }
         }
+    }
+    if flat_words.is_empty() {
+        return None;
+    }
 
-        if kw_tokens.len() >= 2 && flat_words.len() >= kw_tokens.len() {
-            for wi in 0..=flat_words.len() - kw_tokens.len() {
-                if flat_words[wi].0 < search_floor || flat_words[wi].0 > search_ceil {
-                    continue;
+    let ctx_overlap_for_cue = |ci: usize| -> usize {
+        if ctx_tokens.is_empty() {
+            return 0;
+        }
+        let lo = ci.saturating_sub(2);
+        let hi = (ci + 2).min(cues.len().saturating_sub(1));
+        let mut window_text = String::new();
+        for idx in lo..=hi {
+            if !window_text.is_empty() {
+                window_text.push(' ');
+            }
+            window_text.push_str(&cues[idx].text);
+        }
+        concept_tokens(&window_text).intersection(&ctx_tokens).count()
+    };
+
+    let mut phrase_hits: Vec<(usize, f64, f64, usize, usize)> = Vec::new();
+    if flat_words.len() >= kw_tokens.len() {
+        for wi in 0..=flat_words.len() - kw_tokens.len() {
+            if flat_words[wi].1 < min_gate {
+                continue;
+            }
+            let mut all_match = true;
+            for ti in 0..kw_tokens.len() {
+                if !tokens_match(&flat_words[wi + ti].3, &kw_tokens[ti]) {
+                    all_match = false;
+                    break;
                 }
-                let mut all_match = true;
-                for ti in 0..kw_tokens.len() {
-                    if !tokens_match(&flat_words[wi + ti].2, &kw_tokens[ti]) {
-                        all_match = false;
-                        break;
-                    }
-                }
-                if all_match {
-                    let s = flat_words[wi].0.max(min_allowed_start);
-                    let spoken_e = flat_words[wi + kw_tokens.len() - 1].1.max(s + 0.35);
-                    return (s, spoken_e);
+                if ti > 0 && flat_words[wi + ti].1 - flat_words[wi + ti - 1].2 > 2.2 {
+                    all_match = false;
+                    break;
                 }
             }
-        }
-
-        if target_cue.words.is_empty() {
-            let cue_lower = target_cue.text.to_lowercase();
-            let kw_low = plan.keyword.to_lowercase();
-            if let Some(byte_pos) = cue_lower.find(&kw_low) {
-                let total_chars = cue_lower.chars().count().max(1) as f64;
-                let start_chars = cue_lower[..byte_pos].chars().count() as f64;
-                let kw_chars = kw_low.chars().count() as f64;
-                let dur = (target_cue.timeline_end - target_cue.timeline_start).max(0.2);
-                let est_s = (target_cue.timeline_start + dur * (start_chars / total_chars))
-                    .max(min_allowed_start);
-                let est_e = (est_s + dur * (kw_chars / total_chars)).clamp(est_s + 0.35, target_cue.timeline_end);
-                return (est_s, est_e);
+            if all_match {
+                let match_ci = flat_words[wi].0;
+                let overlap = ctx_overlap_for_cue(match_ci);
+                let dist = match_ci.abs_diff(cue_idx);
+                let s = flat_words[wi].1;
+                let e = flat_words[wi + kw_tokens.len() - 1].2;
+                phrase_hits.push((match_ci, s, e, overlap, dist));
             }
         }
     }
 
-    let fallback_cue = &cues[cue_idx];
-    let s = fallback_cue.timeline_start.max(min_allowed_start);
-    let e = fallback_cue.timeline_end.clamp(s + 0.45, s + plan.duration);
-    (s, e)
+    if !phrase_hits.is_empty() {
+        phrase_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.4.cmp(&b.4)));
+        let best = phrase_hits[0];
+        let s = best.1.max(min_allowed_start);
+        let e = best.2.max(s + 0.35);
+        return Some((s, e));
+    }
+
+    let sig_tokens: Vec<&String> = kw_tokens
+        .iter()
+        .filter(|t| t.chars().count() >= 4 && !is_stopword(t) && !is_generic_everyday_word(t))
+        .collect();
+    if let Some(primary_tok) = sig_tokens.iter().copied().max_by_key(|t| t.len()) {
+        let mut single_hits: Vec<(usize, f64, f64, usize, usize)> = Vec::new();
+        for wi in 0..flat_words.len() {
+            if flat_words[wi].1 < min_gate {
+                continue;
+            }
+            if tokens_match(&flat_words[wi].3, primary_tok) {
+                let match_ci = flat_words[wi].0;
+                let overlap = ctx_overlap_for_cue(match_ci);
+                let dist = match_ci.abs_diff(cue_idx);
+                if overlap > 0 || dist <= 2 || kw_tokens.len() == 1 {
+                    let s = flat_words[wi].1;
+                    let mut e = flat_words[wi].2;
+                    for look in (wi + 1)..flat_words.len().min(wi + kw_tokens.len() + 1) {
+                        if flat_words[look].1 - e <= 0.8
+                            && kw_tokens.iter().any(|kt| tokens_match(&flat_words[look].3, kt))
+                        {
+                            e = flat_words[look].2;
+                        }
+                    }
+                    single_hits.push((match_ci, s, e, overlap, dist));
+                }
+            }
+        }
+        if !single_hits.is_empty() {
+            single_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.4.cmp(&b.4)));
+            let best = single_hits[0];
+            let s = best.1.max(min_allowed_start);
+            let e = best.2.max(s + 0.35);
+            return Some((s, e));
+        }
+    }
+
+    None
 }
 
 fn is_low_quality_host_or_url(url: &str) -> bool {
@@ -1451,8 +1667,8 @@ fn score_image_hit(
         return -300;
     }
 
-    let title_lower = title.to_lowercase();
-    let url_lower = url.to_lowercase();
+    let title_lower = fold_latin_accents(title).to_lowercase();
+    let url_lower = fold_latin_accents(url).to_lowercase();
     let combined_meta = format!("{title_lower} {url_lower}");
 
     if category == "map"
@@ -1526,6 +1742,10 @@ fn score_image_hit(
                 || combined_meta.contains("location")
                 || combined_meta.contains("orthographic")
                 || combined_meta.contains("peta")
+                || combined_meta.contains("carte")
+                || combined_meta.contains("locator")
+                || combined_meta.contains("region")
+                || combined_meta.contains("empire")
             {
                 score += 90;
             } else {
@@ -2920,6 +3140,7 @@ pub async fn generate_visual_sfx_overlays(
     let mut model_used_label = "Smart Keyword Analyzer".to_string();
     let mut topic_summary = request.director_rules.as_deref().unwrap_or("").trim().to_string();
     let mut ai_judged = false;
+    let suggested_list = request.suggested_words.clone().unwrap_or_default();
     let plans = if let Some(ref model_name) = chosen_model {
         if !use_openai {
             prepare_gpu_vram_for_model(model_name).await;
@@ -2936,6 +3157,7 @@ pub async fn generate_visual_sfx_overlays(
             &request.cues,
             model_name,
             request.director_rules.as_deref().unwrap_or(""),
+            &suggested_list,
             request.video_clips.as_deref().unwrap_or(&[]),
             &style_preset,
             min_start_sec,
@@ -2987,11 +3209,12 @@ pub async fn generate_visual_sfx_overlays(
         return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
     }
 
-    let plans = if !ai_judged && plans.is_empty() {
+    let mut plans = if !ai_judged && plans.is_empty() {
         fallback_extract_keywords(&request.cues, min_start_sec)
     } else {
         plans
     };
+    merge_suggested_keyword_plans(&request.cues, &suggested_list, &mut plans, min_start_sec);
 
     let mut raw_matched: Vec<MatchedVisualPlan> = Vec::new();
     for plan in &plans {
@@ -2999,7 +3222,9 @@ pub async fn generate_visual_sfx_overlays(
         if kw_norm.is_empty() {
             continue;
         }
-        let (start, spoken_end) = resolve_precise_word_timing(&request.cues, plan, min_start_sec);
+        let Some((start, spoken_end)) = resolve_precise_word_timing(&request.cues, plan, min_start_sec) else {
+            continue;
+        };
         if start < min_start_sec || start >= max_tl_end - 0.45 {
             continue;
         }
@@ -3013,6 +3238,7 @@ pub async fn generate_visual_sfx_overlays(
             timeline_start: start,
             spoken_end: spoken_end.min(max_tl_end),
             importance: plan.importance,
+            is_user_suggested: plan.is_user_suggested,
         });
     }
 
@@ -3039,16 +3265,9 @@ pub async fn generate_visual_sfx_overlays(
                 if toks == *prev_toks {
                     return true;
                 }
-                let stem_overlap = toks.iter().any(|t1| {
-                    prev_toks.iter().any(|t2| {
-                        t1 == t2
-                            || (t1.len() >= 4 && t2.contains(t1.as_str()))
-                            || (t2.len() >= 4 && t1.contains(t2.as_str()))
-                    })
-                });
                 let inter = toks.intersection(prev_toks).count();
                 let min_len = toks.len().min(prev_toks.len());
-                stem_overlap || (prev_cat == &item.category && inter > 0 && inter == min_len)
+                min_len > 0 && inter == min_len && (prev_cat == &item.category || min_len >= 2)
             })
         } else {
             false
@@ -3058,13 +3277,16 @@ pub async fn generate_visual_sfx_overlays(
         }
 
         if let Some(prev) = matched.last() {
-            let min_spacing = if item.importance >= 9.0 && prev.importance >= 9.0 {
-                3.5
-            } else {
-                4.8
-            };
+            let min_spacing = 0.75;
             if (item.timeline_start - prev.timeline_start).abs() < min_spacing {
-                if item.importance > prev.importance + 1.2 && prev.timeline_start > min_start_sec + 2.0 {
+                let can_replace = if item.is_user_suggested && !prev.is_user_suggested {
+                    true
+                } else if !item.is_user_suggested && prev.is_user_suggested {
+                    false
+                } else {
+                    item.importance > prev.importance + 1.2 && prev.timeline_start > min_start_sec + 2.0
+                };
+                if can_replace {
                     matched.pop();
                     seen_concepts.pop();
                 } else {
@@ -3078,11 +3300,13 @@ pub async fn generate_visual_sfx_overlays(
     }
 
     let active_span = (max_tl_end - min_start_sec).max(4.0);
-    let max_items = ((active_span / 4.0).round() as usize).clamp(4, 14);
+    let user_sug_count = matched.iter().filter(|m| m.is_user_suggested).count();
+    let max_items = (((active_span / 4.0).round() as usize).clamp(4, 14)).max(user_sug_count);
     if matched.len() > max_items {
         matched.sort_by(|a, b| {
-            b.importance
-                .total_cmp(&a.importance)
+            b.is_user_suggested
+                .cmp(&a.is_user_suggested)
+                .then_with(|| b.importance.total_cmp(&a.importance))
                 .then_with(|| a.timeline_start.total_cmp(&b.timeline_start))
         });
         matched.truncate(max_items);
@@ -3379,7 +3603,12 @@ pub async fn generate_visual_sfx_overlays(
                 }
             }
 
-            if eval_ok && (!final_best_rel || final_best_score < 5.8) {
+            let min_accept = if plan.is_user_suggested {
+                final_best_score < 2.2
+            } else {
+                (!final_best_rel && final_best_score < 4.5) || final_best_score < 3.6
+            };
+            if eval_ok && min_accept {
                 continue;
             }
         } else if let Some(ref text_m) = chosen_model {
@@ -3449,7 +3678,7 @@ pub async fn generate_visual_sfx_overlays(
                 }
             }
 
-            if eval_ok && (!final_best_rel || final_best_score < 4.5) {
+            if eval_ok && !plan.is_user_suggested && (!final_best_rel || final_best_score < 4.5) {
                 continue;
             }
         }

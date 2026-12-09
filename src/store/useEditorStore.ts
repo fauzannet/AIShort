@@ -164,6 +164,7 @@ interface EditorState {
   masterAudio: MasterAudioAsset | null;
   bgmLibrary: MasterAudioAsset[];
   directorRules: string;
+  suggestedVisualWords: string[];
   storylineSummary: string;
 
   timelineClips: TimelineClip[];
@@ -270,6 +271,9 @@ interface EditorState {
   setAiImageGenFallback: (enabled: boolean) => void;
   fetchOpenAiModels: (silent?: boolean) => Promise<void>;
   setDirectorRules: (rules: string) => void;
+  addSuggestedVisualWords: (rawInput: string) => void;
+  removeSuggestedVisualWord: (word: string) => void;
+  clearSuggestedVisualWords: () => void;
   setScaleMode: (mode: ScaleMode) => void;
   setAspectRatio: (ratio: AspectRatioMode) => void;
   setExportFps: (fps: 30 | 60) => void;
@@ -942,6 +946,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   bgmLibrary: [],
   directorRules:
     "Fokus pada adegan memasak yang menggugah selera, jadikan hasil akhir makanan atau momen paling dramatis sebagai Hook 3 detik pertama, lanjutkan dengan proses persiapan hingga penyajian secara dinamis.",
+  suggestedVisualWords: [],
   storylineSummary: "",
 
   timelineClips: [],
@@ -1293,6 +1298,33 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
   },
   setDirectorRules: (rules) => set({ directorRules: rules }),
+  addSuggestedVisualWords: (rawInput) =>
+    set((state) => {
+      const parts = rawInput
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (parts.length === 0) return state;
+      const existingLower = new Set(
+        state.suggestedVisualWords.map((w) => w.toLowerCase())
+      );
+      const merged = [...state.suggestedVisualWords];
+      for (const p of parts) {
+        const key = p.toLowerCase();
+        if (!existingLower.has(key)) {
+          existingLower.add(key);
+          merged.push(p);
+        }
+      }
+      return { suggestedVisualWords: merged };
+    }),
+  removeSuggestedVisualWord: (word) =>
+    set((state) => ({
+      suggestedVisualWords: state.suggestedVisualWords.filter(
+        (w) => w.toLowerCase() !== word.toLowerCase()
+      ),
+    })),
+  clearSuggestedVisualWords: () => set({ suggestedVisualWords: [] }),
   setScaleMode: (mode) => set({ scaleMode: mode }),
   setAspectRatio: (ratio) => set({ aspectRatio: ratio }),
   setExportFps: (fps) => set({ exportFps: fps }),
@@ -3011,7 +3043,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }));
 
     const aiConfig = buildActiveAiConfig(get());
-    const { directorRules, selectedDirectorModel } = get();
+    const { directorRules, selectedDirectorModel, suggestedVisualWords } = get();
     try {
       const res = await generateAutoSubtitles({
         audioPath: masterAudio?.path ?? audioClips[0]?.path ?? "",
@@ -3022,6 +3054,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         language: subtitleLanguage,
         directorRules: directorRules || undefined,
         directorModel: selectedDirectorModel || undefined,
+        suggestedWords: suggestedVisualWords.length > 0 ? suggestedVisualWords : undefined,
         aiConfig,
         computeDevice: subtitleDevice,
       });
@@ -3251,6 +3284,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedDirectorModel,
       selectedVisionModel,
       directorRules,
+      suggestedVisualWords,
       masterAudio,
       audioClips,
       timelineClips,
@@ -3290,6 +3324,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           directorModel: selectedDirectorModel || undefined,
           visionModel: selectedVisionModel || undefined,
           directorRules: directorRules || undefined,
+          suggestedWords: suggestedVisualWords.length > 0 ? suggestedVisualWords : undefined,
           maxDuration,
           videoClips: timelineClips.map((c) => ({
             timelineStart: c.timelineStart,
@@ -4820,6 +4855,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       sfxTrackVolume: state.sfxTrackVolume,
       sfxTrackMuted: state.sfxTrackMuted,
       directorRules: state.directorRules,
+      suggestedVisualWords: state.suggestedVisualWords,
       storylineSummary: state.storylineSummary,
       timelineClips: state.timelineClips,
       visualCues: state.visualCues,
@@ -4879,6 +4915,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         sfxTrackVolume: parsed.sfxTrackVolume ?? 0.80,
         sfxTrackMuted: parsed.sfxTrackMuted ?? false,
         directorRules: parsed.directorRules ?? get().directorRules,
+        suggestedVisualWords: parsed.suggestedVisualWords ?? [],
         storylineSummary: parsed.storylineSummary ?? "",
         timelineClips: parsed.timelineClips ?? [],
         visualCues: parsed.visualCues ?? [],
@@ -4983,6 +5020,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       sfxTrackVolume: state.sfxTrackVolume,
       sfxTrackMuted: state.sfxTrackMuted,
       directorRules: state.directorRules,
+      suggestedVisualWords: state.suggestedVisualWords,
       storylineSummary: state.storylineSummary,
       timelineClips: state.timelineClips,
       visualCues: state.visualCues,
@@ -5027,6 +5065,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         sfxTrackVolume: parsed.sfxTrackVolume ?? 0.80,
         sfxTrackMuted: parsed.sfxTrackMuted ?? false,
         directorRules: parsed.directorRules ?? state.directorRules,
+        suggestedVisualWords: parsed.suggestedVisualWords ?? state.suggestedVisualWords,
         storylineSummary: parsed.storylineSummary ?? "",
         timelineClips: parsed.timelineClips ?? [],
         visualCues: parsed.visualCues ?? [],

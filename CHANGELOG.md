@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.3] - 2026-12-09
+### Pembaruan Utama
+- **Presisi Timestamp VO & Normalisasi Aksen Auto Gambar**: Memperketat `resolve_precise_word_timing` agar tidak lagi menempelkan kata kunci ke cue yang keliru (menambah kecocokan `contextSentence` di seluruh transkrip, anchor `[idx@detik]`, serta membuang item jika kata tidak ada di VO), menambahkan pelipatan aksen Latin (`Périgord` ↔ `Perigord`), dan menurunkan batas jarak antar gambar (`0.75s`) supaya entitas berdekatan seperti `pohon ek` → `hazelnut` dan `Yunani` → `Romawi` tampil lengkap sesuai ucapan.
+- **Form Suggest Word di Menu Gambar (Terhubung ke Auto Caption & Auto Gambar)**: Menambahkan input & chip **Suggest Word** di tab **Gambar** lengkap dengan deteksi posisi detik terhadap caption saat ini dan saran cepat 1-klik dari VO; daftar kata ini ikut dikirim ke `initial_prompt` Whisper & `AI Proofread` untuk menjaga ejaan Auto Caption sekaligus diprioritaskan muncul tepat waktu saat **Auto Gambar & SFX**.
+- **Pencarian & Verifikasi Gambar Lebih Akurat**: Menyamakan `num_ctx = 3072` di **Evaluasi Transkrip** agar model Vision tidak reload ulang, menurunkan ambang kelolosan ekstraksi entitas (`5.8`) dan Vision Grid untuk kata wajib user, serta memperluas pengenalan kata peta/wilayah (`Romawi`, `Périgord`, `carte`, `region`, `empire`).
+
 ## [v1.3.2] - 2026-12-08
 ### Pembaruan Utama
 - **Optimasi Thinking AI (Vision Cepat + Director Tetap Cerdas)**: Menambahkan `"think": false` pada analisis frame Vision (`qwen3`/`deepseek-r1`) dan `AI Proofread` agar output JSON tidak terpotong atau memicu retry, sambil tetap mempertahankan mode *thinking* penuh pada **AI Director** (`generate_storyline_json`) dengan alias ID pendek (`"0"`, `"1"`, dst.) serta batas `num_predict` proporsional.

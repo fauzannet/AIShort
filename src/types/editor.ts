@@ -432,6 +432,7 @@ export interface SavedProjectPayload {
   sfxTrackVolume?: number;
   sfxTrackMuted?: boolean;
   directorRules: string;
+  suggestedVisualWords?: string[];
   storylineSummary: string;
   timelineClips: TimelineClip[];
   visualCues?: VisualOverlayCue[];

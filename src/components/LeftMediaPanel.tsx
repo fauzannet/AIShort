@@ -20,6 +20,7 @@ import {
   Trash2,
   Type,
   Wand2,
+  X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "../store/useEditorStore";
@@ -55,6 +56,80 @@ const PRESET_RULES = [
 function getExt(filePath: string): string {
   const parts = filePath.split(".");
   return parts.length > 1 ? parts[parts.length - 1].toLowerCase() : "";
+}
+
+function foldAccentsLower(raw: string): string {
+  return raw
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+const QUICK_CAP_STOPWORDS = new Set([
+  "yang", "dan", "atau", "dari", "untuk", "pada", "dengan", "dalam", "akan",
+  "ini", "itu", "juga", "justru", "karena", "adalah", "oleh", "sudah", "belum",
+  "tidak", "bukan", "sangat", "lebih", "bisa", "dapat", "sebagai", "seperti",
+  "ketika", "saat", "jika", "maka", "tapi", "namun", "serta", "sejak", "zaman",
+  "menariknya", "sejarahnya", "termasuk", "terutama", "kemudian", "hingga",
+  "kini", "black", "truffle", "selain", "bahkan", "welcome", "series",
+]);
+
+function findWordMatchInCues(
+  word: string,
+  cues: { text: string; timelineStart: number; timelineEnd: number; words?: { word: string; start: number; end: number }[] }[],
+  minStartSec: number
+): { status: "matched" | "intro" | "pending"; time?: number } {
+  const tokens = foldAccentsLower(word)
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0 || cues.length === 0) {
+    return { status: "pending" };
+  }
+  const flat: { tok: string; start: number }[] = [];
+  for (const cue of cues) {
+    if (cue.words && cue.words.length > 0) {
+      for (const w of cue.words) {
+        const t = foldAccentsLower(w.word).replace(/[^a-z0-9-]/g, "");
+        if (t) flat.push({ tok: t, start: w.start });
+      }
+    } else {
+      const parts = cue.text.split(/\s+/).filter(Boolean);
+      const span = Math.max(0.2, cue.timelineEnd - cue.timelineStart);
+      parts.forEach((p, idx) => {
+        const t = foldAccentsLower(p).replace(/[^a-z0-9-]/g, "");
+        if (t) {
+          flat.push({
+            tok: t,
+            start: cue.timelineStart + (span * idx) / Math.max(1, parts.length),
+          });
+        }
+      });
+    }
+  }
+  let introTime: number | undefined;
+  for (let i = 0; i <= flat.length - tokens.length; i += 1) {
+    let ok = true;
+    for (let j = 0; j < tokens.length; j += 1) {
+      const wt = flat[i + j].tok;
+      const kt = tokens[j];
+      if (wt !== kt && !(kt.length >= 4 && wt.includes(kt)) && !(wt.length >= 4 && kt.includes(wt))) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      const st = flat[i].start;
+      if (st >= minStartSec - 0.15) {
+        return { status: "matched", time: Math.max(minStartSec, st) };
+      }
+      if (introTime === undefined) introTime = st;
+    }
+  }
+  if (introTime !== undefined) {
+    return { status: "intro", time: introTime };
+  }
+  return { status: "pending" };
 }
 
 interface ContextMenuState {
@@ -123,6 +198,10 @@ export const LeftMediaPanel: React.FC = () => {
     runAutoGenerateVisualSfx,
     clearVisualCues,
     setSelectedVisualId,
+    suggestedVisualWords,
+    addSuggestedVisualWords,
+    removeSuggestedVisualWord,
+    clearSuggestedVisualWords,
     timelineClips,
     runRemoveSilenceOnClip,
     isRemovingSilence,
@@ -185,6 +264,10 @@ export const LeftMediaPanel: React.FC = () => {
       runAutoGenerateVisualSfx: s.runAutoGenerateVisualSfx,
       clearVisualCues: s.clearVisualCues,
       setSelectedVisualId: s.setSelectedVisualId,
+      suggestedVisualWords: s.suggestedVisualWords,
+      addSuggestedVisualWords: s.addSuggestedVisualWords,
+      removeSuggestedVisualWord: s.removeSuggestedVisualWord,
+      clearSuggestedVisualWords: s.clearSuggestedVisualWords,
       timelineClips: s.timelineClips,
       runRemoveSilenceOnClip: s.runRemoveSilenceOnClip,
       isRemovingSilence: s.isRemovingSilence,
@@ -195,6 +278,55 @@ export const LeftMediaPanel: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState("");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [suggestInput, setSuggestInput] = useState("");
+
+  const minVisualIntroSec = useMemo(() => {
+    const lastEnd = subtitleCues.length > 0 ? subtitleCues[subtitleCues.length - 1].timelineEnd : 0;
+    return lastEnd >= 12 ? 10 : 0;
+  }, [subtitleCues]);
+
+  const captionQuickSuggestions = useMemo(() => {
+    if (subtitleCues.length === 0) return [];
+    const existingSet = new Set(suggestedVisualWords.map((w) => foldAccentsLower(w.trim())));
+    const found: string[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (raw: string) => {
+      const cleaned = raw.trim().replace(/^[,.;:!?()"']+|[,.;:!?()"']+$/g, "");
+      const folded = foldAccentsLower(cleaned);
+      if (!cleaned || folded.length < 3 || QUICK_CAP_STOPWORDS.has(folded)) return;
+      if (existingSet.has(folded) || seen.has(folded)) return;
+      seen.add(folded);
+      found.push(cleaned);
+    };
+    const flatTokens: { raw: string; start: number; cueStart: boolean }[] = [];
+    for (const cue of subtitleCues) {
+      const parts = cue.text.trim().split(/\s+/).filter(Boolean);
+      parts.forEach((p, idx) => {
+        flatTokens.push({ raw: p, start: cue.timelineStart, cueStart: idx === 0 });
+      });
+    }
+    for (let i = 0; i < flatTokens.length; i += 1) {
+      if (flatTokens[i].start < minVisualIntroSec) continue;
+      const curClean = flatTokens[i].raw.replace(/^[,.;:!?()"']+|[,.;:!?()"']+$/g, "");
+      const curFold = foldAccentsLower(curClean);
+      if (i + 1 < flatTokens.length) {
+        const nextClean = flatTokens[i + 1].raw.replace(/^[,.;:!?()"']+|[,.;:!?()"']+$/g, "");
+        if (
+          (curFold === "pohon" || curFold === "wilayah" || curFold === "kota" || curFold === "black") &&
+          nextClean.length >= 2
+        ) {
+          pushCandidate(`${curClean} ${nextClean}`);
+          i += 1;
+          continue;
+        }
+      }
+      if (/^[A-ZÀ-Ý]/.test(curClean) && curClean.length >= 4 && !flatTokens[i].cueStart) {
+        pushCandidate(curClean);
+      }
+      if (found.length >= 6) break;
+    }
+    return found.slice(0, 6);
+  }, [subtitleCues, suggestedVisualWords, minVisualIntroSec]);
 
   useEffect(() => {
     const closeMenu = () => setContextMenu(null);
@@ -1189,6 +1321,119 @@ export const LeftMediaPanel: React.FC = () => {
                   </button>
                 )}
               </div>
+            </div>
+
+            <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-zinc-200">
+                  Suggest Word (Caption &amp; Gambar)
+                </span>
+                {suggestedVisualWords.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={clearSuggestedVisualWords}
+                    className="text-[10px] text-zinc-400 hover:text-rose-400 transition"
+                  >
+                    Bersihkan ({suggestedVisualWords.length})
+                  </button>
+                )}
+              </div>
+              <p className="text-[10px] text-zinc-400 leading-relaxed">
+                Ikut menjaga ejaan di Auto Caption (Whisper) dan memprioritaskan kata ini muncul di timestamp VO saat Auto Gambar.
+              </p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!suggestInput.trim()) return;
+                  addSuggestedVisualWords(suggestInput);
+                  setSuggestInput("");
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={suggestInput}
+                  onChange={(e) => setSuggestInput(e.target.value)}
+                  placeholder="pohon ek, hazelnut, Yunani, Romawi, Périgord"
+                  className="min-w-0 flex-1 rounded border border-[#2f2f37] bg-[#1b1b20] px-2 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-[#5a9ca8] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!suggestInput.trim()}
+                  className="inline-flex items-center gap-1 rounded border border-[#3a6870] bg-[#1d2e32] px-2 py-1 text-[11px] font-medium text-[#8dbec7] hover:bg-[#253c42] disabled:opacity-40 transition"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Tambah</span>
+                </button>
+              </form>
+
+              {suggestedVisualWords.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {suggestedVisualWords.map((word) => {
+                    const match = findWordMatchInCues(word, subtitleCues, minVisualIntroSec);
+                    const badgeCls =
+                      match.status === "matched"
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                        : match.status === "intro"
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                          : "border-[#2f2f37] bg-[#1b1b20] text-zinc-200";
+                    return (
+                      <div
+                        key={word}
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${badgeCls}`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (match.time !== undefined) {
+                              setCurrentTime(match.time);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-left"
+                        >
+                          <span className="font-medium">{word}</span>
+                          {match.status === "matched" && match.time !== undefined && (
+                            <span className="font-mono text-[9px] text-emerald-400">
+                              {match.time.toFixed(1)}s
+                            </span>
+                          )}
+                          {match.status === "intro" && (
+                            <span className="text-[9px] text-amber-400">&lt;10s</span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeSuggestedVisualWord(word)}
+                          className="text-zinc-400 hover:text-rose-400 transition"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {captionQuickSuggestions.length > 0 && (
+                <div className="space-y-1 pt-1 border-t border-[#24242a]">
+                  <div className="text-[10px] text-zinc-400">
+                    Saran cepat dari Caption VO:
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {captionQuickSuggestions.map((cand) => (
+                      <button
+                        key={cand}
+                        type="button"
+                        onClick={() => addSuggestedVisualWords(cand)}
+                        className="inline-flex items-center gap-0.5 rounded border border-[#2c2c34] bg-[#19191d] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:border-[#5a9ca8] hover:text-[#8dbec7] transition"
+                      >
+                        <Plus className="h-2.5 w-2.5" />
+                        <span>{cand}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {visualCues.length > 0 && (

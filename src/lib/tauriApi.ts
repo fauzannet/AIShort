@@ -203,6 +203,7 @@ export async function generateAutoSubtitles(payload: {
   language: string;
   directorRules?: string;
   directorModel?: string;
+  suggestedWords?: string[];
   aiConfig?: OpenAiProviderConfig;
   computeDevice?: WhisperComputeDevice;
 }): Promise<GenerateSubtitlesResponse> {
@@ -240,6 +241,7 @@ export async function generateVisualSfxOverlays(payload: {
   directorModel?: string;
   visionModel?: string;
   directorRules?: string;
+  suggestedWords?: string[];
   maxDuration?: number;
   videoClips?: Array<{
     timelineStart: number;

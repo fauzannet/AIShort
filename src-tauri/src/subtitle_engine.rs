@@ -74,6 +74,8 @@ pub struct GenerateSubtitlesRequest {
     #[serde(default)]
     pub director_model: Option<String>,
     #[serde(default)]
+    pub suggested_words: Option<Vec<String>>,
+    #[serde(default)]
     pub ai_config: Option<OpenAiProviderConfig>,
     #[serde(default)]
     pub compute_device: Option<String>,
@@ -1325,7 +1327,11 @@ fn redistribute_proofread_words(
     out
 }
 
-fn build_whisper_initial_prompt(language: &str, director_rules: Option<&str>) -> String {
+fn build_whisper_initial_prompt(
+    language: &str,
+    director_rules: Option<&str>,
+    suggested_words: Option<&[String]>,
+) -> String {
     let base_prompt = match language {
         "en" => "Short vertical narration with clear English spelling, proper nouns, and natural punctuation.",
         "auto" => "Narasi video pendek Bahasa Indonesia dan Inggris dengan ejaan baku, nama tempat, dan tanda baca jelas.",
@@ -1334,14 +1340,27 @@ fn build_whisper_initial_prompt(language: &str, director_rules: Option<&str>) ->
     let extra = director_rules
         .unwrap_or("")
         .split_whitespace()
-        .take(28)
+        .take(24)
         .collect::<Vec<_>>()
         .join(" ");
-    if extra.is_empty() {
-        base_prompt.to_string()
-    } else {
-        format!("{base_prompt} Topik: {extra}")
+    let terms: Vec<String> = suggested_words
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(18)
+        .collect();
+    let mut prompt = base_prompt.to_string();
+    if !terms.is_empty() {
+        prompt.push_str(" Istilah wajib: ");
+        prompt.push_str(&terms.join(", "));
+        prompt.push('.');
     }
+    if !extra.is_empty() {
+        prompt.push_str(" Topik: ");
+        prompt.push_str(&extra);
+    }
+    prompt
 }
 
 fn count_whisper_stdout_words(line: &str) -> u64 {
@@ -1875,7 +1894,11 @@ pub async fn generate_auto_subtitles(
     }
 
     let out_prefix = work_dir.join("words_out");
-    let whisper_prompt = build_whisper_initial_prompt(&request.language, request.director_rules.as_deref());
+    let whisper_prompt = build_whisper_initial_prompt(
+        &request.language,
+        request.director_rules.as_deref(),
+        request.suggested_words.as_deref(),
+    );
 
     let wav_hash = fs::read(&wav_path)
         .map(|bytes| {
@@ -2259,10 +2282,26 @@ pub async fn generate_auto_subtitles(
                 .enumerate()
                 .map(|(i, c)| (i, c.text.clone()))
                 .collect();
+            let clean_terms: Vec<String> = request
+                .suggested_words
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let base_rules = request.director_rules.as_deref().unwrap_or("").trim();
+            let proofread_rules = if clean_terms.is_empty() {
+                base_rules.to_string()
+            } else if base_rules.is_empty() {
+                format!("Mandatory exact spelling terms: {}", clean_terms.join(", "))
+            } else {
+                format!("{base_rules}. Mandatory exact spelling terms: {}", clean_terms.join(", "))
+            };
             let fixed_map = proofread_subtitle_cues_with_ai(
                 &pairs,
                 dir_model,
-                request.director_rules.as_deref().unwrap_or(""),
+                &proofread_rules,
                 request.ai_config.as_ref(),
                 Some(&cancel_tok),
                 Some(&app),
