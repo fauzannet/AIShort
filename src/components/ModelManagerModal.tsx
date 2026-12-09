@@ -46,6 +46,11 @@ const WHISPER_META: Record<
     badge: "Cepat • Hemat Memori",
     desc: "Cocok untuk narasi jernih berbahasa Inggris maupun Indonesia berdurasi pendek.",
   },
+  "small-q5_1": {
+    role: "Q5_1",
+    badge: "Ultra Hemat CPU / 2GB",
+    desc: "Versi kuantisasi 5-bit Small (~190 MB): sangat ringan dan cepat untuk CPU maupun VRAM minim.",
+  },
   "small-q8_0": {
     role: "Q8_0",
     badge: "Hemat VRAM • Sangat Cepat",
@@ -60,6 +65,11 @@ const WHISPER_META: Record<
     role: "Q5_0",
     badge: "4 GB VRAM • Presisi Tinggi",
     desc: "Versi kuantisasi 5-bit Medium (~539 MB): jauh lebih ringan dari Float16 namun tetap akurat.",
+  },
+  "medium-q8_0": {
+    role: "Q8_0",
+    badge: "Medium • Hampir Tanpa Loss",
+    desc: "Kuantisasi 8-bit Medium (~823 MB): akurasi nyaris setara Float16 dengan ukuran hampir setengahnya.",
   },
   medium: {
     role: "Studio",
@@ -342,9 +352,11 @@ export const ModelManagerModal: React.FC = () => {
       : [
           { id: "tiny", label: "Tiny Float16", sizeLabel: "~75 MB", installed: false },
           { id: "base", label: "Base Float16", sizeLabel: "~142 MB", installed: false },
+          { id: "small-q5_1", label: "Small Q5_1", sizeLabel: "~190 MB", installed: false },
           { id: "small-q8_0", label: "Small Q8_0", sizeLabel: "~264 MB", installed: false },
           { id: "small", label: "Small Float16", sizeLabel: "~466 MB", installed: false },
           { id: "medium-q5_0", label: "Medium Q5_0", sizeLabel: "~539 MB", installed: false },
+          { id: "medium-q8_0", label: "Medium Q8_0", sizeLabel: "~823 MB", installed: false },
           { id: "medium", label: "Medium Float16", sizeLabel: "~1.46 GB", installed: false },
           { id: "large-v3-turbo-q5_0", label: "Large v3 Turbo Q5_0", sizeLabel: "~574 MB", installed: false },
           { id: "large-v3-turbo-q8_0", label: "Large v3 Turbo Q8_0", sizeLabel: "~874 MB", installed: false },
@@ -354,7 +366,9 @@ export const ModelManagerModal: React.FC = () => {
         ];
   const whisperReadyCount = whisperCatalog.filter((m) => m.installed).length;
   const activeWhisper =
-    whisperCatalog.find((m) => m.id === subtitleModelId) ?? whisperCatalog[2];
+    whisperCatalog.find((m) => m.id === subtitleModelId) ??
+    whisperCatalog.find((m) => m.id === "small") ??
+    whisperCatalog[0];
   const whisperBusy = isDownloadingWhisperModel || isGeneratingSubtitles;
   const recommendedWhisperModel = hw?.whisperRecommendedModel ?? "small";
   const recommendedWhisperEntry = whisperCatalog.find(

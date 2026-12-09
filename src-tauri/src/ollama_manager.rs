@@ -573,7 +573,7 @@ fn classify_model(name: &str, details: &Option<OllamaTagDetails>) -> (bool, bool
         || low.contains("minicpm")
         || low.contains("pixtral")
         || low.contains("bakllava")
-        || low.contains("gemma3");
+        || (low.contains("gemma3") && !low.contains(":1b") && !low.contains(":270m"));
 
     let is_director = !low.starts_with("moondream") && !low.starts_with("minicpm");
     (is_vision, is_director)
@@ -627,6 +627,20 @@ fn curated_catalog(installed_names: &[String]) -> Vec<RecommendedModel> {
             "Model multimodal Qwen2.5-VL yang stabil & cepat tanpa fase thinking untuk GPU 4–6 GB VRAM.",
         ),
         (
+            "qwen2.5vl:7b",
+            "Vision",
+            "5.4 GB",
+            "China • Qwen2.5-VL Akurat",
+            "Varian Qwen2.5-VL 7B berakurasi tinggi tanpa fase thinking, cocok untuk GPU 6–8 GB VRAM.",
+        ),
+        (
+            "gemma3:12b",
+            "Vision",
+            "8.2 GB",
+            "Google • Gemma 3 Pro",
+            "Model multimodal Gemma 3 12B berkapasitas besar untuk analisis visual & konteks multibahasa di GPU 8–12 GB VRAM.",
+        ),
+        (
             "moondream",
             "Vision",
             "1.7 GB",
@@ -634,11 +648,39 @@ fn curated_catalog(installed_names: &[String]) -> Vec<RecommendedModel> {
             "Model vision paling ringan & cepat untuk PC spesifikasi hemat atau analisis frame super kilat.",
         ),
         (
+            "gemma3:4b",
+            "Director",
+            "3.4 GB",
+            "Google • Gemma 3 Multimodal",
+            "Model Google Gemma 3 4B cepat tanpa thinking, mendukung peran Director & Vision sekaligus dengan pemahaman Bahasa Indonesia natural.",
+        ),
+        (
+            "qwen3:1.7b",
+            "Director",
+            "1.4 GB",
+            "China • Qwen3 Ringan",
+            "Model Qwen3 1.7B kompak & cepat untuk perangkat RAM/VRAM terbatas namun tetap mendukung JSON storyline.",
+        ),
+        (
             "qwen3:4b",
             "Director",
             "2.6 GB",
             "China • Qwen3 Cepat",
             "Model Qwen3 4B terbaru dengan penalaran cepat, patuh format JSON, & cocok menyusun alur Hook -> Body -> Outro.",
+        ),
+        (
+            "qwen2.5:3b",
+            "Director",
+            "1.9 GB",
+            "China • Qwen2.5 Cepat",
+            "Model teks Qwen2.5 3B tanpa fase thinking dengan latensi rendah & akurasi tinggi untuk Bahasa Indonesia.",
+        ),
+        (
+            "qwen2.5:7b",
+            "Director",
+            "4.7 GB",
+            "China • Qwen2.5 Akurat",
+            "Model teks Qwen2.5 7B tanpa fase thinking untuk penyusunan alur cerita konsisten dan patuh JSON.",
         ),
         (
             "deepseek-r1:1.5b",

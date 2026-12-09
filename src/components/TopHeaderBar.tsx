@@ -16,6 +16,8 @@ import {
   Globe,
   Info,
   Loader2,
+  Maximize,
+  Minimize,
   RefreshCw,
   Save,
   Settings2,
@@ -28,6 +30,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "../store/useEditorStore";
 import { formatElapsedClock } from "../lib/formatters";
+import { toggleWindowFullscreen } from "../lib/tauriApi";
 
 const HeaderElapsedTimer: React.FC<{ startedAt: number | null }> = ({ startedAt }) => {
   const [now, setNow] = useState(() => Date.now());
@@ -148,6 +151,7 @@ export const TopHeaderBar: React.FC = () => {
   const [autoMenuOpen, setAutoMenuOpen] = useState(false);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
   const [appVersion, setAppVersion] = useState("");
+  const [isWindowFullscreen, setIsWindowFullscreen] = useState(false);
 
   useEffect(() => {
     void getVersion()
@@ -844,6 +848,23 @@ export const TopHeaderBar: React.FC = () => {
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            void toggleWindowFullscreen()
+              .then((fs) => setIsWindowFullscreen(fs))
+              .catch(() => {});
+          }}
+          title={isWindowFullscreen ? "Keluar Layar Penuh Aplikasi (F11)" : "Layar Penuh Aplikasi (F11)"}
+          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#2c2c32] bg-[#1d1d21] text-zinc-300 hover:bg-[#25252b] hover:text-white transition"
+        >
+          {isWindowFullscreen ? (
+            <Minimize className="h-3.5 w-3.5 text-[#74a8b3]" />
+          ) : (
+            <Maximize className="h-3.5 w-3.5" />
+          )}
+        </button>
       </div>
     </header>
   );

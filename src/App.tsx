@@ -17,6 +17,7 @@ import {
   formatTelemetrySpeedSummary,
   resolveWhisperEffectiveDeviceLabel,
 } from "./lib/formatters";
+import { toggleWindowFullscreen } from "./lib/tauriApi";
 
 const ProcessElapsedTimer: React.FC<{ startedAt: number | null }> = ({ startedAt }) => {
   const [now, setNow] = useState(() => Date.now());
@@ -277,6 +278,11 @@ export function App() {
     );
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "F11") {
+        e.preventDefault();
+        void toggleWindowFullscreen().catch(() => {});
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
       if (

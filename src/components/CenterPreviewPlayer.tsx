@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   Crop,
+  Maximize,
   Maximize2,
+  Minimize,
   Pause,
   Play,
   RotateCcw,
@@ -12,6 +14,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { getTimelineTotalDuration, useEditorStore, type SafeZoneMode, type TransitionMode } from "../store/useEditorStore";
 import { formatTimecode } from "../lib/formatters";
+import { ensureVideoProxy } from "../lib/tauriApi";
 
 const SAFE_ZONE_CONFIG: Record<
   Exclude<SafeZoneMode, "none">,
@@ -192,11 +195,67 @@ export const CenterPreviewPlayer: React.FC = () => {
 
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const previewRootRef = useRef<HTMLElement | null>(null);
   const canvasFrameRef = useRef<HTMLDivElement | null>(null);
   const audioPoolRef = useRef<Map<string, AudioElementHandle>>(new Map());
   const audioCtxRef = useRef<AudioContext | null>(null);
   const lastFrameRef = useRef<number>(0);
+  const proxyRequestingRef = useRef<Set<string>>(new Set());
+  const [convertingPreviewLabel, setConvertingPreviewLabel] = useState<string | null>(null);
+  const [isPreviewFullscreen, setIsPreviewFullscreen] = useState(false);
   const [canvasHeight, setCanvasHeight] = useState<number>(430);
+
+  const togglePreviewFullscreen = () => {
+    const rootEl = previewRootRef.current;
+    if (!isPreviewFullscreen) {
+      setIsPreviewFullscreen(true);
+      if (rootEl && document.fullscreenElement !== rootEl) {
+        void rootEl.requestFullscreen?.().catch(() => {});
+      }
+    } else {
+      setIsPreviewFullscreen(false);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    }
+  };
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      const active = document.fullscreenElement === previewRootRef.current;
+      setIsPreviewFullscreen(active);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === "Escape" && isPreviewFullscreen && !document.fullscreenElement) {
+        setIsPreviewFullscreen(false);
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "f") {
+        const st = useEditorStore.getState();
+        if (
+          st.setupWizardOpen ||
+          st.modelManagerOpen ||
+          st.updateModalOpen ||
+          st.replaceTargetClipId !== null
+        ) {
+          return;
+        }
+        e.preventDefault();
+        togglePreviewFullscreen();
+      }
+    };
+    document.addEventListener("fullscreenchange", handleFsChange);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFsChange);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [isPreviewFullscreen]);
 
   useEffect(() => {
     const el = canvasFrameRef.current;
@@ -252,12 +311,16 @@ export const CenterPreviewPlayer: React.FC = () => {
       ? timelineClips[activeClipIndex + 1]
       : null;
 
-  const rawVideoSrc = useMemo(() => {
+  const rawTargetPath = useMemo(() => {
     if (previewMode === "raw" && activeRawVideo) {
-      return convertFileSrc(activeRawVideo.proxyPath || activeRawVideo.path);
+      return activeRawVideo.proxyPath || activeRawVideo.path;
     }
     return "";
   }, [previewMode, activeRawVideo]);
+
+  const rawVideoSrc = useMemo(() => {
+    return rawTargetPath ? convertFileSrc(rawTargetPath) : "";
+  }, [rawTargetPath]);
 
   const fadeAlpha = useMemo(() => {
     if (
@@ -467,6 +530,49 @@ export const CenterPreviewPlayer: React.FC = () => {
     sfxTrackMuted,
   ]);
 
+  const syncElementSource = (
+    el: HTMLVideoElement,
+    mediaPath: string,
+    targetSeek: number
+  ): boolean => {
+    if (el.getAttribute("data-src") === mediaPath && el.src) {
+      return false;
+    }
+    el.setAttribute("data-src", mediaPath);
+    el.src = convertFileSrc(mediaPath);
+    el.onloadedmetadata = () => {
+      if (Number.isFinite(targetSeek) && Math.abs(el.currentTime - targetSeek) > 0.04) {
+        el.currentTime = Math.max(0, targetSeek);
+      }
+      if (useEditorStore.getState().isPlaying) {
+        void el.play().catch(() => {});
+      }
+    };
+    el.load();
+    return true;
+  };
+
+  const hasActiveVideoEl =
+    (previewMode === "raw" && Boolean(rawVideoSrc)) ||
+    (previewMode === "timeline" && Boolean(activeClip));
+
+  useEffect(() => {
+    slotClipIdRef.current = { A: null, B: null };
+    setConvertingPreviewLabel(null);
+  }, [previewMode, hasActiveVideoEl]);
+
+  useEffect(() => {
+    if (previewMode !== "raw" || !rawTargetPath) return;
+    const vidA = videoARef.current;
+    const vidB = videoBRef.current;
+    if (!vidA) return;
+    if (activeSlot !== "A") {
+      setActiveSlot("A");
+    }
+    vidB?.pause();
+    syncElementSource(vidA, rawTargetPath, currentTime);
+  }, [previewMode, rawTargetPath, activeSlot]);
+
   useEffect(() => {
     if (previewMode !== "timeline" || !activeClip) return;
 
@@ -481,18 +587,6 @@ export const CenterPreviewPlayer: React.FC = () => {
         currentSlot = otherSlot;
         setActiveSlot(otherSlot);
       } else {
-        const targetEl = currentSlot === "A" ? vidA : vidB;
-        const previewPath = resolvePreviewMediaPath(
-          activeClip.videoId,
-          activeClip.sourcePath,
-          rawVideos
-        );
-        const srcUrl = convertFileSrc(previewPath);
-        if (targetEl.getAttribute("data-src") !== previewPath) {
-          targetEl.setAttribute("data-src", previewPath);
-          targetEl.src = srcUrl;
-          targetEl.load();
-        }
         slotClipIdRef.current[currentSlot] = activeClip.id;
       }
     }
@@ -502,6 +596,16 @@ export const CenterPreviewPlayer: React.FC = () => {
     const standbySlot = currentSlot === "A" ? "B" : "A";
 
     const activeSpeed = activeClip.speed ?? 1;
+    const targetOffset =
+      activeClip.sourceStart +
+      Math.max(0, currentTime - activeClip.timelineStart) * activeSpeed;
+    const previewPath = resolvePreviewMediaPath(
+      activeClip.videoId,
+      activeClip.sourcePath,
+      rawVideos
+    );
+    syncElementSource(activeEl, previewPath, targetOffset);
+
     if (Math.abs(activeEl.playbackRate - activeSpeed) > 0.01) {
       activeEl.playbackRate = activeSpeed;
     }
@@ -511,9 +615,6 @@ export const CenterPreviewPlayer: React.FC = () => {
       activeEl.volume = Math.min(1, activeClip.volume ?? 1);
     }
 
-    const targetOffset =
-      activeClip.sourceStart +
-      Math.max(0, currentTime - activeClip.timelineStart) * activeSpeed;
     const threshold = isPlaying ? 0.14 : 0.04;
     if (
       activeEl.readyState >= 1 &&
@@ -529,34 +630,17 @@ export const CenterPreviewPlayer: React.FC = () => {
         standbyEl.playbackRate = nextSpeed;
       }
       standbyEl.muted = true;
-    }
-
-    if (nextClip && slotClipIdRef.current[standbySlot] !== nextClip.id) {
       const nextPreviewPath = resolvePreviewMediaPath(
         nextClip.videoId,
         nextClip.sourcePath,
         rawVideos
       );
-      const nextSrc = convertFileSrc(nextPreviewPath);
-      if (standbyEl.getAttribute("data-src") !== nextPreviewPath) {
-        standbyEl.setAttribute("data-src", nextPreviewPath);
-        standbyEl.src = nextSrc;
-        standbyEl.load();
-      }
       slotClipIdRef.current[standbySlot] = nextClip.id;
-      const seekStandby = () => {
+      const changed = syncElementSource(standbyEl, nextPreviewPath, nextClip.sourceStart);
+      if (!changed && standbyEl.readyState >= 1 && !isPlaying) {
         if (Math.abs(standbyEl.currentTime - nextClip.sourceStart) > 0.05) {
           standbyEl.currentTime = nextClip.sourceStart;
         }
-      };
-      if (standbyEl.readyState >= 1) {
-        seekStandby();
-      } else {
-        standbyEl.onloadedmetadata = () => seekStandby();
-      }
-    } else if (nextClip && standbyEl.readyState >= 1 && !isPlaying) {
-      if (Math.abs(standbyEl.currentTime - nextClip.sourceStart) > 0.05) {
-        standbyEl.currentTime = nextClip.sourceStart;
       }
     }
   }, [activeClip, nextClip, currentTime, previewMode, isPlaying, activeSlot, rawVideos]);
@@ -699,6 +783,36 @@ export const CenterPreviewPlayer: React.FC = () => {
     if (previewMode === "raw" && videoARef.current) {
       videoARef.current.currentTime = clamped;
     }
+  };
+
+  const handleVideoDecodeError = (slot: "A" | "B") => {
+    const targetVideoId =
+      previewMode === "raw"
+        ? activeRawVideo?.id
+        : slot === "A"
+          ? clipForSlotA?.videoId
+          : clipForSlotB?.videoId;
+    const targetOrigPath =
+      previewMode === "raw"
+        ? activeRawVideo?.path
+        : slot === "A"
+          ? clipForSlotA?.sourcePath
+          : clipForSlotB?.sourcePath;
+    if (!targetVideoId || !targetOrigPath) return;
+    const existingProxy = rawVideos.find((v) => v.id === targetVideoId)?.proxyPath;
+    if (existingProxy || proxyRequestingRef.current.has(targetVideoId)) return;
+    proxyRequestingRef.current.add(targetVideoId);
+    setConvertingPreviewLabel("Mengonversi video ke preview H.264...");
+    void ensureVideoProxy(targetVideoId, targetOrigPath)
+      .then((proxyPath) => {
+        if (proxyPath) {
+          useEditorStore.getState().setVideoProxyPath(targetVideoId, proxyPath);
+        }
+        setConvertingPreviewLabel(null);
+      })
+      .catch(() => {
+        setConvertingPreviewLabel(null);
+      });
   };
 
   const mediaFitClass =
@@ -947,7 +1061,14 @@ export const CenterPreviewPlayer: React.FC = () => {
       : null;
 
   return (
-    <section className="flex h-full flex-col bg-[#121214] overflow-hidden">
+    <section
+      ref={previewRootRef}
+      className={
+        isPreviewFullscreen
+          ? "fixed inset-0 z-50 flex h-screen w-screen flex-col bg-[#0a0a0c] overflow-hidden"
+          : "flex h-full flex-col bg-[#121214] overflow-hidden"
+      }
+    >
       <div className="flex items-center justify-between gap-2 border-b border-[#26262b] bg-[#161618] px-3 py-1.5 shrink-0 min-w-0">
         <div className="flex items-center gap-1.5 text-xs min-w-0 flex-1 overflow-hidden">
           {previewMode === "raw" && activeRawVideo ? (
@@ -1113,24 +1234,32 @@ export const CenterPreviewPlayer: React.FC = () => {
             }
           }}
           className={`relative rounded-lg border border-[#2c2c32] bg-black overflow-hidden flex items-center justify-center ${
-            aspectRatio === "16:9"
-              ? "w-full max-w-[640px] max-h-full aspect-video"
-              : aspectRatio === "1:1"
-                ? "h-full max-h-[430px] aspect-square"
-                : aspectRatio === "4:5"
-                  ? "h-full max-h-[430px] aspect-[4/5]"
-                  : "h-full max-h-[430px] aspect-[9/16]"
+            isPreviewFullscreen
+              ? aspectRatio === "16:9"
+                ? "w-full max-w-[min(94vw,calc((100vh-110px)*16/9))] aspect-video"
+                : aspectRatio === "1:1"
+                  ? "h-full max-h-full aspect-square"
+                  : aspectRatio === "4:5"
+                    ? "h-full max-h-full aspect-[4/5]"
+                    : "h-full max-h-full aspect-[9/16]"
+              : aspectRatio === "16:9"
+                ? "w-full max-w-[640px] max-h-full aspect-video"
+                : aspectRatio === "1:1"
+                  ? "h-full max-h-[430px] aspect-square"
+                  : aspectRatio === "4:5"
+                    ? "h-full max-h-[430px] aspect-[4/5]"
+                    : "h-full max-h-[430px] aspect-[9/16]"
           }`}
         >
-          {(previewMode === "raw" && rawVideoSrc) ||
-          (previewMode === "timeline" && activeClip) ? (
+          {hasActiveVideoEl ? (
             <>
               <video
                 ref={videoARef}
-                src={previewMode === "raw" ? rawVideoSrc : undefined}
                 muted={previewMode === "timeline" ? (clipForSlotA?.muted ?? true) : false}
                 playsInline
                 preload="auto"
+                onLoadedData={() => setConvertingPreviewLabel(null)}
+                onError={() => handleVideoDecodeError("A")}
                 style={getClipCssStyle(clipForSlotA, activeOpacityA)}
                 className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
               />
@@ -1139,9 +1268,18 @@ export const CenterPreviewPlayer: React.FC = () => {
                 muted
                 playsInline
                 preload="auto"
+                onLoadedData={() => setConvertingPreviewLabel(null)}
+                onError={() => handleVideoDecodeError("B")}
                 style={getClipCssStyle(clipForSlotB, activeOpacityB)}
                 className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
               />
+              {convertingPreviewLabel && (
+                <div className="pointer-events-none absolute inset-x-3 bottom-12 z-20 flex justify-center">
+                  <span className="rounded bg-black/80 border border-[#5a9ca8]/40 px-2.5 py-1 text-[10px] text-[#8dbec7]">
+                    {convertingPreviewLabel}
+                  </span>
+                </div>
+              )}
             </>
           ) : (
             <div className="flex max-h-full flex-col items-center justify-center px-3 py-2 text-center gap-2 overflow-hidden">
@@ -1480,6 +1618,19 @@ export const CenterPreviewPlayer: React.FC = () => {
           disabled={totalDuration <= 0}
           className="flex-1 accent-[#5a9ca8] cursor-pointer"
         />
+
+        <button
+          type="button"
+          onClick={togglePreviewFullscreen}
+          title={isPreviewFullscreen ? "Keluar Layar Penuh Preview (F / Esc)" : "Layar Penuh Preview (F)"}
+          className="flex h-7 w-7 items-center justify-center rounded-md border border-[#2c2c32] bg-[#1e1e23] text-zinc-300 hover:text-white hover:border-[#5a9ca8] transition shrink-0"
+        >
+          {isPreviewFullscreen ? (
+            <Minimize className="h-3.5 w-3.5 text-[#8dbec7]" />
+          ) : (
+            <Maximize className="h-3.5 w-3.5" />
+          )}
+        </button>
       </div>
     </section>
   );

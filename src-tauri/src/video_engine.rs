@@ -281,6 +281,8 @@ struct FfprobeFormat {
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
+    codec_name: Option<String>,
+    pix_fmt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     duration: Option<String>,
@@ -293,6 +295,8 @@ struct MediaProbeInfo {
     width: u32,
     height: u32,
     fps: f64,
+    codec_name: String,
+    pix_fmt: String,
 }
 
 #[derive(Debug, Clone)]
@@ -375,6 +379,8 @@ fn probe_media(ffprobe_bin: &Path, path: &Path) -> Result<MediaProbeInfo, String
     let mut width = 1920;
     let mut height = 1080;
     let mut fps = 30.0;
+    let mut codec_name = String::new();
+    let mut pix_fmt = String::new();
 
     if let Some(streams) = parsed.streams {
         for s in streams {
@@ -387,6 +393,18 @@ fn probe_media(ffprobe_bin: &Path, path: &Path) -> Result<MediaProbeInfo, String
                 width = s.width.unwrap_or(1920);
                 height = s.height.unwrap_or(1080);
                 fps = parse_fps(s.avg_frame_rate.as_deref().or(s.r_frame_rate.as_deref()));
+                codec_name = s
+                    .codec_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                pix_fmt = s
+                    .pix_fmt
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
                 break;
             }
         }
@@ -401,6 +419,8 @@ fn probe_media(ffprobe_bin: &Path, path: &Path) -> Result<MediaProbeInfo, String
         width,
         height,
         fps,
+        codec_name,
+        pix_fmt,
     })
 }
 
@@ -449,7 +469,26 @@ fn generate_thumbnail(
     timestamp: f64,
     out_path: &Path,
 ) -> Result<(), String> {
-    generate_scaled_frame(ffmpeg_bin, video_path, timestamp, out_path, "scale=480:-2", 3)
+    if generate_scaled_frame(
+        ffmpeg_bin,
+        video_path,
+        timestamp,
+        out_path,
+        "format=yuvj420p,scale=480:-2",
+        3,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    generate_scaled_frame(
+        ffmpeg_bin,
+        video_path,
+        0.0,
+        out_path,
+        "format=yuvj420p,scale=480:-2",
+        3,
+    )
 }
 
 fn generate_vision_frame(
@@ -664,6 +703,10 @@ pub fn extract_audio_waveform_and_beats(
 
 fn compute_proxy_cache_path(proxies_dir: &Path, video_path: &Path, size_bytes: u64) -> PathBuf {
     let mut h: u64 = 0xcbf29ce484222325;
+    for &b in b"v2_yuv420p:" {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
     for &b in video_path.to_string_lossy().as_bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
@@ -673,6 +716,75 @@ fn compute_proxy_cache_path(proxies_dir: &Path, video_path: &Path, size_bytes: u
         h = h.wrapping_mul(0x100000001b3);
     }
     proxies_dir.join(format!("proxy_{h:016x}.mp4"))
+}
+
+fn needs_webview_compat_proxy(info: &MediaProbeInfo, path: &Path) -> bool {
+    let codec_ok = info.codec_name == "h264";
+    let pix_ok = info.pix_fmt == "yuv420p" || info.pix_fmt == "yuvj420p";
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let ext_ok = matches!(ext.as_str(), "mp4" | "m4v");
+    !(codec_ok && pix_ok && ext_ok)
+}
+
+fn transcode_webview_proxy_sync(ffmpeg_bin: &Path, src_path: &Path, dest_proxy: &Path) -> bool {
+    if let Some(parent) = dest_proxy.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if dest_proxy.is_file() && fs::metadata(dest_proxy).map(|m| m.len() > 10_000).unwrap_or(false) {
+        return true;
+    }
+    let tmp_proxy = dest_proxy.with_file_name(format!(
+        "tmp_{}_{}",
+        Uuid::new_v4(),
+        dest_proxy
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("proxy.mp4")
+    ));
+    let mut cmd = create_std_command(ffmpeg_bin);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(src_path)
+        .args([
+            "-vf",
+            "scale='if(gt(iw,ih),min(iw,720),-2)':'if(gt(iw,ih),-2,min(ih,720))',scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "main",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "26",
+            "-g",
+            "15",
+            "-keyint_min",
+            "15",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&tmp_proxy)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(status) = cmd.status() {
+        if status.success() && tmp_proxy.is_file() {
+            if fs::rename(&tmp_proxy, dest_proxy).is_ok() {
+                return true;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_proxy);
+    false
 }
 
 #[tauri::command]
@@ -691,9 +803,9 @@ pub async fn import_raw_videos(
     let ff_clone = ffmpeg_bin.clone();
     let fp_clone = ffprobe_bin.clone();
     let proxies_clone = proxies_dir.clone();
-    let (assets, pending_proxies) = tokio::task::spawn_blocking(move || {
+    let (assets, mut pending_proxies) = tokio::task::spawn_blocking(move || {
         let mut assets = Vec::new();
-        let mut pending: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+        let mut pending: Vec<(bool, String, PathBuf, PathBuf)> = Vec::new();
         for raw_path in paths {
             let path_buf = PathBuf::from(&raw_path);
             if !path_buf.exists() {
@@ -712,17 +824,26 @@ pub async fn import_raw_videos(
 
             let file_size = fs::metadata(&path_buf).map(|m| m.len()).unwrap_or(0);
             let cached_proxy = compute_proxy_cache_path(&proxies_clone, &path_buf, file_size);
-            let existing_proxy = if cached_proxy.is_file()
+            let mut existing_proxy = if cached_proxy.is_file()
                 && fs::metadata(&cached_proxy).map(|m| m.len()).unwrap_or(0) > 10_000
             {
                 Some(cached_proxy.to_string_lossy().to_string())
             } else {
                 None
             };
-            if existing_proxy.is_none()
-                && (info.width >= 1080 || info.height >= 1080 || file_size >= 20_000_000)
-            {
-                pending.push((id.clone(), path_buf.clone(), cached_proxy));
+            let needs_compat = needs_webview_compat_proxy(&info, &path_buf);
+            if existing_proxy.is_none() {
+                if needs_compat && file_size <= 45_000_000 {
+                    if transcode_webview_proxy_sync(&ff_clone, &path_buf, &cached_proxy) {
+                        existing_proxy = Some(cached_proxy.to_string_lossy().to_string());
+                    }
+                } else if needs_compat
+                    || info.width >= 1080
+                    || info.height >= 1080
+                    || file_size >= 20_000_000
+                {
+                    pending.push((needs_compat, id.clone(), path_buf.clone(), cached_proxy));
+                }
             }
 
             assets.push(RawVideoAsset {
@@ -745,66 +866,70 @@ pub async fn import_raw_videos(
     .map_err(|e| format!("Gagal memproses impor video: {e}"))??;
 
     if !pending_proxies.is_empty() {
+        pending_proxies.sort_by(|a, b| b.0.cmp(&a.0));
         let app_bg = app.clone();
         let ff_bg = ffmpeg_bin.clone();
         tokio::spawn(async move {
-            for (video_id, src_path, dest_proxy) in pending_proxies {
-                let tmp_proxy = dest_proxy.with_file_name(format!(
-                    "tmp_{}",
-                    dest_proxy
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("proxy.mp4")
-                ));
-                let mut cmd = create_tokio_command(&ff_bg);
-                cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-                    .arg(&src_path)
-                    .args([
-                        "-vf",
-                        "scale='if(gt(iw,ih),540,-2)':'if(gt(iw,ih),-2,540)'",
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "ultrafast",
-                        "-crf",
-                        "27",
-                        "-g",
-                        "15",
-                        "-keyint_min",
-                        "15",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "96k",
-                        "-movflags",
-                        "+faststart",
-                    ])
-                    .arg(&tmp_proxy)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Ok(status) = cmd.status().await {
-                    if status.success() && tmp_proxy.is_file() {
-                        if fs::rename(&tmp_proxy, &dest_proxy).is_ok() {
-                            let _ = app_bg.emit(
-                                "video-proxy-ready",
-                                VideoProxyReadyEvent {
-                                    video_id,
-                                    proxy_path: dest_proxy.to_string_lossy().to_string(),
-                                },
-                            );
-                            continue;
-                        }
-                    }
+            for (_needs_compat, video_id, src_path, dest_proxy) in pending_proxies {
+                let ff_item = ff_bg.clone();
+                let src_c = src_path.clone();
+                let dst_c = dest_proxy.clone();
+                let ok = tokio::task::spawn_blocking(move || {
+                    transcode_webview_proxy_sync(&ff_item, &src_c, &dst_c)
+                })
+                .await
+                .unwrap_or(false);
+                if ok {
+                    let _ = app_bg.emit(
+                        "video-proxy-ready",
+                        VideoProxyReadyEvent {
+                            video_id,
+                            proxy_path: dest_proxy.to_string_lossy().to_string(),
+                        },
+                    );
                 }
-                let _ = fs::remove_file(&tmp_proxy);
             }
         });
     }
 
     Ok(assets)
+}
+
+#[tauri::command]
+pub async fn ensure_video_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_id: String,
+    path: String,
+) -> Result<String, String> {
+    let src_path = PathBuf::from(&path);
+    if !src_path.is_file() {
+        return Err("File video tidak ditemukan.".to_string());
+    }
+    let (ffmpeg_bin, _) = get_ffmpeg_and_ffprobe(&app, &state)?;
+    let storage_root = get_storage_root(&app, &state)?;
+    let proxies_dir = storage_root.join("cache").join("proxies");
+    let file_size = fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
+    let dest_proxy = compute_proxy_cache_path(&proxies_dir, &src_path, file_size);
+    let src_c = src_path.clone();
+    let dst_c = dest_proxy.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        transcode_webview_proxy_sync(&ffmpeg_bin, &src_c, &dst_c)
+    })
+    .await
+    .map_err(|e| format!("Gagal membuat proxy video: {e}"))?;
+    if !ok {
+        return Err("Gagal mengonversi video ke format preview H.264.".to_string());
+    }
+    let out_str = dest_proxy.to_string_lossy().to_string();
+    let _ = app.emit(
+        "video-proxy-ready",
+        VideoProxyReadyEvent {
+            video_id,
+            proxy_path: out_str.clone(),
+        },
+    );
+    Ok(out_str)
 }
 
 #[tauri::command]

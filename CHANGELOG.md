@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.5] - 2026-12-09
+### Pembaruan Utama
+- **Perbaikan Black Screen Preview Video (Auto-Deteksi Codec & Transcode H.264)**: Menambahkan pemeriksaan `codec_name` dan `pix_fmt` saat impor media (`needs_webview_compat_proxy`), konversi otomatis ke proxy `yuv420p` H.264 (`transcode_webview_proxy_sync`), command `ensure_video_proxy`, fallback thumbnail `yuvj420p`, serta pemulihan otomatis saat `<video>` gagal decode (`handleVideoDecodeError` + `syncElementSource`) agar klip non-H.264/10-bit/MKV tetap tampil normal tanpa layar hitam.
+- **Dukungan Fullscreen Preview & Window Aplikasi**: Menambahkan mode layar penuh untuk **Preview Player** (tombol Maximize/Minimize di bar kontrol, shortcut `F` dan `Esc` dengan penskalaan subtitle/overlay otomatis) serta mode layar penuh **Window Aplikasi** lewat command `toggle_window_fullscreen` (tombol di header kanan & shortcut global `F11`).
+- **Penambahan Model Whisper Kuantisasi & Ollama Multimodal/Director**: Menambahkan varian Whisper `small-q5_1` (~190 MB) dan `medium-q8_0` (~823 MB), memperbarui klasifikasi Vision `gemma3`, serta menambahkan katalog model `gemma3:4b`, `gemma3:12b`, `qwen2.5vl:7b`, `qwen3:1.7b`, `qwen2.5:3b`, dan `qwen2.5:7b` di **AI Model Manager** dan `README.md`.
+
 ## [v1.3.4] - 2026-12-09
 ### Pembaruan Utama
 - **Percepatan Auto Gambar & Mode Cepat Suggest Word**: Mengubah unduhan kandidat gambar menjadi paralel (`join_all`) lengkap dengan cache hash URL (`vis_url_{hash}`) agar proses Regenerate tidak mengunduh & memproses ulang gambar yang sama, memasang timeout ketat tiap scraper (`2.5s–3.8s`), menjalankan preload VRAM Vision bersamaan dengan pengunduhan kandidat, serta memetakan langsung daftar `>= 3` **Suggest Word** ke timestamp VO tanpa melewati antrean LLM evaluasi transkrip yang lambat.

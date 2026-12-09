@@ -2129,3 +2129,11 @@ pub async fn install_missing_engines(
 
     Ok(status)
 }
+
+#[tauri::command]
+pub fn toggle_window_fullscreen(window: tauri::Window) -> Result<bool, String> {
+    let cur = window.is_fullscreen().map_err(|e| format!("{e}"))?;
+    let next = !cur;
+    window.set_fullscreen(next).map_err(|e| format!("{e}"))?;
+    Ok(next)
+}

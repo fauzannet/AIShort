@@ -122,6 +122,13 @@ export async function importRawVideos(paths: string[]): Promise<RawVideoAsset[]>
   return invoke<RawVideoAsset[]>("import_raw_videos", { paths });
 }
 
+export async function ensureVideoProxy(
+  videoId: string,
+  path: string
+): Promise<string> {
+  return invoke<string>("ensure_video_proxy", { videoId, path });
+}
+
 export async function importMasterAudio(path: string): Promise<MasterAudioAsset> {
   return invoke<MasterAudioAsset>("import_master_audio", { path });
 }
@@ -312,4 +319,8 @@ export async function benchmarkWhisperModel(
     modelId,
     computeDevice,
   });
+}
+
+export async function toggleWindowFullscreen(): Promise<boolean> {
+  return invoke<boolean>("toggle_window_fullscreen");
 }

@@ -91,23 +91,36 @@ Kamu bisa memakai model Ollama kustom apa saja, atau langsung mengunduh daftar m
 | `qwen3-vl:8b` | **Vision** | `6.1 GB` | Akurasi tinggi untuk GPU dengan VRAM 8 GB ke atas |
 | `minicpm-v` | **Vision** | `5.5 GB` | Sangat detail membaca teks kecil & kondisi pencahayaan |
 | `qwen2.5vl:3b` | **Vision** | `3.2 GB` | Stabil & cepat (tanpa fase *thinking*) untuk GPU 4–6 GB |
+| `qwen2.5vl:7b` | **Vision** | `5.4 GB` | Multimodal 7B akurat tanpa fase *thinking* untuk GPU 6–8 GB |
+| `gemma3:12b` | **Vision + Director** | `8.2 GB` | Multimodal Gemma 3 12B berkapasitas besar untuk GPU 8–12 GB |
 | `moondream` | **Vision** | `1.7 GB` | Paling ringan untuk laptop/PC spesifikasi terbatas |
+| `gemma3:4b` | **Director + Vision** | `3.4 GB` | Google Gemma 3 cepat tanpa *thinking* dengan Bahasa Indonesia natural |
+| `qwen3:1.7b` | **Director** | `1.4 GB` | Model Qwen3 ultra ringan & cepat untuk RAM/VRAM hemat |
 | `qwen3:4b` | **Director** | `2.6 GB` | Cepat & patuh format JSON untuk menyusun alur klip |
+| `qwen2.5:3b` | **Director** | `1.9 GB` | Latensi rendah tanpa *thinking*, respons JSON & ID akurat |
+| `qwen2.5:7b` | **Director** | `4.7 GB` | Akurat & konsisten tanpa *thinking* untuk GPU 6–8 GB |
 | `deepseek-r1:1.5b` | **Director** | `1.1 GB` | Model *reasoning* paling hemat RAM/VRAM |
 | `deepseek-r1:8b` | **Director** | `5.2 GB` | Penalaran mendalam untuk menyusun alur cerita dinamis |
 | `qwen3:8b` | **Director** | `5.2 GB` | Akurat mengikuti aturan editing kompleks |
 | `glm4:9b` | **Director** | `5.5 GB` | Konteks panjang untuk naskah narasi yang padat |
 | `llama3.2:3b` | **Director** | `2.0 GB` | Latensi rendah untuk generasi JSON storyline |
 
-### 2. Model Auto-Caption (`Whisper Float16`)
+### 2. Model Auto-Caption (`Whisper`)
 
 | ID Model | Ukuran | Rekomendasi Penggunaan |
 | :--- | :--- | :--- |
 | `tiny` | `~75 MB` | Uji coba cepat atau audio studio yang sangat jernih |
 | `base` | `~142 MB` | Narasi pendek bahasa Indonesia / Inggris |
+| `small-q5_1` | `~190 MB` | Kuantisasi paling hemat CPU / GPU 2 GB VRAM |
+| `small-q8_0` | `~264 MB` | Versi hemat VRAM dari Small dengan kecepatan tinggi |
 | `small` | `~466 MB` | **Default** — paling pas antara kecepatan & akurasi harian |
+| `medium-q5_0` | `~539 MB` | Medium kuantisasi 5-bit presisi tinggi untuk 4 GB VRAM |
+| `medium-q8_0` | `~823 MB` | Medium 8-bit nyaris tanpa loss dengan setengah ukuran Float16 |
 | `medium` | `~1.46 GB` | Ucapan cepat atau bahasa campuran (Indo-Inggris) |
+| `large-v3-turbo-q5_0` | `~574 MB` | **Optimal 4 GB VRAM** — Turbo kuantisasi 5-bit super cepat |
+| `large-v3-turbo-q8_0` | `~874 MB` | Turbo 8-bit dengan detail kata sangat tinggi |
 | `large-v3-turbo` | `~1.55 GB` | Kualitas mendekati `large-v3` tapi jauh lebih ngebut |
+| `large-v3-q5_0` | `~1.08 GB` | Large v3 kuantisasi 5-bit ringan (~1 GB) untuk audio ramai |
 | `large-v3` | `~2.95 GB` | Akurasi maksimal untuk kebutuhan produksi serius |
 
 ---
