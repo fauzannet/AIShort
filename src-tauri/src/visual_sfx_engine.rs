@@ -209,7 +209,8 @@ fn encode_uri_component(input: &str) -> String {
 
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(7))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| format!("Gagal membuat HTTP client: {e}"))
@@ -483,6 +484,7 @@ fn is_stopword(word: &str) -> bool {
             | "very" | "just" | "when" | "where" | "which" | "while" | "there" | "their"
             | "have" | "been" | "will" | "what" | "your" | "then" | "some" | "before"
             | "after" | "today" | "now" | "used" | "around" | "actually" | "already"
+            | "welcome" | "halo" | "hai" | "guys" | "teman" | "sobat"
     )
 }
 
@@ -504,8 +506,44 @@ fn is_generic_everyday_word(word: &str) -> bool {
             | "air" | "api" | "asap" | "uap" | "bau" | "suara" | "bunyi" | "warna"
             | "sambal" | "bumbu" | "garam" | "gula" | "minyak" | "tepung" | "airnya"
             | "video" | "klip" | "gambar" | "foto" | "layar" | "kamera" | "teks"
-            | "benda" | "barang" | "alat" | "tempat" | "bagian" | "hasil" | "kegiatan"
+            | "benda" | "barang" | "alat" | "tempat" | "bagian" | "hasil" | "kegiatan" | "tanah"
             | "hand" | "hands" | "finger" | "face" | "water" | "fire" | "table" | "kitchen"
+    )
+}
+
+fn is_generic_category_or_role_word(word: &str) -> bool {
+    matches!(
+        word,
+        "series" | "seri" | "seris" | "episode" | "part" | "chapter" | "bab" | "segmen" | "topik"
+            | "judul" | "acara" | "channel" | "hidangan" | "sajian" | "masakan" | "kuliner"
+            | "makanan" | "minuman" | "jajanan" | "camilan" | "menu" | "resep" | "santapan"
+            | "pangan" | "pusat" | "wilayah" | "daerah" | "kawasan" | "area" | "zona" | "lokasi"
+            | "titik" | "sudut" | "sisi" | "kaum" | "golongan" | "kelompok" | "komunitas"
+            | "kalangan" | "pihak" | "generasi" | "masyarakat" | "penduduk" | "warga" | "manusia"
+            | "ahli" | "pakar" | "penghasil" | "pembuat" | "pencipta" | "penemu" | "pengguna"
+            | "pembeli" | "penjual" | "pencari" | "pelaku" | "pekerja" | "penikmat" | "penggemar"
+            | "penciuman" | "penglihatan" | "pendengaran" | "perasaan" | "kemampuan" | "keahlian"
+            | "kekuatan" | "keistimewaan" | "keunikan" | "keunggulan" | "keindahan" | "peradaban"
+            | "zaman" | "era" | "abad" | "riwayat" | "cerita" | "kisah" | "rahasia" | "asal"
+            | "usul" | "bantuan" | "dukungan" | "peran" | "fungsi" | "tujuan" | "efek" | "jamur"
+            | "pohon"
+    )
+}
+
+fn is_adjective_or_descriptor_word(word: &str) -> bool {
+    matches!(
+        word,
+        "istimewa" | "mewah" | "langka" | "khas" | "unik" | "spesial" | "terbaik" | "teratas"
+            | "tertinggi" | "terbesar" | "terkecil" | "terkenal" | "populer" | "favorit"
+            | "unggulan" | "utama" | "penting" | "hebat" | "biasa" | "eksklusif" | "premium"
+            | "elite" | "elit" | "berkelas" | "mahal" | "murah" | "gratis" | "mudah" | "sulit"
+            | "susah" | "tajam" | "kuat" | "lemah" | "halus" | "kasar" | "harum" | "wangi"
+            | "sedap" | "lezat" | "nikmat" | "gurih" | "manis" | "pedas" | "asam" | "pahit"
+            | "segar" | "sehat" | "alami" | "kuno" | "modern" | "klasik" | "tradisional" | "asli"
+            | "palsu" | "resmi" | "nyata" | "tersembunyi" | "luas" | "sempit" | "panjang"
+            | "pendek" | "tinggi" | "rendah" | "cepat" | "lambat" | "ramai" | "sepi" | "penuh"
+            | "kosong" | "berbagai" | "macam" | "ragam" | "aneka" | "seluruh" | "sebagian"
+            | "tepat" | "persis" | "kelas" | "atas" | "bawah"
     )
 }
 
@@ -526,6 +564,18 @@ fn is_indonesian_verb_or_abstract(w: &str) -> bool {
         || (w.ends_with("kan") && w.len() >= 7)
 }
 
+fn is_non_concrete_token(w: &str) -> bool {
+    if map_country_to_english(w).is_some() {
+        return false;
+    }
+    w.chars().count() < 3
+        || is_stopword(w)
+        || is_generic_everyday_word(w)
+        || is_generic_category_or_role_word(w)
+        || is_adjective_or_descriptor_word(w)
+        || is_indonesian_verb_or_abstract(w)
+}
+
 fn is_non_visual_keyword(keyword: &str) -> bool {
     let tokens: Vec<String> = keyword
         .split_whitespace()
@@ -535,26 +585,20 @@ fn is_non_visual_keyword(keyword: &str) -> bool {
     if tokens.is_empty() {
         return true;
     }
-    if tokens
-        .iter()
-        .all(|t| t.chars().count() < 3 || is_stopword(t) || is_generic_everyday_word(t))
-    {
-        return true;
+    if tokens.len() >= 2 && tokens.iter().any(|t| t == "pohon") && tokens.iter().any(|t| t == "ek") {
+        return false;
     }
     if tokens.len() == 1 {
         let w = &tokens[0];
         if map_country_to_english(w).is_some() {
             return false;
         }
-        if is_stopword(w)
-            || is_generic_everyday_word(w)
-            || w.chars().count() < 4
-            || is_indonesian_verb_or_abstract(w)
-        {
-            return true;
-        }
+        return w.chars().count() < 4 || is_non_concrete_token(w);
     }
-    false
+    if tokens.iter().any(|t| map_country_to_english(t).is_some()) {
+        return false;
+    }
+    tokens.iter().all(|t| is_non_concrete_token(t))
 }
 
 fn map_country_to_english(word: &str) -> Option<&'static str> {
@@ -668,7 +712,7 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                 if head_ok && next_ok && !trimmed.is_empty() && !next_trimmed.is_empty() {
                     let phrase = format!("{trimmed} {next_trimmed}");
                     let norm_phrase = phrase.to_lowercase();
-                    if !seen_kw.contains(&norm_phrase) {
+                    if !is_non_visual_keyword(&phrase) && !seen_kw.contains(&norm_phrase) {
                         let (cat, query) = if is_phrase_head_noun(trimmed) {
                             if let Some(en) = next_country {
                                 let cat_guess = if matches!(
@@ -1134,8 +1178,8 @@ async fn extract_keywords_with_ollama(
         "Kamu adalah AI Editor Lokal yang akurat untuk menentukan entitas & konsep visual PENTING pada transkrip Whisper yang layak diberi GAMBAR REFERENSI / KONTEKS.\n\
         Tugas utamamu:\n\
         A. Baca seluruh kalimat S1..Sn untuk memahami TOPIK UTAMA video.\n\
-        B. EKSTRAK SEMUA entitas visual penting & spesifik yang diucapkan SETELAH batas intro (>= {min_start_sec:.1}s), maksimal {max_suggestions} item: termasuk topik/subjek utama saat pertama kali disebut setelah intro, tumbuhan/hewan/bahan khusus (contoh: \"Black Truffle\", \"pohon ek\", \"hazelnut\", \"pasta\", \"risotto\"), negara/peradaban/kota/wilayah/peta (contoh: \"Yunani\", \"Romawi\", \"Wilayah Périgord\"), tokoh terkenal, monumen bersejarah, atau produk spesifik.\n\
-        C. DILARANG KERAS memilih kata kerja/kiasan/abstrak (seperti \"akar\", \"berakar\", \"tumbuh\", \"sejarahnya\", \"peradaban\", \"kuno\", \"proses\"), bagian tubuh umum (\"tangan\", \"wajah\", \"mata\"), alat/benda generik sehari-hari (\"blender\", \"pisau\", \"panci\", \"meja\", \"sambal\"), maupun nama channel/basa-basi intro.\n\
+        B. EKSTRAK SEMUA entitas visual konkret & spesifik (KATA BENDA NYATA yang bisa difoto atau PETA TEMPAT/NEGARA/WILAYAH) yang diucapkan SETELAH batas intro (>= {min_start_sec:.1}s), maksimal {max_suggestions} item: termasuk topik/subjek utama setelah intro, tumbuhan/hewan/bahan spesifik (contoh BENAR: \"Black Truffle\", \"pohon ek\", \"hazelnut\", \"pasta\", \"risotto\", \"babi betina\", \"anjing terlatih\"), atau negara/peradaban/kota/wilayah/peta (contoh BENAR: \"Yunani\", \"Romawi\", \"Wilayah Périgord\"), tokoh terkenal, monumen bersejarah.\n\
+        C. DILARANG KERAS memilih frasa sifat/deskripsi/kategori umum/abstrak/judul acara yang bukan benda atau tempat konkret — CONTOH YANG DILARANG: \"series makanan\", \"makanan mewah\", \"hidangan istimewa\", \"pusat penghasil\", \"kaum elite\", \"peradaban kuno\", \"aroma khas\", \"penciuman tajam\", \"jamur langka\", \"berbagai hidangan\", \"sejarahnya\", \"akar\", \"berakar\", \"tangan\", \"blender\", \"welcome\".\n\
         D. Jangan menggabungkan 2 entitas berbeda menjadi 1 item — pisahkan masing-masing ke anchor [index@detik] saat kata itu benar-benar diucapkan (misal \"pohon ek\" dan \"hazelnut\" masing-masing item sendiri; \"Yunani\" dan \"Romawi\" masing-masing item sendiri).\n\
         E. Kenali bila Whisper salah eja dari konteksnya (misal \"balot\" -> \"balut\", \"borobudor\" -> \"Borobudur\", \"Perigord\" -> \"Périgord\"). Pertahankan kata yang mirip/persis di Whisper pada \"keyword\", dan tulis makna BENAR dalam Bahasa Inggris spesifik di \"searchQuery\".\n\
         F. {time_rule}\n\n\
@@ -1222,7 +1266,7 @@ async fn extract_keywords_with_ollama(
                 "options": {
                     "temperature": 0.15,
                     "num_ctx": ctx_size,
-                    "num_predict": if is_thinking { 2200 } else { 1500 }
+                    "num_predict": 950
                 }
             });
             if is_thinking {
@@ -1240,7 +1284,7 @@ async fn extract_keywords_with_ollama(
                 client,
                 &body,
                 model_name,
-                75,
+                45,
                 cancel,
                 live_ctx,
             )
@@ -1307,7 +1351,20 @@ async fn extract_keywords_with_ollama(
             .unwrap_or("")
             .trim()
             .to_string();
-        if keyword.is_empty() || is_non_visual_keyword(&keyword) {
+        if keyword.is_empty() {
+            continue;
+        }
+        let is_user_suggested = clean_suggested.iter().any(|sw| {
+            let sw_f = fold_latin_accents(sw).to_lowercase();
+            let kw_f = fold_latin_accents(&keyword).to_lowercase();
+            if sw_f == kw_f {
+                return true;
+            }
+            let st = concept_tokens(sw);
+            let kt = concept_tokens(&keyword);
+            !st.is_empty() && !kt.is_empty() && (st == kt || st.is_subset(&kt) || kt.is_subset(&st))
+        });
+        if !is_user_suggested && is_non_visual_keyword(&keyword) {
             continue;
         }
         let kw_norm = keyword.to_lowercase();
@@ -1380,23 +1437,13 @@ async fn extract_keywords_with_ollama(
             .and_then(|v| v.as_f64())
             .unwrap_or(2.2)
             .clamp(1.1, 3.4);
-        let is_user_suggested = clean_suggested.iter().any(|sw| {
-            let sw_f = fold_latin_accents(sw).to_lowercase();
-            let kw_f = fold_latin_accents(&keyword).to_lowercase();
-            if sw_f == kw_f {
-                return true;
-            }
-            let st = concept_tokens(sw);
-            let kt = concept_tokens(&keyword);
-            !st.is_empty() && !kt.is_empty() && (st == kt || st.is_subset(&kt) || kt.is_subset(&st))
-        });
         let raw_imp = item
             .get("importance")
             .and_then(|v| v.as_f64())
             .unwrap_or(6.5)
             .clamp(1.0, 10.0);
         let importance = if is_user_suggested { raw_imp.max(9.8) } else { raw_imp };
-        if !is_user_suggested && importance < 5.8 {
+        if !is_user_suggested && importance < 6.4 {
             continue;
         }
 
@@ -1719,7 +1766,7 @@ fn score_image_hit(
         || combined_meta.contains("clipart")
         || combined_meta.contains("vector")
     {
-        score -= 95;
+        score -= 220;
     }
     if category != "history"
         && (combined_meta.contains("monochrome")
@@ -1917,7 +1964,7 @@ async fn search_bing_images(
 ) -> Vec<RemoteImageHit> {
     let encoded = encode_uri_component(query);
     let url = format!(
-        "https://www.bing.com/images/async?q={encoded}&first=0&count=16&qft=+filterui:imagesize-medium&adlt=moderate"
+        "https://www.bing.com/images/async?q={encoded}&first=0&count=16&qft=+filterui:imagesize-large&adlt=moderate"
     );
     let Ok(resp) = client
         .get(&url)
@@ -2054,12 +2101,37 @@ async fn search_duckduckgo_images(
     hits
 }
 
+fn hash_url_key(url: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in url.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 async fn download_and_normalize_image(
     client: &reqwest::Client,
     ffmpeg_bin: &Path,
     visual_cache_dir: &Path,
     hit: &RemoteImageHit,
 ) -> Option<VisualCandidate> {
+    let url_key = hash_url_key(&hit.url);
+    for ext in ["jpg", "png"] {
+        let cached = visual_cache_dir.join(format!("vis_url_{url_key}.{ext}"));
+        if cached.is_file() && fs::metadata(&cached).map(|m| m.len() > 2048).unwrap_or(false) {
+            return Some(VisualCandidate {
+                id: format!("url_{url_key}"),
+                title: hit.title.clone(),
+                image_url: hit.url.clone(),
+                local_path: cached.to_string_lossy().to_string(),
+                source_name: hit.source_name.clone(),
+                width: hit.width,
+                height: hit.height,
+            });
+        }
+    }
+
     let resp = client.get(&hit.url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -2078,7 +2150,7 @@ async fn download_and_normalize_image(
         return None;
     }
 
-    let id = Uuid::new_v4().to_string();
+    let tmp_id = Uuid::new_v4().to_string();
     let is_png = content_type.contains("png") || hit.url.to_lowercase().contains(".png");
     let raw_ext = if is_png {
         "png"
@@ -2087,13 +2159,14 @@ async fn download_and_normalize_image(
     } else {
         "img"
     };
-    let raw_path = visual_cache_dir.join(format!("raw_{id}.{raw_ext}"));
+    let raw_path = visual_cache_dir.join(format!("raw_{tmp_id}.{raw_ext}"));
     if fs::write(&raw_path, &bytes).is_err() {
         return None;
     }
 
     let out_ext = if is_png { "png" } else { "jpg" };
-    let out_path = visual_cache_dir.join(format!("vis_{id}.{out_ext}"));
+    let out_path = visual_cache_dir.join(format!("vis_url_{url_key}.{out_ext}"));
+    let tmp_out = visual_cache_dir.join(format!("tmp_vis_{tmp_id}.{out_ext}"));
     let vf = "scale='min(900,iw)':'min(900,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
     let mut cmd = create_tokio_command(ffmpeg_bin);
@@ -2103,18 +2176,22 @@ async fn download_and_normalize_image(
     if !is_png {
         cmd.args(["-q:v", "3"]);
     }
-    cmd.arg(&out_path);
+    cmd.arg(&tmp_out);
 
     let status = cmd.status().await.ok();
     let _ = fs::remove_file(&raw_path);
 
-    if !status.map(|s| s.success()).unwrap_or(false) || !out_path.exists() {
-        let _ = fs::remove_file(&out_path);
+    if !status.map(|s| s.success()).unwrap_or(false) || !tmp_out.exists() {
+        let _ = fs::remove_file(&tmp_out);
+        return None;
+    }
+    if fs::rename(&tmp_out, &out_path).is_err() && !out_path.exists() {
+        let _ = fs::remove_file(&tmp_out);
         return None;
     }
 
     Some(VisualCandidate {
-        id,
+        id: format!("url_{url_key}"),
         title: hit.title.clone(),
         image_url: hit.url.clone(),
         local_path: out_path.to_string_lossy().to_string(),
@@ -2253,15 +2330,22 @@ async fn search_candidates_for_query(
 ) -> Vec<VisualCandidate> {
     let p_key = pexels_key.unwrap_or("");
     let u_key = unsplash_key.unwrap_or("");
-    let (pexels, unsplash, bing, ddg, wp_en, wp_id, commons) = tokio::join!(
-        search_pexels_images(client, query, p_key, category),
-        search_unsplash_images(client, query, u_key, category),
-        search_bing_images(client, query, category),
-        search_duckduckgo_images(client, query, category),
-        search_wikipedia_images(client, "en", query, category),
-        search_wikipedia_images(client, "id", query, category),
-        search_wikimedia_commons(client, query, category)
+    let (pexels_r, unsplash_r, bing_r, ddg_r, wp_en_r, wp_id_r, commons_r) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(3800), search_pexels_images(client, query, p_key, category)),
+        tokio::time::timeout(Duration::from_millis(3800), search_unsplash_images(client, query, u_key, category)),
+        tokio::time::timeout(Duration::from_millis(3800), search_bing_images(client, query, category)),
+        tokio::time::timeout(Duration::from_millis(2500), search_duckduckgo_images(client, query, category)),
+        tokio::time::timeout(Duration::from_millis(3800), search_wikipedia_images(client, "en", query, category)),
+        tokio::time::timeout(Duration::from_millis(3800), search_wikipedia_images(client, "id", query, category)),
+        tokio::time::timeout(Duration::from_millis(3800), search_wikimedia_commons(client, query, category))
     );
+    let pexels = pexels_r.unwrap_or_default();
+    let unsplash = unsplash_r.unwrap_or_default();
+    let bing = bing_r.unwrap_or_default();
+    let ddg = ddg_r.unwrap_or_default();
+    let wp_en = wp_en_r.unwrap_or_default();
+    let wp_id = wp_id_r.unwrap_or_default();
+    let commons = commons_r.unwrap_or_default();
 
     let mut merged: Vec<RemoteImageHit> = Vec::new();
     let mut seen_urls = HashSet::new();
@@ -2284,18 +2368,18 @@ async fn search_candidates_for_query(
 
     merged.sort_by(|a, b| b.score.cmp(&a.score));
 
-    let mut candidates = Vec::new();
-    let fetch_slice = &merged[..merged.len().min(limit * 3 + 2)];
-    for hit in fetch_slice {
-        if candidates.len() >= limit {
-            break;
-        }
-        if let Some(cand) =
-            download_and_normalize_image(client, ffmpeg_bin, visual_cache_dir, hit).await
-        {
-            candidates.push(cand);
-        }
-    }
+    let fetch_slice = &merged[..merged.len().min((limit + 2).min(6))];
+    let dl_tasks = fetch_slice.iter().map(|hit| async move {
+        tokio::time::timeout(
+            Duration::from_secs(7),
+            download_and_normalize_image(client, ffmpeg_bin, visual_cache_dir, hit),
+        )
+        .await
+        .ok()
+        .flatten()
+    });
+    let mut candidates: Vec<VisualCandidate> = join_all(dl_tasks).await.into_iter().flatten().collect();
+    candidates.truncate(limit);
     candidates
 }
 
@@ -2368,7 +2452,7 @@ async fn score_candidate_with_vision(
             "options": {
                 "temperature": 0.1,
                 "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
-                "num_predict": if is_thinking { 220 } else { 90 }
+                "num_predict": if is_thinking { 95 } else { 70 }
             }
         });
         if is_thinking {
@@ -2388,7 +2472,7 @@ async fn score_candidate_with_vision(
             "/api/generate",
             &payload,
             vision_model,
-            Some(30),
+            Some(20),
             cancel,
             live_ctx,
         )
@@ -2538,7 +2622,7 @@ async fn rerank_grid_with_vision(
             "options": {
                 "temperature": 0.1,
                 "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
-                "num_predict": if is_thinking { 260 } else { 140 }
+                "num_predict": if is_thinking { 120 } else { 95 }
             }
         });
         if is_thinking {
@@ -2557,7 +2641,7 @@ async fn rerank_grid_with_vision(
             "/api/generate",
             &payload,
             vision_model,
-            Some(35),
+            Some(25),
             cancel,
             live_ctx,
         )
@@ -3137,11 +3221,29 @@ pub async fn generate_visual_sfx_overlays(
     let unsplash_key = request.unsplash_access_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let allow_ai_img_fallback = request.ai_image_gen_fallback.unwrap_or(false) && use_openai;
 
-    let mut model_used_label = "Smart Keyword Analyzer".to_string();
+    let mut model_used_label = "Suggest Word Direct".to_string();
     let mut topic_summary = request.director_rules.as_deref().unwrap_or("").trim().to_string();
     let mut ai_judged = false;
-    let suggested_list = request.suggested_words.clone().unwrap_or_default();
-    let plans = if let Some(ref model_name) = chosen_model {
+    let suggested_list: Vec<String> = request
+        .suggested_words
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let use_fast_suggest_only = suggested_list.len() >= 3;
+    let mut plans = if use_fast_suggest_only {
+        emit_visual_progress(
+            &app,
+            21,
+            &format!("Memetakan {} Suggest Word langsung ke timestamp VO & caption...", suggested_list.len()),
+            false,
+            None,
+        );
+        Vec::new()
+    } else if let Some(ref model_name) = chosen_model {
+        model_used_label = "Smart Keyword Analyzer".to_string();
         if !use_openai {
             prepare_gpu_vram_for_model(model_name).await;
         }
@@ -3195,6 +3297,7 @@ pub async fn generate_visual_sfx_overlays(
             fallback_extract_keywords(&request.cues, min_start_sec)
         }
     } else {
+        model_used_label = "Smart Keyword Analyzer".to_string();
         emit_visual_progress(
             &app,
             22,
@@ -3209,12 +3312,13 @@ pub async fn generate_visual_sfx_overlays(
         return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
     }
 
-    let mut plans = if !ai_judged && plans.is_empty() {
-        fallback_extract_keywords(&request.cues, min_start_sec)
-    } else {
-        plans
-    };
+    if !use_fast_suggest_only && !ai_judged && plans.is_empty() {
+        plans = fallback_extract_keywords(&request.cues, min_start_sec);
+    }
     merge_suggested_keyword_plans(&request.cues, &suggested_list, &mut plans, min_start_sec);
+    if use_fast_suggest_only && plans.is_empty() {
+        plans = fallback_extract_keywords(&request.cues, min_start_sec);
+    }
 
     let mut raw_matched: Vec<MatchedVisualPlan> = Vec::new();
     for plan in &plans {
@@ -3337,7 +3441,7 @@ pub async fn generate_visual_sfx_overlays(
     }
 
     let total_plans = resolved_windows.len().max(1);
-    let cand_limit = if chosen_vision_model.is_some() { 4 } else { 3 };
+    let cand_limit = 3;
 
     emit_visual_progress(
         &app,
@@ -3382,7 +3486,14 @@ pub async fn generate_visual_sfx_overlays(
         }
     });
 
-    let mut prefetched_windows = tokio::select! {
+    let vram_prep_fut = async {
+        if !use_openai {
+            if let Some(ref vm) = chosen_vision_model {
+                prepare_gpu_vram_for_model(vm).await;
+            }
+        }
+    };
+    let (mut prefetched_windows, _) = tokio::select! {
         _ = cancel_tok.cancelled() => {
             if !use_openai {
                 if let Some(ref vm) = chosen_vision_model {
@@ -3391,7 +3502,7 @@ pub async fn generate_visual_sfx_overlays(
             }
             return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
         }
-        res = join_all(search_tasks) => res,
+        res = async { tokio::join!(join_all(search_tasks), vram_prep_fut) } => res,
     };
     prefetched_windows.sort_by_key(|(idx, _, _, _, _)| *idx);
 
@@ -3399,12 +3510,6 @@ pub async fn generate_visual_sfx_overlays(
     let mut sfx_clips = Vec::new();
     let mut used_urls = HashSet::new();
     let mut vision_verified_any = false;
-
-    if !use_openai {
-        if let Some(ref vm) = chosen_vision_model {
-            prepare_gpu_vram_for_model(vm).await;
-        }
-    }
 
     for (idx, plan, start, end, initial_cands) in prefetched_windows.into_iter() {
         if cancel_tok.is_cancelled() {
@@ -3528,7 +3633,7 @@ pub async fn generate_visual_sfx_overlays(
             let mut final_best_score = best_score;
             let mut final_best_rel = best_rel;
 
-            if eval_ok && (!best_rel || best_score < 5.2) && !tried_fallback {
+            if eval_ok && !best_rel && best_score < 4.0 && !tried_fallback {
                 let retry_q = plan
                     .fallback_query
                     .as_deref()

@@ -71,7 +71,8 @@ const QUICK_CAP_STOPWORDS = new Set([
   "tidak", "bukan", "sangat", "lebih", "bisa", "dapat", "sebagai", "seperti",
   "ketika", "saat", "jika", "maka", "tapi", "namun", "serta", "sejak", "zaman",
   "menariknya", "sejarahnya", "termasuk", "terutama", "kemudian", "hingga",
-  "kini", "black", "truffle", "selain", "bahkan", "welcome", "series",
+  "kini", "selain", "bahkan", "welcome", "series", "seris", "makanan", "mewah",
+  "hidangan", "istimewa", "pusat", "penghasil", "peradaban", "kuno", "elite",
 ]);
 
 function findWordMatchInCues(

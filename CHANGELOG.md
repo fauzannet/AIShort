@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.4] - 2026-12-09
+### Pembaruan Utama
+- **Percepatan Auto Gambar & Mode Cepat Suggest Word**: Mengubah unduhan kandidat gambar menjadi paralel (`join_all`) lengkap dengan cache hash URL (`vis_url_{hash}`) agar proses Regenerate tidak mengunduh & memproses ulang gambar yang sama, memasang timeout ketat tiap scraper (`2.5s–3.8s`), menjalankan preload VRAM Vision bersamaan dengan pengunduhan kandidat, serta memetakan langsung daftar `>= 3` **Suggest Word** ke timestamp VO tanpa melewati antrean LLM evaluasi transkrip yang lambat.
+- **Vision AI & Kualitas Gambar Lebih Tajam**: Menurunkan `cand_limit` ke `3`, memangkas `num_predict` & timeout Vision Grid 2×2, hanya menjalankan retry Vision kedua jika gambar pertama tidak relevan dan skor `< 4.0`, menaikkan filter Bing ke `imagesize-large`, serta memperketat penalti diagram/vector (`-220`).
+- **Penyaring Kata Benda Konkret & Tempat Anti-Filler**: Menambahkan validator `is_generic_category_or_role_word`, `is_adjective_or_descriptor_word`, dan `is_non_concrete_token` beserta pembaruan prompt & fallback agar Auto Gambar otomatis menolak frasa kategori/sifat abstrak seperti `"series makanan"`, `"hidangan istimewa"`, `"pusat penghasil"`, atau `"kaum elite"` tanpa memblokir kata wajib dari user.
+
 ## [v1.3.3] - 2026-12-09
 ### Pembaruan Utama
 - **Presisi Timestamp VO & Normalisasi Aksen Auto Gambar**: Memperketat `resolve_precise_word_timing` agar tidak lagi menempelkan kata kunci ke cue yang keliru (menambah kecocokan `contextSentence` di seluruh transkrip, anchor `[idx@detik]`, serta membuang item jika kata tidak ada di VO), menambahkan pelipatan aksen Latin (`Périgord` ↔ `Perigord`), dan menurunkan batas jarak antar gambar (`0.75s`) supaya entitas berdekatan seperti `pohon ek` → `hazelnut` dan `Yunani` → `Romawi` tampil lengkap sesuai ucapan.
