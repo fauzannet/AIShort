@@ -1758,6 +1758,16 @@ fn is_low_quality_host_or_url(url: &str) -> bool {
         || lower.contains("temu.com")
         || lower.contains("tenor.com")
         || lower.contains("giphy.com")
+        || lower.contains("pngwing")
+        || lower.contains("pngegg")
+        || lower.contains("cleanpng")
+        || lower.contains("kindpng")
+        || lower.contains("imgbin")
+        || lower.contains("klook.com")
+        || lower.contains("slideshare")
+        || lower.contains("scribd")
+        || lower.contains("studocu")
+        || lower.contains("brainly")
         || lower.contains("favicon")
         || lower.contains("sprite")
         || lower.contains("avatar")
@@ -1817,6 +1827,50 @@ fn strip_query_fluff(query: &str, category: &str) -> String {
     }
 }
 
+fn is_indonesian_query_wrapper(tok: &str) -> bool {
+    matches!(
+        tok,
+        "suku" | "masyarakat" | "penduduk" | "warga" | "bangsa" | "kaum"
+            | "tradisi" | "budaya" | "sejarah" | "kerajaan" | "kekaisaran"
+            | "wilayah" | "daerah" | "negara" | "kota" | "kawasan"
+            | "pohon" | "jamur" | "bunga" | "buah" | "hewan" | "burung" | "ikan"
+            | "foto" | "gambar" | "ilustrasi" | "orang" | "tentang"
+    )
+}
+
+fn strip_indonesian_query_wrappers(query: &str) -> String {
+    let mut kept = Vec::new();
+    for raw in query.split_whitespace() {
+        let low = clean_token(raw);
+        if low.is_empty() || is_indonesian_query_wrapper(&low) {
+            continue;
+        }
+        kept.push(raw.trim_matches(|c: char| c == ',' || c == ';'));
+    }
+    if kept.is_empty() {
+        query.trim().to_string()
+    } else {
+        kept.join(" ")
+    }
+}
+
+fn hit_meta_matches_token(meta_tokens: &[String], meta_joined: &str, tok: &str) -> bool {
+    if meta_joined.contains(tok) {
+        return true;
+    }
+    if tok.len() >= 5 {
+        let prefix: String = tok.chars().take(tok.len() - 1).collect();
+        if prefix.len() >= 4
+            && meta_tokens
+                .iter()
+                .any(|mt| mt.len() >= 4 && (mt.starts_with(&prefix) || prefix.starts_with(mt)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn score_image_hit(
     title: &str,
     url: &str,
@@ -1825,19 +1879,6 @@ fn score_image_hit(
     height: u32,
     query: &str,
     category: &str,
-) -> i32 {
-    score_image_hit_with_mode(title, url, source_name, width, height, query, category, false)
-}
-
-fn score_image_hit_with_mode(
-    title: &str,
-    url: &str,
-    source_name: &str,
-    width: u32,
-    height: u32,
-    query: &str,
-    category: &str,
-    allow_unmatched: bool,
 ) -> i32 {
     if width < 260 || height < 180 || is_low_quality_host_or_url(url) {
         return -500;
@@ -1850,6 +1891,11 @@ fn score_image_hit_with_mode(
     let title_lower = fold_latin_accents(title).to_lowercase();
     let url_lower = fold_latin_accents(url).to_lowercase();
     let combined_meta = format!("{title_lower} {url_lower}");
+    let meta_tokens: Vec<String> = combined_meta
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| s.len() >= 3)
+        .map(str::to_string)
+        .collect();
 
     if category == "map"
         && (combined_meta.contains("flag_of")
@@ -1865,36 +1911,38 @@ fn score_image_hit_with_mode(
     let mut score = 45;
     let mut subject_matches = 0usize;
     let mut core_count = 0usize;
+    let mut entity_matches = 0usize;
+    let mut entity_count = 0usize;
 
     for tok in query.split_whitespace() {
         let t = clean_token(tok);
         if t.len() < 3 {
             continue;
         }
-        let is_match = title_lower.contains(&t) || url_lower.contains(&t);
+        let is_match = hit_meta_matches_token(&meta_tokens, &combined_meta, &t);
         if !is_query_fluff_word(&t) {
             core_count += 1;
             if is_match {
                 subject_matches += 1;
                 score += 34;
             }
+            if !is_indonesian_query_wrapper(&t) {
+                entity_count += 1;
+                if is_match {
+                    entity_matches += 1;
+                    score += 18;
+                }
+            }
         } else if is_match {
             score += 8;
         }
     }
 
-    if core_count > 0 && subject_matches == 0 {
-        if !allow_unmatched {
-            if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
-                return -400;
-            }
-            return -250;
+    if (entity_count > 0 && entity_matches == 0) || (core_count > 0 && subject_matches == 0) {
+        if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
+            return -400;
         }
-        score = if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
-            8
-        } else {
-            18
-        };
+        return -250;
     }
 
     if combined_meta.contains("slideshare")
@@ -1914,6 +1962,10 @@ fn score_image_hit_with_mode(
         || combined_meta.contains("pptx")
         || combined_meta.contains("flowchart")
         || combined_meta.contains("infografis")
+        || combined_meta.contains("tutorial")
+        || combined_meta.contains("pelatihan")
+        || combined_meta.contains("media massa")
+        || combined_meta.contains("microsoft word")
     {
         score -= 350;
     }
@@ -1986,14 +2038,23 @@ async fn search_wikipedia_images(
     query: &str,
     category: &str,
 ) -> Vec<RemoteImageHit> {
-    let clean_q = strip_query_fluff(query, category);
+    let base_q = strip_query_fluff(query, category);
+    let clean_q = if lang == "en" {
+        strip_indonesian_query_wrappers(&base_q)
+    } else {
+        base_q
+    };
     let encoded = encode_uri_component(&clean_q);
     let url = format!(
-        "https://{lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={encoded}&gsrlimit=4&prop=pageimages&pithumbsize=900&format=json"
+        "https://{lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={encoded}&gsrlimit=5&prop=pageimages&pithumbsize=900&format=json"
     );
     let Ok(resp) = client
         .get(&url)
-        .header("Api-User-Agent", "AIShort/1.3.5")
+        .header(
+            reqwest::header::USER_AGENT,
+            "AIShort/1.3.7 (https://github.com/fauzannet/AIShort)",
+        )
+        .header("Api-User-Agent", "AIShort/1.3.7 (https://github.com/fauzannet/AIShort)")
         .send()
         .await
     else {
@@ -2045,14 +2106,18 @@ async fn search_wikimedia_commons(
     query: &str,
     category: &str,
 ) -> Vec<RemoteImageHit> {
-    let clean_q = strip_query_fluff(query, category);
+    let clean_q = strip_indonesian_query_wrappers(&strip_query_fluff(query, category));
     let encoded = encode_uri_component(&clean_q);
     let url = format!(
         "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={encoded}&gsrlimit=8&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=900&format=json"
     );
     let Ok(resp) = client
         .get(&url)
-        .header("Api-User-Agent", "AIShort/1.3.5")
+        .header(
+            reqwest::header::USER_AGENT,
+            "AIShort/1.3.7 (https://github.com/fauzannet/AIShort)",
+        )
+        .header("Api-User-Agent", "AIShort/1.3.7 (https://github.com/fauzannet/AIShort)")
         .send()
         .await
     else {
@@ -2133,24 +2198,9 @@ async fn search_bing_images(
     query: &str,
     category: &str,
 ) -> Vec<RemoteImageHit> {
-    search_bing_images_inner(client, query, category, true, false).await
-}
-
-async fn search_bing_images_inner(
-    client: &reqwest::Client,
-    query: &str,
-    category: &str,
-    large_only: bool,
-    allow_unmatched: bool,
-) -> Vec<RemoteImageHit> {
     let encoded = encode_uri_component(query);
-    let size_filter = if large_only {
-        "&qft=+filterui:imagesize-large"
-    } else {
-        ""
-    };
     let url = format!(
-        "https://www.bing.com/images/async?q={encoded}&first=0&count=16{size_filter}&adlt=moderate"
+        "https://www.bing.com/images/async?q={encoded}&first=0&count=16&qft=+filterui:imagesize-large&adlt=moderate"
     );
     let Ok(resp) = client
         .get(&url)
@@ -2184,16 +2234,7 @@ async fn search_bing_images_inner(
                     .to_string();
                 let w = val.get("mw").and_then(|n| n.as_u64()).unwrap_or(640) as u32;
                 let h = val.get("mh").and_then(|n| n.as_u64()).unwrap_or(480) as u32;
-                let sc = score_image_hit_with_mode(
-                    &title,
-                    &img_url,
-                    "Bing Web",
-                    w,
-                    h,
-                    query,
-                    category,
-                    allow_unmatched,
-                );
+                let sc = score_image_hit(&title, &img_url, "Bing Web", w, h, query, category);
                 if sc > 0 && is_supported_image_url(&img_url) {
                     hits.push(RemoteImageHit {
                         title,
@@ -2236,15 +2277,6 @@ async fn search_duckduckgo_images(
     client: &reqwest::Client,
     query: &str,
     category: &str,
-) -> Vec<RemoteImageHit> {
-    search_duckduckgo_images_inner(client, query, category, false).await
-}
-
-async fn search_duckduckgo_images_inner(
-    client: &reqwest::Client,
-    query: &str,
-    category: &str,
-    allow_unmatched: bool,
 ) -> Vec<RemoteImageHit> {
     let encoded = encode_uri_component(query);
     let init_url = format!("https://duckduckgo.com/?q={encoded}&iax=images&ia=images");
@@ -2289,16 +2321,7 @@ async fn search_duckduckgo_images_inner(
                 .to_string();
             let w = r.get("width").and_then(|n| n.as_u64()).unwrap_or(600) as u32;
             let h = r.get("height").and_then(|n| n.as_u64()).unwrap_or(450) as u32;
-            let sc = score_image_hit_with_mode(
-                &title,
-                &img_url,
-                "Web Search",
-                w,
-                h,
-                query,
-                category,
-                allow_unmatched,
-            );
+            let sc = score_image_hit(&title, &img_url, "Web Search", w, h, query, category);
             if sc > 0 && is_supported_image_url(&img_url) {
                 hits.push(RemoteImageHit {
                     title,
@@ -2308,6 +2331,69 @@ async fn search_duckduckgo_images_inner(
                     height: h,
                     score: sc,
                 });
+            }
+        }
+    }
+    hits
+}
+
+async fn search_openverse_images(
+    client: &reqwest::Client,
+    query: &str,
+    category: &str,
+) -> Vec<RemoteImageHit> {
+    let clean_q = strip_indonesian_query_wrappers(&strip_query_fluff(query, category));
+    let encoded = encode_uri_component(&clean_q);
+    let url = format!(
+        "https://api.openverse.org/v1/images/?q={encoded}&page_size=10&mature=false"
+    );
+    let Ok(resp) = client
+        .get(&url)
+        .header(
+            reqwest::header::USER_AGENT,
+            "AIShort/1.3.7 (https://github.com/fauzannet/AIShort)",
+        )
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    if let Some(results) = val.get("results").and_then(|r| r.as_array()) {
+        for r in results.iter().take(10) {
+            let title = r
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&clean_q)
+                .to_string();
+            let img_url = r
+                .get("thumbnail")
+                .or_else(|| r.get("url"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string();
+            let w = r.get("width").and_then(|n| n.as_u64()).unwrap_or(800) as u32;
+            let h = r.get("height").and_then(|n| n.as_u64()).unwrap_or(600) as u32;
+            if is_supported_image_url(&img_url) {
+                let sc = score_image_hit(&title, &img_url, "Openverse", w, h, &clean_q, category);
+                if sc > 0 {
+                    hits.push(RemoteImageHit {
+                        title,
+                        url: img_url,
+                        source_name: "Openverse".to_string(),
+                        width: w,
+                        height: h,
+                        score: sc + 18,
+                    });
+                }
             }
         }
     }
@@ -2345,15 +2431,21 @@ async fn download_and_normalize_image(
         }
     }
 
-    let resp = client
-        .get(&hit.url)
-        .header(
-            reqwest::header::ACCEPT,
-            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        )
-        .send()
-        .await
-        .ok()?;
+    let url_low = hit.url.to_lowercase();
+    let mut req = client.get(&hit.url).header(
+        reqwest::header::ACCEPT,
+        "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    );
+    if url_low.contains("wikimedia.org")
+        || url_low.contains("wikipedia.org")
+        || url_low.contains("openverse")
+    {
+        req = req.header(
+            reqwest::header::USER_AGENT,
+            "AIShort/1.3.7 (https://github.com/fauzannet/AIShort)",
+        );
+    }
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2555,9 +2647,10 @@ async fn search_candidates_for_query(
 ) -> Vec<VisualCandidate> {
     let p_key = pexels_key.unwrap_or("");
     let u_key = unsplash_key.unwrap_or("");
-    let (pexels_r, unsplash_r, bing_r, ddg_r, wp_en_r, wp_id_r, commons_r) = tokio::join!(
+    let (pexels_r, unsplash_r, openverse_r, bing_r, ddg_r, wp_en_r, wp_id_r, commons_r) = tokio::join!(
         tokio::time::timeout(Duration::from_millis(3800), search_pexels_images(client, query, p_key, category)),
         tokio::time::timeout(Duration::from_millis(3800), search_unsplash_images(client, query, u_key, category)),
+        tokio::time::timeout(Duration::from_millis(3800), search_openverse_images(client, query, category)),
         tokio::time::timeout(Duration::from_millis(3800), search_bing_images(client, query, category)),
         tokio::time::timeout(Duration::from_millis(2500), search_duckduckgo_images(client, query, category)),
         tokio::time::timeout(Duration::from_millis(3800), search_wikipedia_images(client, "en", query, category)),
@@ -2566,6 +2659,7 @@ async fn search_candidates_for_query(
     );
     let pexels = pexels_r.unwrap_or_default();
     let unsplash = unsplash_r.unwrap_or_default();
+    let openverse = openverse_r.unwrap_or_default();
     let bing = bing_r.unwrap_or_default();
     let ddg = ddg_r.unwrap_or_default();
     let wp_en = wp_en_r.unwrap_or_default();
@@ -2577,10 +2671,11 @@ async fn search_candidates_for_query(
     for hit in pexels
         .into_iter()
         .chain(unsplash.into_iter())
-        .chain(bing.into_iter())
+        .chain(openverse.into_iter())
+        .chain(commons.into_iter())
         .chain(wp_en.into_iter())
         .chain(wp_id.into_iter())
-        .chain(commons.into_iter())
+        .chain(bing.into_iter())
         .chain(ddg.into_iter())
     {
         if exclude_urls.map(|s| s.contains(&hit.url)).unwrap_or(false) {
@@ -3357,46 +3452,25 @@ pub async fn search_visual_candidates(
     .await;
 
     if candidates.len() < max_items {
-        let mut seen_urls: HashSet<String> =
-            candidates.iter().map(|c| c.image_url.clone()).collect();
-        let clean_q = strip_query_fluff(trimmed, cat);
-        let fallback_q = if clean_q.is_empty() { trimmed } else { clean_q.as_str() };
-        let (bing_relaxed, ddg_relaxed) = tokio::join!(
-            tokio::time::timeout(
-                Duration::from_millis(3800),
-                search_bing_images_inner(&client, fallback_q, cat, false, true)
-            ),
-            tokio::time::timeout(
-                Duration::from_millis(2800),
-                search_duckduckgo_images_inner(&client, fallback_q, cat, true)
+        let stripped_q = strip_indonesian_query_wrappers(&strip_query_fluff(trimmed, cat));
+        if !stripped_q.is_empty() && !stripped_q.eq_ignore_ascii_case(trimmed) {
+            let seen_urls: HashSet<String> =
+                candidates.iter().map(|c| c.image_url.clone()).collect();
+            let extra = search_candidates_for_query(
+                &client,
+                &ffmpeg_bin,
+                &visual_cache_dir,
+                &stripped_q,
+                cat,
+                max_items.saturating_sub(candidates.len()),
+                Some(&seen_urls),
+                pexels_ref,
+                unsplash_ref,
             )
-        );
-        let mut extra_hits: Vec<RemoteImageHit> = Vec::new();
-        for hit in bing_relaxed
-            .unwrap_or_default()
-            .into_iter()
-            .chain(ddg_relaxed.unwrap_or_default().into_iter())
-        {
-            if seen_urls.insert(hit.url.clone()) {
-                extra_hits.push(hit);
-            }
+            .await;
+            candidates.extend(extra);
+            candidates.truncate(max_items);
         }
-        extra_hits.sort_by(|a, b| b.score.cmp(&a.score));
-        let needed = max_items.saturating_sub(candidates.len());
-        let extra_slice = &extra_hits[..extra_hits.len().min((needed * 2 + 2).min(8))];
-        let dl_tasks = extra_slice.iter().map(|hit| async {
-            tokio::time::timeout(
-                Duration::from_secs(7),
-                download_and_normalize_image(&client, &ffmpeg_bin, &visual_cache_dir, hit),
-            )
-            .await
-            .ok()
-            .flatten()
-        });
-        let extra_cands: Vec<VisualCandidate> =
-            join_all(dl_tasks).await.into_iter().flatten().collect();
-        candidates.extend(extra_cands);
-        candidates.truncate(max_items);
     }
 
     Ok(candidates)

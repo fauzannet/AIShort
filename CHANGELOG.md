@@ -2,6 +2,10 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.7] - 2026-12-10
+### Pembaruan Utama
+- **Perbaikan Akurasi Pencarian Gambar (Wikimedia HTTP 429, Openverse & Anti-Decoy Bing)**: Menambahkan `User-Agent` resmi (`AIShort/1.3.7`) pada `download_and_normalize_image`, `search_wikipedia_images`, dan `search_wikimedia_commons` agar pengunduhan foto Wikimedia tidak lagi terkena `HTTP 429`, menambahkan sumber foto baru **Openverse API** (`search_openverse_images`), menambahkan normalisasi kata pengantar Indonesia (`strip_indonesian_query_wrappers` & `hit_meta_matches_token` sehingga `"Suku Aztec"` akurat mencocokkan `"Aztec"`/`"Aztek"`), memblokir host clipart/slide di `is_low_quality_host_or_url`, dan menghapus mode *fallback* `allow_unmatched` Bing/DDG agar kartu meleset tidak ikut masuk ke kandidat.
+
 ## [v1.3.6] - 2026-12-10
 ### Pembaruan Utama
 - **Perbaikan Edit Konteks Gambar & Tambah Gambar Manual**: Menyinkronkan langsung input **Konteks / Label** dan **Cari Gambar** ke state store agar teks tidak kembali seperti semula saat di-unselect, menambahkan form **Tambah Gambar Manual (Cari Otomatis)** (`addManualVisualCueWithSearch`) di tab **Gambar** & panel kanan, menyaring slide materi/presentasi (`score_image_hit_with_mode`), menambahkan mode *fallback* pencarian (`search_visual_candidates` + `format=yuvj420p`), serta menampilkan placeholder aman saat gambar overlay belum terpilih.
