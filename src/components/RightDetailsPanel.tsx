@@ -16,8 +16,10 @@ import {
   Image as ImageIcon,
   Info,
   Layers,
+  Loader2,
   Lock,
   Palette,
+  Plus,
   RefreshCw,
   RotateCw,
   Scissors,
@@ -38,6 +40,7 @@ import type {
   SubtitleAnimMode,
   SubtitleBgStyle,
   TextBgStyle,
+  VisualAnimMode,
 } from "../types/editor";
 import { formatBytes, formatShortDuration } from "../lib/formatters";
 import { EditableNumber } from "./EditableNumber";
@@ -83,6 +86,7 @@ export const RightDetailsPanel: React.FC = () => {
     setModelManagerOpen,
     runAutoGenerateSubtitles,
     runAutoGenerateVisualSfx,
+    addManualVisualCueWithSearch,
     searchAndUpdateVisualCandidates,
     changeVisualSfxType,
     updateVisualCue,
@@ -175,6 +179,7 @@ export const RightDetailsPanel: React.FC = () => {
       setModelManagerOpen: s.setModelManagerOpen,
       runAutoGenerateSubtitles: s.runAutoGenerateSubtitles,
       runAutoGenerateVisualSfx: s.runAutoGenerateVisualSfx,
+      addManualVisualCueWithSearch: s.addManualVisualCueWithSearch,
       searchAndUpdateVisualCandidates: s.searchAndUpdateVisualCandidates,
       changeVisualSfxType: s.changeVisualSfxType,
       updateVisualCue: s.updateVisualCue,
@@ -247,15 +252,37 @@ export const RightDetailsPanel: React.FC = () => {
     selectedSubtitleIds.length;
   const isBulkMode = totalSelectedCount > 1;
 
-  const [visualQueryInput, setVisualQueryInput] = useState("");
   const [searchingVisual, setSearchingVisual] = useState(false);
+  const [visualSearchMsg, setVisualSearchMsg] = useState<string | null>(null);
+  const [manualVisualInput, setManualVisualInput] = useState("");
+  const [addingManualVisual, setAddingManualVisual] = useState(false);
   const [presetNameInput, setPresetNameInput] = useState("");
 
   useEffect(() => {
-    if (selectedVisual) {
-      setVisualQueryInput(selectedVisual.query || selectedVisual.keyword);
-    }
+    setVisualSearchMsg(null);
   }, [selectedVisual?.id]);
+
+  const runSelectedVisualSearch = () => {
+    if (!selectedVisual || searchingVisual) return;
+    const targetId = selectedVisual.id;
+    const rawQuery = selectedVisual.query ?? selectedVisual.keyword ?? "";
+    const effectiveQuery = rawQuery.trim() || selectedVisual.keyword.trim();
+    if (!effectiveQuery) {
+      setVisualSearchMsg("Masukkan kata kunci pencarian gambar terlebih dahulu.");
+      return;
+    }
+    setSearchingVisual(true);
+    setVisualSearchMsg(null);
+    void searchAndUpdateVisualCandidates(targetId, effectiveQuery)
+      .then((res) => {
+        if (!res.ok) {
+          setVisualSearchMsg(res.error ?? "Gagal mencari gambar.");
+        } else {
+          setVisualSearchMsg(null);
+        }
+      })
+      .finally(() => setSearchingVisual(false));
+  };
 
   const hasSelection = Boolean(
     isBulkMode ||
@@ -719,7 +746,7 @@ export const RightDetailsPanel: React.FC = () => {
                     [
                       { id: "pill", label: "Pill" },
                       { id: "outline", label: "Outline" },
-                      { id: "none", label: "Polos" },
+                      { id: "clean", label: "Shadow" },
                     ] as { id: TextBgStyle; label: string }[]
                   ).map((st) => (
                     <button
@@ -1379,114 +1406,461 @@ export const RightDetailsPanel: React.FC = () => {
             </div>
           </div>
         ) : selectedTextClip ? (
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-1.5">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
                 <Type className="h-3.5 w-3.5" />
                 <span>Teks Overlay</span>
               </div>
-              <button
-                onClick={() => deleteTextClip(selectedTextClip.id)}
-                className="rounded bg-[#242429] p-1 text-zinc-400 hover:text-rose-400"
-              >
-                <Trash2 className="h-3 w-3" />
-              </button>
+              <div className="flex items-center gap-1">
+                <span className="rounded bg-[#1d2824] border border-emerald-500/25 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300">
+                  {selectedTextClip.timelineStart.toFixed(1)}s – {selectedTextClip.timelineEnd.toFixed(1)}s
+                </span>
+                <button
+                  onClick={() => deleteTextClip(selectedTextClip.id)}
+                  title="Hapus teks overlay"
+                  className="rounded bg-[#242429] p-1 text-zinc-400 hover:text-rose-400 transition"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
             </div>
-            <div className="rounded-md border border-[#26262b] bg-[#141416] p-2.5 space-y-2.5 text-[11px]">
-              <input
-                type="text"
-                value={selectedTextClip.text}
-                onChange={(e) =>
-                  updateTextClip(selectedTextClip.id, { text: e.target.value }, false)
-                }
-                placeholder="Ketik teks..."
-                className="w-full rounded border border-[#2c2c32] bg-[#1b1b1f] px-2 py-1 text-xs text-white focus:border-emerald-400 focus:outline-none"
-              />
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-[10px] text-zinc-400">
-                  <span>Ukuran Font</span>
-                  <EditableNumber
-                    value={selectedTextClip.fontSize}
-                    min={24}
-                    max={88}
-                    suffix="px"
-                    onCommit={(v) =>
-                      updateTextClip(selectedTextClip.id, { fontSize: Math.round(v) })
-                    }
-                  />
+
+            <div className="rounded-lg border border-[#26262b] bg-[#141416] p-2.5 space-y-3 text-[11px]">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium text-zinc-400">Isi Teks</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateTextClip(selectedTextClip.id, {
+                          bold: selectedTextClip.bold === false,
+                        })
+                      }
+                      title="Tebal (Bold)"
+                      className={`h-5 w-5 rounded border text-[10px] font-bold transition ${
+                        selectedTextClip.bold !== false
+                          ? "border-emerald-400/70 bg-emerald-500/20 text-emerald-200"
+                          : "border-[#2c2c32] bg-[#1b1b1f] text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateTextClip(selectedTextClip.id, {
+                          italic: !selectedTextClip.italic,
+                        })
+                      }
+                      title="Miring (Italic)"
+                      className={`h-5 w-5 rounded border text-[10px] italic font-serif transition ${
+                        selectedTextClip.italic
+                          ? "border-emerald-400/70 bg-emerald-500/20 text-emerald-200"
+                          : "border-[#2c2c32] bg-[#1b1b1f] text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      I
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateTextClip(selectedTextClip.id, {
+                          uppercase: !selectedTextClip.uppercase,
+                        })
+                      }
+                      title="Huruf Kapital Semua"
+                      className={`h-5 px-1.5 rounded border text-[9px] font-semibold transition ${
+                        selectedTextClip.uppercase
+                          ? "border-emerald-400/70 bg-emerald-500/20 text-emerald-200"
+                          : "border-[#2c2c32] bg-[#1b1b1f] text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      AA
+                    </button>
+                  </div>
                 </div>
-                <input
-                  type="range"
-                  min={24}
-                  max={88}
-                  step={2}
-                  value={selectedTextClip.fontSize}
-                  onMouseDown={() => pushUndoSnapshot()}
+                <textarea
+                  rows={2}
+                  value={selectedTextClip.text}
+                  onFocus={() => pushUndoSnapshot()}
                   onChange={(e) =>
-                    updateTextClip(
-                      selectedTextClip.id,
-                      { fontSize: parseInt(e.target.value, 10) },
-                      false
-                    )
+                    updateTextClip(selectedTextClip.id, { text: e.target.value }, false)
                   }
-                  className="w-full accent-emerald-400 cursor-pointer"
+                  placeholder="Ketik teks overlay..."
+                  className="w-full rounded-md border border-[#2c2c32] bg-[#1b1b1f] px-2.5 py-1.5 text-xs text-white focus:border-emerald-400 focus:outline-none resize-none leading-snug"
                 />
               </div>
-              <div className="flex items-center justify-between gap-1">
-                <span className="text-[10px] text-zinc-400">Warna</span>
-                <div className="flex items-center gap-1.5">
-                  {["#ffffff", "#facc15", "#22d3ee", "#fb7185", "#4ade80"].map((c) => (
+
+              <div className="space-y-2 pt-2 border-t border-[#222228]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium text-zinc-400 shrink-0">Jenis Font</span>
+                  <select
+                    value={selectedTextClip.fontFamily ?? "Arial"}
+                    onChange={(e) =>
+                      updateTextClip(selectedTextClip.id, { fontFamily: e.target.value })
+                    }
+                    className="flex-1 min-w-0 rounded border border-[#2c2c32] bg-[#1b1b1f] px-2 py-1 text-[11px] text-zinc-100 focus:border-emerald-400 focus:outline-none"
+                  >
+                    <option value="Arial">Arial Modern</option>
+                    <option value="Segoe UI">Segoe UI Clean</option>
+                    <option value="Impact">Impact Tebal</option>
+                    <option value="Trebuchet MS">Trebuchet Dinamis</option>
+                    <option value="Georgia">Georgia Serif</option>
+                    <option value="Courier New">Courier Mono</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                    <span>Ukuran Font</span>
+                    <div className="flex items-center gap-1">
+                      {[
+                        { label: "S", size: 32 },
+                        { label: "M", size: 44 },
+                        { label: "L", size: 58 },
+                        { label: "XL", size: 72 },
+                      ].map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() =>
+                            updateTextClip(selectedTextClip.id, { fontSize: p.size })
+                          }
+                          className={`rounded px-1.5 py-0.5 text-[9px] font-semibold border transition ${
+                            Math.abs(selectedTextClip.fontSize - p.size) <= 2
+                              ? "border-emerald-400/70 bg-emerald-500/20 text-emerald-200"
+                              : "border-[#2c2c32] bg-[#1b1b1f] text-zinc-400 hover:text-white"
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                      <EditableNumber
+                        value={selectedTextClip.fontSize}
+                        min={20}
+                        max={96}
+                        suffix="px"
+                        onCommit={(v) =>
+                          updateTextClip(selectedTextClip.id, { fontSize: Math.round(v) })
+                        }
+                      />
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={20}
+                    max={96}
+                    step={2}
+                    value={selectedTextClip.fontSize}
+                    onMouseDown={() => pushUndoSnapshot()}
+                    onChange={(e) =>
+                      updateTextClip(
+                        selectedTextClip.id,
+                        { fontSize: parseInt(e.target.value, 10) },
+                        false
+                      )
+                    }
+                    className="w-full accent-emerald-400 cursor-pointer"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                    <span>Jarak Huruf</span>
+                    <EditableNumber
+                      value={selectedTextClip.letterSpacing ?? 0}
+                      min={0}
+                      max={10}
+                      suffix="px"
+                      onCommit={(v) =>
+                        updateTextClip(selectedTextClip.id, { letterSpacing: Math.round(v) })
+                      }
+                    />
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={10}
+                    step={1}
+                    value={selectedTextClip.letterSpacing ?? 0}
+                    onMouseDown={() => pushUndoSnapshot()}
+                    onChange={(e) =>
+                      updateTextClip(
+                        selectedTextClip.id,
+                        { letterSpacing: parseInt(e.target.value, 10) },
+                        false
+                      )
+                    }
+                    className="w-full accent-emerald-400 cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-2 border-t border-[#222228]">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                  <span className="font-medium">Warna Teks</span>
+                  <span className="font-mono uppercase text-[9px] text-zinc-300">
+                    {selectedTextClip.color || "#ffffff"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    "#ffffff",
+                    "#facc15",
+                    "#22d3ee",
+                    "#fb7185",
+                    "#4ade80",
+                    "#f97316",
+                    "#a78bfa",
+                    "#18181b",
+                  ].map((c) => (
                     <button
                       key={c}
-                      onClick={() =>
-                        updateTextClip(selectedTextClip.id, { color: c })
-                      }
+                      type="button"
+                      onClick={() => updateTextClip(selectedTextClip.id, { color: c })}
                       style={{ backgroundColor: c }}
-                      className={`h-4 w-4 rounded-full border ${
-                        selectedTextClip.color === c
-                          ? "border-white ring-1 ring-[#74a8b3]"
-                          : "border-zinc-600"
+                      className={`h-5 w-5 rounded-full border transition ${
+                        selectedTextClip.color.toLowerCase() === c
+                          ? "border-white ring-2 ring-emerald-400/70 scale-110"
+                          : "border-zinc-600 hover:scale-105"
                       }`}
                     />
                   ))}
+                  <label
+                    title="Pilih warna kustom"
+                    className="relative inline-flex h-5 w-6 cursor-pointer items-center justify-center rounded-md border border-[#32323a] bg-[#1b1b1f] text-[9px] text-zinc-300 hover:border-emerald-400 overflow-hidden"
+                  >
+                    <Palette className="h-3 w-3" />
+                    <input
+                      type="color"
+                      value={selectedTextClip.color || "#ffffff"}
+                      onChange={(e) =>
+                        updateTextClip(selectedTextClip.id, { color: e.target.value }, false)
+                      }
+                      className="absolute inset-0 opacity-0 cursor-pointer"
+                    />
+                  </label>
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-1">
-                {(
-                  [
-                    { id: "pill", label: "Pill Box" },
-                    { id: "outline", label: "Outline" },
-                    { id: "clean", label: "Shadow" },
-                  ] as { id: TextBgStyle; label: string }[]
-                ).map((st) => (
-                  <button
-                    key={st.id}
-                    onClick={() =>
-                      updateTextClip(selectedTextClip.id, { bgStyle: st.id })
-                    }
-                    className={`rounded py-1 text-[10px] font-medium border transition ${
-                      selectedTextClip.bgStyle === st.id
-                        ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-300"
-                        : "border-[#2c2c32] bg-[#1b1b1f] text-zinc-400 hover:text-white"
-                    }`}
-                  >
-                    {st.label}
-                  </button>
-                ))}
+
+              <div className="space-y-2 pt-2 border-t border-[#222228]">
+                <span className="text-[10px] font-medium text-zinc-400">Gaya Latar &amp; Tepi</span>
+                <div className="grid grid-cols-3 gap-1 rounded-md bg-[#101012] p-1 border border-[#24242a]">
+                  {(
+                    [
+                      { id: "pill", label: "Pill Box" },
+                      { id: "outline", label: "Outline" },
+                      { id: "clean", label: "Shadow" },
+                    ] as { id: TextBgStyle; label: string }[]
+                  ).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() =>
+                        updateTextClip(selectedTextClip.id, { bgStyle: st.id })
+                      }
+                      className={`rounded py-1 text-[10px] font-semibold transition ${
+                        selectedTextClip.bgStyle === st.id
+                          ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/50 shadow-sm"
+                          : "text-zinc-400 hover:text-white border border-transparent"
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+
+                {(selectedTextClip.bgStyle === "pill" || selectedTextClip.bgStyle === "outline") && (
+                  <div className="space-y-2 rounded-md border border-[#24242a] bg-[#111114] p-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] text-zinc-400">
+                        {selectedTextClip.bgStyle === "pill" ? "Warna Kotak" : "Warna Outline"}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {["#000000", "#ffffff", "#0f172a", "#0d9488", "#dc2626", "#2563eb"].map((bc) => (
+                          <button
+                            key={bc}
+                            type="button"
+                            onClick={() =>
+                              updateTextClip(selectedTextClip.id, { bgColor: bc })
+                            }
+                            style={{ backgroundColor: bc }}
+                            className={`h-4 w-4 rounded border transition ${
+                              (selectedTextClip.bgColor ?? "#000000").toLowerCase() === bc
+                                ? "border-white ring-1 ring-emerald-400"
+                                : "border-zinc-600"
+                            }`}
+                          />
+                        ))}
+                        <label
+                          title="Warna latar kustom"
+                          className="relative inline-flex h-4 w-5 cursor-pointer items-center justify-center rounded border border-[#32323a] bg-[#1b1b1f] text-zinc-300 overflow-hidden"
+                        >
+                          <Palette className="h-2.5 w-2.5" />
+                          <input
+                            type="color"
+                            value={selectedTextClip.bgColor ?? "#000000"}
+                            onChange={(e) =>
+                              updateTextClip(selectedTextClip.id, { bgColor: e.target.value }, false)
+                            }
+                            className="absolute inset-0 opacity-0 cursor-pointer"
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    {selectedTextClip.bgStyle === "pill" ? (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                          <span>Opasitas Kotak</span>
+                          <span className="font-mono text-zinc-300">
+                            {Math.round((selectedTextClip.bgOpacity ?? 0.72) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={20}
+                          max={95}
+                          step={5}
+                          value={Math.round((selectedTextClip.bgOpacity ?? 0.72) * 100)}
+                          onMouseDown={() => pushUndoSnapshot()}
+                          onChange={(e) =>
+                            updateTextClip(
+                              selectedTextClip.id,
+                              { bgOpacity: parseInt(e.target.value, 10) / 100 },
+                              false
+                            )
+                          }
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    ) : (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                          <span>Ketebalan Outline</span>
+                          <EditableNumber
+                            value={selectedTextClip.outlineWidth ?? 4}
+                            min={1}
+                            max={10}
+                            suffix="px"
+                            onCommit={(v) =>
+                              updateTextClip(selectedTextClip.id, { outlineWidth: Math.round(v) })
+                            }
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={1}
+                          max={10}
+                          step={1}
+                          value={selectedTextClip.outlineWidth ?? 4}
+                          onMouseDown={() => pushUndoSnapshot()}
+                          onChange={(e) =>
+                            updateTextClip(
+                              selectedTextClip.id,
+                              { outlineWidth: parseInt(e.target.value, 10) },
+                              false
+                            )
+                          }
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              <div className="flex items-center justify-between pt-1 border-t border-[#24242a] text-[10px] text-zinc-400">
-                <span>
-                  {selectedTextClip.timelineStart.toFixed(1)}s –{" "}
-                  {selectedTextClip.timelineEnd.toFixed(1)}s
-                </span>
-                <button
-                  onClick={() =>
-                    updateTextClip(selectedTextClip.id, { xPct: 50, yPct: 72 })
-                  }
-                  className="text-emerald-300 hover:underline"
-                >
-                  Center Posisi
-                </button>
+
+              <div className="space-y-2 pt-2 border-t border-[#222228]">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                  <span className="font-medium">Posisi Layar</span>
+                  <div className="flex items-center gap-1">
+                    {[
+                      { label: "Atas", y: 18 },
+                      { label: "Tengah", y: 50 },
+                      { label: "Bawah", y: 74 },
+                    ].map((pos) => (
+                      <button
+                        key={pos.label}
+                        type="button"
+                        onClick={() =>
+                          updateTextClip(selectedTextClip.id, { xPct: 50, yPct: pos.y })
+                        }
+                        className={`rounded border px-1.5 py-0.5 text-[9px] transition ${
+                          Math.abs(selectedTextClip.yPct - pos.y) <= 4 &&
+                          Math.abs(selectedTextClip.xPct - 50) <= 4
+                            ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-200"
+                            : "border-[#2c2c32] bg-[#1b1b1f] text-zinc-400 hover:text-white"
+                        }`}
+                      >
+                        {pos.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>X</span>
+                      <EditableNumber
+                        value={selectedTextClip.xPct}
+                        min={5}
+                        max={95}
+                        suffix="%"
+                        onCommit={(v) =>
+                          updateTextClip(selectedTextClip.id, { xPct: Math.round(v) })
+                        }
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={95}
+                      step={1}
+                      value={selectedTextClip.xPct}
+                      onMouseDown={() => pushUndoSnapshot()}
+                      onChange={(e) =>
+                        updateTextClip(
+                          selectedTextClip.id,
+                          { xPct: parseInt(e.target.value, 10) },
+                          false
+                        )
+                      }
+                      className="w-full accent-emerald-400 cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Y</span>
+                      <EditableNumber
+                        value={selectedTextClip.yPct}
+                        min={5}
+                        max={95}
+                        suffix="%"
+                        onCommit={(v) =>
+                          updateTextClip(selectedTextClip.id, { yPct: Math.round(v) })
+                        }
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={95}
+                      step={1}
+                      value={selectedTextClip.yPct}
+                      onMouseDown={() => pushUndoSnapshot()}
+                      onChange={(e) =>
+                        updateTextClip(
+                          selectedTextClip.id,
+                          { yPct: parseInt(e.target.value, 10) },
+                          false
+                        )
+                      }
+                      className="w-full accent-emerald-400 cursor-pointer"
+                    />
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1772,14 +2146,14 @@ export const RightDetailsPanel: React.FC = () => {
         ) : selectedVisual ? (
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#8dbec7]">
-                <ImageIcon className="h-3.5 w-3.5" />
-                <span>{selectedVisual.keyword}</span>
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#8dbec7] min-w-0">
+                <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{selectedVisual.keyword || "Gambar Overlay"}</span>
               </div>
               <button
                 onClick={() => deleteVisualCue(selectedVisual.id)}
                 title="Hapus gambar & SFX terkait"
-                className="rounded bg-[#242429] p-1 text-zinc-400 hover:text-rose-400"
+                className="rounded bg-[#242429] p-1 text-zinc-400 hover:text-rose-400 shrink-0"
               >
                 <Trash2 className="h-3 w-3" />
               </button>
@@ -1787,21 +2161,35 @@ export const RightDetailsPanel: React.FC = () => {
 
             <div className="rounded-md border border-[#26262b] bg-[#141416] p-2.5 space-y-2.5 text-[11px]">
               <div className="space-y-1">
+                <span className="text-[10px] text-zinc-400">Konteks / Label</span>
+                <input
+                  type="text"
+                  value={selectedVisual.keyword}
+                  onFocus={() => pushUndoSnapshot()}
+                  onChange={(e) =>
+                    updateVisualCue(selectedVisual.id, { keyword: e.target.value }, false)
+                  }
+                  placeholder="Label konteks overlay..."
+                  className="w-full rounded border border-[#2c2c32] bg-[#1b1b1f] px-2 py-1 text-xs text-white focus:border-[#5a9ca8] focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1">
                 <span className="text-[10px] text-zinc-400">
                   Cari Gambar (Wikimedia &amp; Web Search)
                 </span>
                 <div className="flex items-center gap-1">
                   <input
                     type="text"
-                    value={visualQueryInput}
-                    onChange={(e) => setVisualQueryInput(e.target.value)}
+                    value={selectedVisual.query ?? ""}
+                    onFocus={() => pushUndoSnapshot()}
+                    onChange={(e) =>
+                      updateVisualCue(selectedVisual.id, { query: e.target.value }, false)
+                    }
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !searchingVisual) {
-                        setSearchingVisual(true);
-                        void searchAndUpdateVisualCandidates(
-                          selectedVisual.id,
-                          visualQueryInput
-                        ).finally(() => setSearchingVisual(false));
+                        e.preventDefault();
+                        runSelectedVisualSearch();
                       }
                     }}
                     placeholder="Kata kunci gambar..."
@@ -1809,19 +2197,20 @@ export const RightDetailsPanel: React.FC = () => {
                   />
                   <button
                     disabled={searchingVisual}
-                    onClick={() => {
-                      setSearchingVisual(true);
-                      void searchAndUpdateVisualCandidates(
-                        selectedVisual.id,
-                        visualQueryInput
-                      ).finally(() => setSearchingVisual(false));
-                    }}
+                    onClick={runSelectedVisualSearch}
                     className="inline-flex items-center gap-1 rounded bg-[#5a9ca8] hover:bg-[#6cb0bd] disabled:opacity-50 px-2 py-1 text-[10px] font-semibold text-[#0f1315] transition shrink-0"
                   >
-                    <Search className="h-3 w-3" />
+                    {searchingVisual ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Search className="h-3 w-3" />
+                    )}
                     <span>{searchingVisual ? "..." : "Cari"}</span>
                   </button>
                 </div>
+                {visualSearchMsg && (
+                  <p className="text-[10px] text-amber-300 leading-snug">{visualSearchMsg}</p>
+                )}
               </div>
 
               {selectedVisual.candidates.length > 0 && (
@@ -2011,19 +2400,63 @@ export const RightDetailsPanel: React.FC = () => {
                 </div>
               </div>
 
+              <div className="space-y-1.5 pt-1 border-t border-[#24242a]">
+                <span className="text-[10px] text-zinc-400">Animasi Masuk</span>
+                <div className="grid grid-cols-4 gap-1 rounded-md bg-[#101012] p-1 border border-[#24242a]">
+                  {(
+                    [
+                      { id: "pop", label: "Pop" },
+                      { id: "fade", label: "Fade" },
+                      { id: "slide", label: "Slide" },
+                      { id: "none", label: "Statis" },
+                    ] as { id: VisualAnimMode; label: string }[]
+                  ).map((an) => (
+                    <button
+                      key={an.id}
+                      type="button"
+                      onClick={() =>
+                        updateVisualCue(selectedVisual.id, { animMode: an.id })
+                      }
+                      className={`rounded py-1 text-[10px] font-medium transition ${
+                        selectedVisual.animMode === an.id
+                          ? "border border-[#5a9ca8]/70 bg-[#1d2e32] text-[#8dbec7]"
+                          : "border border-transparent text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      {an.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex items-center justify-between pt-1 border-t border-[#24242a] text-[10px] text-zinc-400">
-                <span>
+                <span className="font-mono">
                   {selectedVisual.timelineStart.toFixed(1)}s –{" "}
                   {selectedVisual.timelineEnd.toFixed(1)}s
                 </span>
-                <button
-                  onClick={() =>
-                    updateVisualCue(selectedVisual.id, { xPct: 50, yPct: 38 })
-                  }
-                  className="text-[#8dbec7] hover:underline"
-                >
-                  Center Posisi
-                </button>
+                <div className="flex items-center gap-1">
+                  {[
+                    { label: "Atas", y: 24 },
+                    { label: "Tengah", y: 38 },
+                    { label: "Bawah", y: 60 },
+                  ].map((pos) => (
+                    <button
+                      key={pos.label}
+                      type="button"
+                      onClick={() =>
+                        updateVisualCue(selectedVisual.id, { xPct: 50, yPct: pos.y })
+                      }
+                      className={`rounded border px-1.5 py-0.5 text-[9px] transition ${
+                        Math.abs(selectedVisual.yPct - pos.y) <= 4 &&
+                        Math.abs(selectedVisual.xPct - 50) <= 4
+                          ? "border-[#5a9ca8]/70 bg-[#1d2e32] text-[#8dbec7]"
+                          : "border-[#2c2c32] bg-[#1b1b1f] text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      {pos.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </div>
@@ -2256,6 +2689,41 @@ export const RightDetailsPanel: React.FC = () => {
                   </button>
                 )}
               </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!manualVisualInput.trim() || addingManualVisual) return;
+                  setAddingManualVisual(true);
+                  void addManualVisualCueWithSearch(manualVisualInput)
+                    .then((res) => {
+                      if (res.ok || res.count > 0) {
+                        setManualVisualInput("");
+                      }
+                    })
+                    .finally(() => setAddingManualVisual(false));
+                }}
+                className="flex items-center gap-1 pt-1 border-t border-[#24242a]"
+              >
+                <input
+                  type="text"
+                  value={manualVisualInput}
+                  onChange={(e) => setManualVisualInput(e.target.value)}
+                  placeholder="Tambah manual & cari gambar..."
+                  className="min-w-0 flex-1 rounded border border-[#2c2c32] bg-[#1b1b1f] px-2 py-1 text-[11px] text-white placeholder:text-zinc-500 focus:border-[#5a9ca8] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!manualVisualInput.trim() || addingManualVisual}
+                  className="inline-flex items-center gap-1 rounded border border-[#3a6870] bg-[#1d2e32] px-2 py-1 text-[10px] font-semibold text-[#8dbec7] hover:bg-[#253c42] disabled:opacity-40 transition shrink-0"
+                >
+                  {addingManualVisual ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Plus className="h-3 w-3" />
+                  )}
+                  <span>{addingManualVisual ? "Cari..." : "Tambah"}</span>
+                </button>
+              </form>
             </div>
           </div>
         )}

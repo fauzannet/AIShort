@@ -170,6 +170,14 @@ export interface TextOverlayClip {
   fontSize: number;
   color: string;
   bgStyle: TextBgStyle;
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
+  uppercase?: boolean;
+  bgColor?: string;
+  bgOpacity?: number;
+  outlineWidth?: number;
+  letterSpacing?: number;
 }
 
 export interface SubtitleWord {

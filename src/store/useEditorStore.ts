@@ -31,6 +31,7 @@ import type {
   TextOverlayClip,
   TimelineClip,
   TimelineTrackKey,
+  VisualCandidate,
   VisualOverlayCue,
   VisualSfxProgressEvent,
   VisualStylePreset,
@@ -326,7 +327,13 @@ interface EditorState {
   refreshSfxPack: () => Promise<void>;
   runAutoGenerateVisualSfx: () => Promise<boolean>;
   addVisualCueAtPlayhead: (localPath?: string, keyword?: string) => Promise<void>;
-  searchAndUpdateVisualCandidates: (visualId: string, query: string) => Promise<void>;
+  addManualVisualCueWithSearch: (
+    keyword: string
+  ) => Promise<{ ok: boolean; count: number; error?: string }>;
+  searchAndUpdateVisualCandidates: (
+    visualId: string,
+    query: string
+  ) => Promise<{ ok: boolean; count: number; error?: string }>;
   changeVisualSfxType: (visualId: string, sfxType: SfxKind) => Promise<void>;
   updateVisualCue: (id: string, patch: Partial<VisualOverlayCue>, recordHistory?: boolean) => void;
   moveVisualCue: (id: string, newStart: number, recordHistory?: boolean) => void;
@@ -3390,6 +3397,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   addVisualCueAtPlayhead: async (localPath, keyword = "Gambar Referensi") => {
+    if (get().lockedTracks.visual) return;
     get().pushUndoSnapshot();
     const state = get();
     const maxDur = Math.max(
@@ -3430,6 +3438,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((prev) => ({
       visualCues: [...prev.visualCues, item],
       selectedVisualId: item.id,
+      selectedVisualIds: [item.id],
       selectedClipId: null,
       selectedAudioClipId: null,
       selectedTextClipId: null,
@@ -3441,13 +3450,125 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
   },
 
-  searchAndUpdateVisualCandidates: async (visualId, query) => {
-    const trimmed = query.trim();
-    if (!trimmed) return;
+  addManualVisualCueWithSearch: async (keyword) => {
+    if (get().lockedTracks.visual) {
+      return { ok: false, count: 0, error: "Track Gambar sedang dikunci." };
+    }
+    const trimmed = keyword.trim();
+    if (!trimmed) {
+      return { ok: false, count: 0, error: "Masukkan kata kunci gambar terlebih dahulu." };
+    }
+    const state = get();
+    const maxDur = Math.max(
+      10,
+      getEffectiveMasterDuration(state.masterAudio, state.audioClips, state.timelineClips)
+    );
+    const s = Math.max(0, Math.round(state.currentTime * 1000) / 1000);
+    const e = Math.min(maxDur, Math.round((s + 2.4) * 1000) / 1000);
+
+    let candidates: VisualCandidate[] = [];
+    let searchErr: string | undefined;
     try {
-      const candidates = await searchVisualCandidates(trimmed, 4);
+      candidates = await searchVisualCandidates(
+        trimmed,
+        4,
+        state.pexelsApiKey,
+        state.unsplashAccessKey
+      );
+    } catch (err) {
+      searchErr = String(err);
+    }
+
+    get().pushUndoSnapshot();
+    const id = crypto.randomUUID ? crypto.randomUUID() : `vis_${Date.now()}`;
+    const activePath = candidates[0]?.localPath ?? "";
+    const item: VisualOverlayCue = {
+      id,
+      keyword: trimmed,
+      query: trimmed,
+      timelineStart: s,
+      timelineEnd: Math.max(s + 0.6, e),
+      xPct: 50,
+      yPct: 37,
+      widthPct: 76,
+      animMode: "pop",
+      sfxType: activePath ? "pop" : "none",
+      sfxClipId: null,
+      activePath,
+      candidates,
+    };
+
+    set((prev) => ({
+      visualCues: [...prev.visualCues, item],
+      selectedVisualId: item.id,
+      selectedVisualIds: [item.id],
+      selectedClipId: null,
+      selectedAudioClipId: null,
+      selectedTextClipId: null,
+      selectedSubtitleId: null,
+      previewMode: "timeline",
+      notifications: appendNotification(
+        prev.notifications,
+        searchErr ? "error" : candidates.length > 0 ? "success" : "info",
+        searchErr
+          ? `Overlay "${trimmed}" ditambahkan, namun pencarian gambar gagal: ${searchErr}`
+          : candidates.length > 0
+            ? `Overlay "${trimmed}" ditambahkan dengan ${candidates.length} kandidat gambar.`
+            : `Overlay "${trimmed}" ditambahkan, namun tidak ditemukan kandidat online — silakan ubah kata kunci atau pilih file komputer.`
+      ),
+    }));
+
+    if (activePath) {
+      await get().changeVisualSfxType(id, "pop");
+      void get().refreshCacheSize();
+    }
+
+    return {
+      ok: !searchErr && candidates.length > 0,
+      count: candidates.length,
+      error: searchErr,
+    };
+  },
+
+  searchAndUpdateVisualCandidates: async (visualId, query) => {
+    if (get().lockedTracks.visual) {
+      return { ok: false, count: 0, error: "Track Gambar sedang dikunci." };
+    }
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return { ok: false, count: 0, error: "Kata kunci pencarian tidak boleh kosong." };
+    }
+    const st = get();
+    set((state) => ({
+      visualCues: state.visualCues.map((v) =>
+        v.id === visualId
+          ? {
+              ...v,
+              query: trimmed,
+              keyword:
+                !v.keyword.trim() ||
+                v.keyword === "Referensi" ||
+                v.keyword === "Gambar Referensi"
+                  ? trimmed
+                  : v.keyword,
+            }
+          : v
+      ),
+    }));
+
+    try {
+      const candidates = await searchVisualCandidates(
+        trimmed,
+        4,
+        st.pexelsApiKey,
+        st.unsplashAccessKey
+      );
       if (candidates.length === 0) {
-        return;
+        return {
+          ok: false,
+          count: 0,
+          error: "Tidak ada gambar cocok ditemukan. Coba kata kunci lebih umum.",
+        };
       }
       get().pushUndoSnapshot();
       set((state) => ({
@@ -3456,6 +3577,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             ? {
                 ...v,
                 query: trimmed,
+                keyword:
+                  !v.keyword.trim() ||
+                  v.keyword === "Referensi" ||
+                  v.keyword === "Gambar Referensi"
+                    ? trimmed
+                    : v.keyword,
                 candidates,
                 activePath: candidates[0].localPath,
               }
@@ -3463,14 +3590,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ),
       }));
       void get().refreshCacheSize();
+      return { ok: true, count: candidates.length };
     } catch (err) {
+      const errText = String(err);
       set((state) => ({
         notifications: appendNotification(
           state.notifications,
           "error",
-          `Pencarian gambar gagal: ${String(err)}`
+          `Pencarian gambar gagal: ${errText}`
         ),
       }));
+      return { ok: false, count: 0, error: errText };
     }
   },
 
@@ -3793,6 +3923,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       fontSize: 44,
       color: "#ffffff",
       bgStyle: "pill",
+      fontFamily: "Arial",
+      bold: true,
+      italic: false,
+      uppercase: false,
+      bgColor: "#000000",
+      bgOpacity: 0.72,
+      outlineWidth: 4,
+      letterSpacing: 0,
     };
     set((prev) => ({
       textClips: [...prev.textClips, item],

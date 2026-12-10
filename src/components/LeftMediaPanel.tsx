@@ -75,11 +75,35 @@ const QUICK_CAP_STOPWORDS = new Set([
   "hidangan", "istimewa", "pusat", "penghasil", "peradaban", "kuno", "elite",
 ]);
 
+function tokenSimilarity(a: string, b: string): number {
+  if (a === b) return 1;
+  if (!a || !b) return 0;
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen >= 4 && (a.includes(b) || b.includes(a))) return 0.9;
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i += 1) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  let sim = 1 - dp[b.length] / Math.max(1, maxLen);
+  let pref = 0;
+  while (pref < minLen && a[pref] === b[pref]) pref += 1;
+  if (pref >= 3) sim = Math.min(0.95, sim + 0.08);
+  return Math.max(0, sim);
+}
+
 function findWordMatchInCues(
   word: string,
   cues: { text: string; timelineStart: number; timelineEnd: number; words?: { word: string; start: number; end: number }[] }[],
   minStartSec: number
-): { status: "matched" | "intro" | "pending"; time?: number } {
+): { status: "matched" | "fuzzy" | "intro" | "pending"; time?: number; matchedWord?: string } {
   const tokens = foldAccentsLower(word)
     .replace(/[^a-z0-9\s-]/g, " ")
     .split(/\s+/)
@@ -87,12 +111,12 @@ function findWordMatchInCues(
   if (tokens.length === 0 || cues.length === 0) {
     return { status: "pending" };
   }
-  const flat: { tok: string; start: number }[] = [];
+  const flat: { tok: string; raw: string; start: number }[] = [];
   for (const cue of cues) {
     if (cue.words && cue.words.length > 0) {
       for (const w of cue.words) {
         const t = foldAccentsLower(w.word).replace(/[^a-z0-9-]/g, "");
-        if (t) flat.push({ tok: t, start: w.start });
+        if (t) flat.push({ tok: t, raw: w.word.trim(), start: w.start });
       }
     } else {
       const parts = cue.text.split(/\s+/).filter(Boolean);
@@ -102,6 +126,7 @@ function findWordMatchInCues(
         if (t) {
           flat.push({
             tok: t,
+            raw: p.trim(),
             start: cue.timelineStart + (span * idx) / Math.max(1, parts.length),
           });
         }
@@ -126,6 +151,24 @@ function findWordMatchInCues(
       }
       if (introTime === undefined) introTime = st;
     }
+  }
+  let bestFuzzy: { sim: number; start: number; raw: string } | null = null;
+  for (const item of flat) {
+    if (item.start < minStartSec - 0.15) continue;
+    for (const kt of tokens) {
+      if (kt.length < 3) continue;
+      const sim = tokenSimilarity(item.tok, kt);
+      if (sim >= 0.56 && (!bestFuzzy || sim > bestFuzzy.sim)) {
+        bestFuzzy = { sim, start: Math.max(minStartSec, item.start), raw: item.raw };
+      }
+    }
+  }
+  if (bestFuzzy) {
+    return {
+      status: "fuzzy",
+      time: bestFuzzy.start,
+      matchedWord: bestFuzzy.raw.replace(/^[,.;:!?()"']+|[,.;:!?()"']+$/g, ""),
+    };
   }
   if (introTime !== undefined) {
     return { status: "intro", time: introTime };
@@ -197,6 +240,7 @@ export const LeftMediaPanel: React.FC = () => {
     isGeneratingVisualSfx,
     visualSfxProgress,
     runAutoGenerateVisualSfx,
+    addManualVisualCueWithSearch,
     clearVisualCues,
     setSelectedVisualId,
     suggestedVisualWords,
@@ -263,6 +307,7 @@ export const LeftMediaPanel: React.FC = () => {
       isGeneratingVisualSfx: s.isGeneratingVisualSfx,
       visualSfxProgress: s.visualSfxProgress,
       runAutoGenerateVisualSfx: s.runAutoGenerateVisualSfx,
+      addManualVisualCueWithSearch: s.addManualVisualCueWithSearch,
       clearVisualCues: s.clearVisualCues,
       setSelectedVisualId: s.setSelectedVisualId,
       suggestedVisualWords: s.suggestedVisualWords,
@@ -280,6 +325,9 @@ export const LeftMediaPanel: React.FC = () => {
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [suggestInput, setSuggestInput] = useState("");
+  const [manualVisualInput, setManualVisualInput] = useState("");
+  const [addingManualVisual, setAddingManualVisual] = useState(false);
+  const [manualVisualNote, setManualVisualNote] = useState<string | null>(null);
 
   const minVisualIntroSec = useMemo(() => {
     const lastEnd = subtitleCues.length > 0 ? subtitleCues[subtitleCues.length - 1].timelineEnd : 0;
@@ -1329,6 +1377,65 @@ export const LeftMediaPanel: React.FC = () => {
             <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-zinc-200">
+                  Tambah Gambar Manual (Cari Otomatis)
+                </span>
+                <span className="font-mono text-[10px] text-[#8dbec7]">
+                  @{currentTime.toFixed(1)}s
+                </span>
+              </div>
+              <p className="text-[10px] text-zinc-400 leading-relaxed">
+                Ketik konteks atau nama objek/tempat, gambar referensi langsung dicarikan dan dipasang di posisi playhead.
+              </p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!manualVisualInput.trim() || addingManualVisual) return;
+                  setAddingManualVisual(true);
+                  setManualVisualNote(null);
+                  void addManualVisualCueWithSearch(manualVisualInput)
+                    .then((res) => {
+                      if (res.ok || res.count > 0) {
+                        setManualVisualInput("");
+                        setManualVisualNote(null);
+                      } else {
+                        setManualVisualInput("");
+                        setManualVisualNote(
+                          res.error ?? "Overlay dibuat tanpa kandidat online — edit kata kunci di panel kanan."
+                        );
+                      }
+                    })
+                    .finally(() => setAddingManualVisual(false));
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={manualVisualInput}
+                  onChange={(e) => setManualVisualInput(e.target.value)}
+                  placeholder="mis. Kuil Bhaktapur Nepal"
+                  className="min-w-0 flex-1 rounded border border-[#2f2f37] bg-[#1b1b20] px-2 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-[#5a9ca8] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!manualVisualInput.trim() || addingManualVisual}
+                  className="inline-flex items-center gap-1 rounded border border-[#3a6870] bg-[#1d2e32] px-2.5 py-1 text-[11px] font-medium text-[#8dbec7] hover:bg-[#253c42] disabled:opacity-40 transition shrink-0"
+                >
+                  {addingManualVisual ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Search className="h-3 w-3" />
+                  )}
+                  <span>{addingManualVisual ? "Mencari..." : "+ Cari"}</span>
+                </button>
+              </form>
+              {manualVisualNote && (
+                <p className="text-[10px] text-amber-300 leading-snug">{manualVisualNote}</p>
+              )}
+            </div>
+
+            <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-zinc-200">
                   Suggest Word (Caption &amp; Gambar)
                 </span>
                 {suggestedVisualWords.length > 0 && (
@@ -1377,9 +1484,11 @@ export const LeftMediaPanel: React.FC = () => {
                     const badgeCls =
                       match.status === "matched"
                         ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
-                        : match.status === "intro"
-                          ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
-                          : "border-[#2f2f37] bg-[#1b1b20] text-zinc-200";
+                        : match.status === "fuzzy"
+                          ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
+                          : match.status === "intro"
+                            ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                            : "border-[#2f2f37] bg-[#1b1b20] text-zinc-200";
                     return (
                       <div
                         key={word}
@@ -1398,6 +1507,11 @@ export const LeftMediaPanel: React.FC = () => {
                           {match.status === "matched" && match.time !== undefined && (
                             <span className="font-mono text-[9px] text-emerald-400">
                               {match.time.toFixed(1)}s
+                            </span>
+                          )}
+                          {match.status === "fuzzy" && match.time !== undefined && (
+                            <span className="font-mono text-[9px] text-sky-300">
+                              ~{match.matchedWord} {match.time.toFixed(1)}s
                             </span>
                           )}
                           {match.status === "intro" && (
@@ -1454,12 +1568,16 @@ export const LeftMediaPanel: React.FC = () => {
                       }}
                       className="flex items-center gap-2 rounded border border-[#26262b] bg-[#141416] p-1.5 hover:border-[#74a8b3]/60 cursor-pointer transition"
                     >
-                      {vc.activePath && (
+                      {vc.activePath ? (
                         <img
                           src={convertFileSrc(vc.activePath)}
                           alt={vc.keyword}
                           className="h-9 w-9 rounded object-cover shrink-0 bg-black"
                         />
+                      ) : (
+                        <div className="h-9 w-9 rounded bg-[#1d1d22] border border-[#2e2e36] flex items-center justify-center shrink-0 text-zinc-500">
+                          <ImageIcon className="h-4 w-4" />
+                        </div>
                       )}
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[11px] font-medium text-zinc-100">

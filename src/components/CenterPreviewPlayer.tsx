@@ -1355,12 +1355,19 @@ export const CenterPreviewPlayer: React.FC = () => {
                   isVisSel ? "outline outline-1 outline-dashed outline-[#8dbec7]" : ""
                 }`}
               >
-                <img
-                  src={convertFileSrc(vc.activePath)}
-                  alt={vc.keyword}
-                  draggable={false}
-                  className="w-full h-full max-h-full object-contain pointer-events-none"
-                />
+                {vc.activePath ? (
+                  <img
+                    src={convertFileSrc(vc.activePath)}
+                    alt={vc.keyword}
+                    draggable={false}
+                    className="w-full h-full max-h-full object-contain pointer-events-none"
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center rounded border border-dashed border-[#5a9ca8]/70 bg-black/75 px-3 py-4 text-center text-[11px] text-[#8dbec7] pointer-events-none">
+                    <span className="font-semibold truncate max-w-full">{vc.keyword || "Gambar Manual"}</span>
+                    <span className="text-[9px] text-zinc-400">Cari / pilih gambar di panel kanan</span>
+                  </div>
+                )}
                 {isVisSel && (
                   <div
                     onMouseDown={(e) => handleVisualResizeDrag(e, vc)}
@@ -1374,18 +1381,41 @@ export const CenterPreviewPlayer: React.FC = () => {
 
           {activeTextClips.map((tc) => {
             const isSel = !isPlaying && selectedTextClipId === tc.id;
-            const textOutlineW = Math.max(0.4, 4 * previewScale);
+            const outlineBase = tc.outlineWidth ?? 4;
+            const textOutlineW = Math.max(0.4, outlineBase * previewScale);
             const textShadowPx = Math.max(0.4, 2 * previewScale);
-            const pillPad = Math.max(1.5, 14 * previewScale);
+            const pillPadX = Math.max(2, 16 * previewScale);
+            const pillPadY = Math.max(1.5, 10 * previewScale);
             const xPct = Math.min(95, Math.max(5, tc.xPct));
             const yPct = Math.min(95, Math.max(5, tc.yPct));
             const clampedFontPx = Math.min(96, Math.max(20, Math.round(tc.fontSize))) * previewScale;
+            const bgHex = (tc.bgColor || "#000000").replace("#", "");
+            const bgAlpha = Math.max(0.1, Math.min(1, tc.bgOpacity ?? 0.72));
+            const r = parseInt(bgHex.slice(0, 2) || "00", 16) || 0;
+            const g = parseInt(bgHex.slice(2, 4) || "00", 16) || 0;
+            const b = parseInt(bgHex.slice(4, 6) || "00", 16) || 0;
+            const resolvedBgRgba = `rgba(${r},${g},${b},${bgAlpha.toFixed(2)})`;
+            const strokeHex = tc.bgStyle === "outline" ? (tc.bgColor || "#000000") : "#000000";
             const txtShadowStyle =
               tc.bgStyle === "outline"
-                ? `${-textOutlineW}px ${-textOutlineW}px 0 #000, ${textOutlineW}px ${-textOutlineW}px 0 #000, ${-textOutlineW}px ${textOutlineW}px 0 #000, ${textOutlineW}px ${textOutlineW}px 0 #000, 0 ${-textOutlineW}px 0 #000, 0 ${textOutlineW}px 0 #000, ${-textOutlineW}px 0 0 #000, ${textOutlineW}px 0 0 #000`
+                ? `${-textOutlineW}px ${-textOutlineW}px 0 ${strokeHex}, ${textOutlineW}px ${-textOutlineW}px 0 ${strokeHex}, ${-textOutlineW}px ${textOutlineW}px 0 ${strokeHex}, ${textOutlineW}px ${textOutlineW}px 0 ${strokeHex}, 0 ${-textOutlineW}px 0 ${strokeHex}, 0 ${textOutlineW}px 0 ${strokeHex}, ${-textOutlineW}px 0 0 ${strokeHex}, ${textOutlineW}px 0 0 ${strokeHex}`
                 : tc.bgStyle === "pill"
                 ? undefined
-                : `${textShadowPx}px ${textShadowPx}px 0 rgba(0,0,0,0.7)`;
+                : `${textShadowPx}px ${textShadowPx}px 0 rgba(0,0,0,0.75)`;
+            const resolvedFont =
+              tc.fontFamily === "Georgia"
+                ? "Georgia, serif"
+                : tc.fontFamily === "Impact"
+                  ? "Impact, Arial Black, sans-serif"
+                  : tc.fontFamily === "Courier New"
+                    ? "'Courier New', monospace"
+                    : tc.fontFamily === "Trebuchet MS"
+                      ? "'Trebuchet MS', sans-serif"
+                      : tc.fontFamily === "Segoe UI"
+                        ? "'Segoe UI', sans-serif"
+                        : "Arial, sans-serif";
+            const displayText = tc.uppercase ? tc.text.toUpperCase() : tc.text;
+            const letterSp = Math.max(0, (tc.letterSpacing ?? 0) * previewScale);
             return (
               <div
                 key={tc.id}
@@ -1394,21 +1424,30 @@ export const CenterPreviewPlayer: React.FC = () => {
                   left: `${xPct}%`,
                   top: `${yPct}%`,
                   transform: "translate(-50%, -50%)",
-                  fontFamily: "Arial, sans-serif",
+                  fontFamily: resolvedFont,
                   fontSize: `${Math.max(5, clampedFontPx)}px`,
-                  fontWeight: 700,
+                  fontWeight: tc.bold === false ? 500 : 800,
+                  fontStyle: tc.italic ? "italic" : "normal",
+                  letterSpacing: letterSp > 0 ? `${letterSp.toFixed(2)}px` : undefined,
                   lineHeight: 1.15,
                   color: tc.color || "#ffffff",
                   backgroundColor:
-                    tc.bgStyle === "pill" ? "rgba(0,0,0,0.65)" : undefined,
-                  padding: tc.bgStyle === "pill" ? `${pillPad.toFixed(2)}px` : undefined,
+                    tc.bgStyle === "pill" ? resolvedBgRgba : undefined,
+                  borderRadius:
+                    tc.bgStyle === "pill"
+                      ? `${Math.max(2, 10 * previewScale).toFixed(1)}px`
+                      : undefined,
+                  padding:
+                    tc.bgStyle === "pill"
+                      ? `${pillPadY.toFixed(2)}px ${pillPadX.toFixed(2)}px`
+                      : undefined,
                   textShadow: txtShadowStyle,
                 }}
                 className={`absolute z-15 cursor-move select-none text-center max-w-[90%] whitespace-pre-wrap break-words ${
                   isSel ? "outline outline-1 outline-dashed outline-emerald-300/80" : ""
                 }`}
               >
-                {tc.text}
+                {displayText}
                 {isSel && (
                   <div
                     onMouseDown={(e) => handleTextResizeDrag(e, tc)}

@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.6] - 2026-12-10
+### Pembaruan Utama
+- **Perbaikan Edit Konteks Gambar & Tambah Gambar Manual**: Menyinkronkan langsung input **Konteks / Label** dan **Cari Gambar** ke state store agar teks tidak kembali seperti semula saat di-unselect, menambahkan form **Tambah Gambar Manual (Cari Otomatis)** (`addManualVisualCueWithSearch`) di tab **Gambar** & panel kanan, menyaring slide materi/presentasi (`score_image_hit_with_mode`), menambahkan mode *fallback* pencarian (`search_visual_candidates` + `format=yuvj420p`), serta menampilkan placeholder aman saat gambar overlay belum terpilih.
+- **UI Pengaturan Teks & Visual Overlay Lebih Profesional**: Memperbarui panel **Teks Overlay** dengan textarea multi-baris, tombol **Bold / Italic / Kapital (`AA`)**, pemilih **Jenis Font**, preset ukuran **S / M / L / XL**, slider **Jarak Huruf**, swatch warna + **Custom Color Picker**, pengatur warna & opasitas Pill / ketebalan Outline, serta tombol posisi cepat **Atas / Tengah / Bawah** yang tersinkron ke preview dan export FFmpeg `drawtext`; panel **Visual Overlay** juga mendapat pemilih **Animasi Masuk** dan preset posisi cepat.
+- **Suggest Word Pencarian Kata Mirip Terdekat**: Menambahkan pencocokan kemiripan kata (`tokenSimilarity` / `token_similarity`) di **Suggest Word** (UI badge `~kataDetik`) dan backend `resolve_precise_word_timing` agar kata yang ejaannya meleset atau tidak disebut persis di transkrip tetap dipetakan ke segmen VO terdekat pada zona `>= 10s`.
+
 ## [v1.3.5] - 2026-12-09
 ### Pembaruan Utama
 - **Perbaikan Black Screen Preview Video (Auto-Deteksi Codec & Transcode H.264)**: Menambahkan pemeriksaan `codec_name` dan `pix_fmt` saat impor media (`needs_webview_compat_proxy`), konversi otomatis ke proxy `yuv420p` H.264 (`transcode_webview_proxy_sync`), command `ensure_video_proxy`, fallback thumbnail `yuvj420p`, serta pemulihan otomatis saat `<video>` gagal decode (`handleVideoDecodeError` + `syncElementSource`) agar klip non-H.264/10-bit/MKV tetap tampil normal tanpa layar hitam.

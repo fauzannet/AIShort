@@ -1468,6 +1468,39 @@ async fn extract_keywords_with_ollama(
     }
 }
 
+fn token_similarity(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let min_len = ac.len().min(bc.len());
+    let max_len = ac.len().max(bc.len());
+    if min_len >= 4 && (a.contains(b) || b.contains(a)) {
+        return 0.90;
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let dist = prev[bc.len()];
+    let mut sim = 1.0 - (dist as f64 / max_len.max(1) as f64);
+    let prefix_match = ac.iter().zip(bc.iter()).take_while(|(x, y)| x == y).count();
+    if prefix_match >= 3 {
+        sim = (sim + 0.08).min(0.95);
+    }
+    sim.max(0.0)
+}
+
 fn resolve_precise_word_timing(
     cues: &[SubtitleCue],
     plan: &KeywordPlanItem,
@@ -1612,6 +1645,93 @@ fn resolve_precise_word_timing(
         }
     }
 
+    if plan.is_user_suggested {
+        let query_toks: Vec<&String> = if !sig_tokens.is_empty() {
+            sig_tokens.clone()
+        } else {
+            kw_tokens.iter().collect()
+        };
+        let mut best_word_match: Option<(f64, usize, f64, f64, usize)> = None;
+        for wi in 0..flat_words.len() {
+            if flat_words[wi].1 < min_gate {
+                continue;
+            }
+            let wt = &flat_words[wi].3;
+            let mut max_sim = 0.0_f64;
+            for &kt in &query_toks {
+                let s = token_similarity(wt, kt);
+                if s > max_sim {
+                    max_sim = s;
+                }
+            }
+            if max_sim >= 0.56 {
+                let match_ci = flat_words[wi].0;
+                let overlap = ctx_overlap_for_cue(match_ci);
+                let dist = match_ci.abs_diff(cue_idx);
+                let s = flat_words[wi].1;
+                let mut e = flat_words[wi].2;
+                for look in (wi + 1)..flat_words.len().min(wi + kw_tokens.len() + 1) {
+                    if flat_words[look].1 - e <= 0.8
+                        && query_toks.iter().any(|kt| token_similarity(&flat_words[look].3, kt) >= 0.56)
+                    {
+                        e = flat_words[look].2;
+                    }
+                }
+                let replace = match best_word_match {
+                    None => true,
+                    Some((bs, _, _, _, bo)) => {
+                        max_sim > bs + 0.05 || ((max_sim - bs).abs() <= 0.05 && overlap > bo)
+                    }
+                };
+                if replace {
+                    best_word_match = Some((max_sim, dist, s, e, overlap));
+                }
+            }
+        }
+        if let Some((_, _, bs, be, _)) = best_word_match {
+            let s = bs.max(min_allowed_start);
+            let e = be.max(s + 0.45);
+            return Some((s, e));
+        }
+
+        let mut best_cue_fallback: Option<(f64, usize, f64, f64)> = None;
+        for (ci, cue) in cues.iter().enumerate() {
+            if cue.timeline_end <= min_gate + 0.25 {
+                continue;
+            }
+            let cue_toks: Vec<String> = cue
+                .text
+                .split_whitespace()
+                .map(clean_token)
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut sim_sum = 0.0_f64;
+            for &kt in &query_toks {
+                let best_t = cue_toks
+                    .iter()
+                    .map(|ct| token_similarity(ct, kt))
+                    .fold(0.0_f64, f64::max);
+                sim_sum += best_t;
+            }
+            let avg_sim = sim_sum / query_toks.len().max(1) as f64;
+            let overlap = ctx_overlap_for_cue(ci) as f64 * 0.15;
+            let score = avg_sim + overlap;
+            let dist = ci.abs_diff(cue_idx);
+            let replace = match best_cue_fallback {
+                None => true,
+                Some((bs, bd, _, _)) => score > bs + 0.01 || ((score - bs).abs() <= 0.01 && dist < bd),
+            };
+            if replace {
+                let s = cue.timeline_start.max(min_allowed_start);
+                let e = cue.timeline_end.max(s + 0.45);
+                best_cue_fallback = Some((score, dist, s, e));
+            }
+        }
+        if let Some((_, _, bs, be)) = best_cue_fallback {
+            return Some((bs, be));
+        }
+    }
+
     None
 }
 
@@ -1706,6 +1826,19 @@ fn score_image_hit(
     query: &str,
     category: &str,
 ) -> i32 {
+    score_image_hit_with_mode(title, url, source_name, width, height, query, category, false)
+}
+
+fn score_image_hit_with_mode(
+    title: &str,
+    url: &str,
+    source_name: &str,
+    width: u32,
+    height: u32,
+    query: &str,
+    category: &str,
+    allow_unmatched: bool,
+) -> i32 {
     if width < 260 || height < 180 || is_low_quality_host_or_url(url) {
         return -500;
     }
@@ -1751,10 +1884,38 @@ fn score_image_hit(
     }
 
     if core_count > 0 && subject_matches == 0 {
-        if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
-            return -400;
+        if !allow_unmatched {
+            if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
+                return -400;
+            }
+            return -250;
         }
-        return -250;
+        score = if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
+            8
+        } else {
+            18
+        };
+    }
+
+    if combined_meta.contains("slideshare")
+        || combined_meta.contains("scribd")
+        || combined_meta.contains("studocu")
+        || combined_meta.contains("brainly")
+        || combined_meta.contains("ruangguru")
+        || combined_meta.contains("zenius")
+        || combined_meta.contains("quipper")
+        || combined_meta.contains("macam-macam")
+        || combined_meta.contains("hubungan antar")
+        || combined_meta.contains("ppkn")
+        || combined_meta.contains("materi")
+        || combined_meta.contains("rangkuman")
+        || combined_meta.contains("makalah")
+        || combined_meta.contains("worksheet")
+        || combined_meta.contains("pptx")
+        || combined_meta.contains("flowchart")
+        || combined_meta.contains("infografis")
+    {
+        score -= 350;
     }
 
     if combined_meta.contains("meme")
@@ -1830,7 +1991,12 @@ async fn search_wikipedia_images(
     let url = format!(
         "https://{lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={encoded}&gsrlimit=4&prop=pageimages&pithumbsize=900&format=json"
     );
-    let Ok(resp) = client.get(&url).send().await else {
+    let Ok(resp) = client
+        .get(&url)
+        .header("Api-User-Agent", "AIShort/1.3.5")
+        .send()
+        .await
+    else {
         return Vec::new();
     };
     let Ok(val) = resp.json::<Value>().await else {
@@ -1884,7 +2050,12 @@ async fn search_wikimedia_commons(
     let url = format!(
         "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={encoded}&gsrlimit=8&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=900&format=json"
     );
-    let Ok(resp) = client.get(&url).send().await else {
+    let Ok(resp) = client
+        .get(&url)
+        .header("Api-User-Agent", "AIShort/1.3.5")
+        .send()
+        .await
+    else {
         return Vec::new();
     };
     let Ok(val) = resp.json::<Value>().await else {
@@ -1962,9 +2133,24 @@ async fn search_bing_images(
     query: &str,
     category: &str,
 ) -> Vec<RemoteImageHit> {
+    search_bing_images_inner(client, query, category, true, false).await
+}
+
+async fn search_bing_images_inner(
+    client: &reqwest::Client,
+    query: &str,
+    category: &str,
+    large_only: bool,
+    allow_unmatched: bool,
+) -> Vec<RemoteImageHit> {
     let encoded = encode_uri_component(query);
+    let size_filter = if large_only {
+        "&qft=+filterui:imagesize-large"
+    } else {
+        ""
+    };
     let url = format!(
-        "https://www.bing.com/images/async?q={encoded}&first=0&count=16&qft=+filterui:imagesize-large&adlt=moderate"
+        "https://www.bing.com/images/async?q={encoded}&first=0&count=16{size_filter}&adlt=moderate"
     );
     let Ok(resp) = client
         .get(&url)
@@ -1998,7 +2184,16 @@ async fn search_bing_images(
                     .to_string();
                 let w = val.get("mw").and_then(|n| n.as_u64()).unwrap_or(640) as u32;
                 let h = val.get("mh").and_then(|n| n.as_u64()).unwrap_or(480) as u32;
-                let sc = score_image_hit(&title, &img_url, "Bing Web", w, h, query, category);
+                let sc = score_image_hit_with_mode(
+                    &title,
+                    &img_url,
+                    "Bing Web",
+                    w,
+                    h,
+                    query,
+                    category,
+                    allow_unmatched,
+                );
                 if sc > 0 && is_supported_image_url(&img_url) {
                     hits.push(RemoteImageHit {
                         title,
@@ -2041,6 +2236,15 @@ async fn search_duckduckgo_images(
     client: &reqwest::Client,
     query: &str,
     category: &str,
+) -> Vec<RemoteImageHit> {
+    search_duckduckgo_images_inner(client, query, category, false).await
+}
+
+async fn search_duckduckgo_images_inner(
+    client: &reqwest::Client,
+    query: &str,
+    category: &str,
+    allow_unmatched: bool,
 ) -> Vec<RemoteImageHit> {
     let encoded = encode_uri_component(query);
     let init_url = format!("https://duckduckgo.com/?q={encoded}&iax=images&ia=images");
@@ -2085,7 +2289,16 @@ async fn search_duckduckgo_images(
                 .to_string();
             let w = r.get("width").and_then(|n| n.as_u64()).unwrap_or(600) as u32;
             let h = r.get("height").and_then(|n| n.as_u64()).unwrap_or(450) as u32;
-            let sc = score_image_hit(&title, &img_url, "Web Search", w, h, query, category);
+            let sc = score_image_hit_with_mode(
+                &title,
+                &img_url,
+                "Web Search",
+                w,
+                h,
+                query,
+                category,
+                allow_unmatched,
+            );
             if sc > 0 && is_supported_image_url(&img_url) {
                 hits.push(RemoteImageHit {
                     title,
@@ -2132,7 +2345,15 @@ async fn download_and_normalize_image(
         }
     }
 
-    let resp = client.get(&hit.url).send().await.ok()?;
+    let resp = client
+        .get(&hit.url)
+        .header(
+            reqwest::header::ACCEPT,
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        )
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2167,7 +2388,11 @@ async fn download_and_normalize_image(
     let out_ext = if is_png { "png" } else { "jpg" };
     let out_path = visual_cache_dir.join(format!("vis_url_{url_key}.{out_ext}"));
     let tmp_out = visual_cache_dir.join(format!("tmp_vis_{tmp_id}.{out_ext}"));
-    let vf = "scale='min(900,iw)':'min(900,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
+    let vf = if is_png {
+        "scale='min(900,iw)':'min(900,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    } else {
+        "scale='min(900,iw)':'min(900,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuvj420p"
+    };
 
     let mut cmd = create_tokio_command(ffmpeg_bin);
     cmd.args(["-y", "-v", "error", "-i"])
@@ -2368,7 +2593,7 @@ async fn search_candidates_for_query(
 
     merged.sort_by(|a, b| b.score.cmp(&a.score));
 
-    let fetch_slice = &merged[..merged.len().min((limit + 2).min(6))];
+    let fetch_slice = &merged[..merged.len().min((limit * 2 + 4).min(12))];
     let dl_tasks = fetch_slice.iter().map(|hit| async move {
         tokio::time::timeout(
             Duration::from_secs(7),
@@ -3094,6 +3319,8 @@ pub async fn search_visual_candidates(
     state: State<'_, AppState>,
     query: String,
     limit: Option<usize>,
+    pexels_api_key: Option<String>,
+    unsplash_access_key: Option<String>,
 ) -> Result<Vec<VisualCandidate>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -3107,20 +3334,72 @@ pub async fn search_visual_candidates(
     let client = build_http_client()?;
     let max_items = limit.unwrap_or(4).clamp(1, 6);
     let cat = infer_category_from_query(trimmed);
-    Ok(
-        search_candidates_for_query(
-            &client,
-            &ffmpeg_bin,
-            &visual_cache_dir,
-            trimmed,
-            cat,
-            max_items,
-            None,
-            None,
-            None,
-        )
-        .await,
+    let pexels_ref = pexels_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let unsplash_ref = unsplash_access_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut candidates = search_candidates_for_query(
+        &client,
+        &ffmpeg_bin,
+        &visual_cache_dir,
+        trimmed,
+        cat,
+        max_items,
+        None,
+        pexels_ref,
+        unsplash_ref,
     )
+    .await;
+
+    if candidates.len() < max_items {
+        let mut seen_urls: HashSet<String> =
+            candidates.iter().map(|c| c.image_url.clone()).collect();
+        let clean_q = strip_query_fluff(trimmed, cat);
+        let fallback_q = if clean_q.is_empty() { trimmed } else { clean_q.as_str() };
+        let (bing_relaxed, ddg_relaxed) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_millis(3800),
+                search_bing_images_inner(&client, fallback_q, cat, false, true)
+            ),
+            tokio::time::timeout(
+                Duration::from_millis(2800),
+                search_duckduckgo_images_inner(&client, fallback_q, cat, true)
+            )
+        );
+        let mut extra_hits: Vec<RemoteImageHit> = Vec::new();
+        for hit in bing_relaxed
+            .unwrap_or_default()
+            .into_iter()
+            .chain(ddg_relaxed.unwrap_or_default().into_iter())
+        {
+            if seen_urls.insert(hit.url.clone()) {
+                extra_hits.push(hit);
+            }
+        }
+        extra_hits.sort_by(|a, b| b.score.cmp(&a.score));
+        let needed = max_items.saturating_sub(candidates.len());
+        let extra_slice = &extra_hits[..extra_hits.len().min((needed * 2 + 2).min(8))];
+        let dl_tasks = extra_slice.iter().map(|hit| async {
+            tokio::time::timeout(
+                Duration::from_secs(7),
+                download_and_normalize_image(&client, &ffmpeg_bin, &visual_cache_dir, hit),
+            )
+            .await
+            .ok()
+            .flatten()
+        });
+        let extra_cands: Vec<VisualCandidate> =
+            join_all(dl_tasks).await.into_iter().flatten().collect();
+        candidates.extend(extra_cands);
+        candidates.truncate(max_items);
+    }
+
+    Ok(candidates)
 }
 
 #[tauri::command]
@@ -3353,7 +3632,7 @@ pub async fn generate_visual_sfx_overlays(
     let mut seen_queries = HashSet::new();
     let mut seen_concepts: Vec<(HashSet<String>, String)> = Vec::new();
 
-    for item in raw_matched {
+    for mut item in raw_matched {
         let kw_norm = item.keyword.trim().to_lowercase();
         let q_norm = item.search_query.trim().to_lowercase();
         if !seen_keywords.insert(kw_norm.clone()) {
@@ -3364,7 +3643,7 @@ pub async fn generate_visual_sfx_overlays(
         }
 
         let toks = concept_tokens(&item.keyword);
-        let is_duplicate_concept = if !toks.is_empty() {
+        let is_duplicate_concept = if !item.is_user_suggested && !toks.is_empty() {
             seen_concepts.iter().any(|(prev_toks, prev_cat)| {
                 if toks == *prev_toks {
                     return true;
@@ -3383,18 +3662,26 @@ pub async fn generate_visual_sfx_overlays(
         if let Some(prev) = matched.last() {
             let min_spacing = 0.75;
             if (item.timeline_start - prev.timeline_start).abs() < min_spacing {
-                let can_replace = if item.is_user_suggested && !prev.is_user_suggested {
-                    true
-                } else if !item.is_user_suggested && prev.is_user_suggested {
-                    false
+                if item.is_user_suggested && prev.is_user_suggested {
+                    let nudged = (prev.timeline_start + 1.25).min((max_tl_end - 0.5).max(min_start_sec));
+                    if nudged - prev.timeline_start >= 0.55 {
+                        item.timeline_start = nudged;
+                        item.spoken_end = item.spoken_end.max(nudged + 0.45).min(max_tl_end);
+                    }
                 } else {
-                    item.importance > prev.importance + 1.2 && prev.timeline_start > min_start_sec + 2.0
-                };
-                if can_replace {
-                    matched.pop();
-                    seen_concepts.pop();
-                } else {
-                    continue;
+                    let can_replace = if item.is_user_suggested && !prev.is_user_suggested {
+                        true
+                    } else if !item.is_user_suggested && prev.is_user_suggested {
+                        false
+                    } else {
+                        item.importance > prev.importance + 1.2 && prev.timeline_start > min_start_sec + 2.0
+                    };
+                    if can_replace {
+                        matched.pop();
+                        seen_concepts.pop();
+                    } else {
+                        continue;
+                    }
                 }
             }
         }

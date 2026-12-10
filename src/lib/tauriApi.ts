@@ -235,11 +235,15 @@ export async function getSfxPack(): Promise<SfxPackItem[]> {
 
 export async function searchVisualCandidates(
   query: string,
-  limit = 4
+  limit = 4,
+  pexelsApiKey?: string,
+  unsplashAccessKey?: string
 ): Promise<VisualCandidate[]> {
   return invoke<VisualCandidate[]>("search_visual_candidates", {
     query,
     limit,
+    pexelsApiKey: pexelsApiKey?.trim() || undefined,
+    unsplashAccessKey: unsplashAccessKey?.trim() || undefined,
   });
 }
 

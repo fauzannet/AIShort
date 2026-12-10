@@ -218,6 +218,22 @@ pub struct TextOverlayClip {
     pub font_size: f64,
     pub color: String,
     pub bg_style: String,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub uppercase: Option<bool>,
+    #[serde(default)]
+    pub bg_color: Option<String>,
+    #[serde(default)]
+    pub bg_opacity: Option<f64>,
+    #[serde(default)]
+    pub outline_width: Option<f64>,
+    #[serde(default)]
+    pub letter_spacing: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2571,21 +2587,65 @@ fn has_audio_stream(ffprobe_bin: &Path, path: &Path) -> bool {
     }
 }
 
-fn resolve_drawtext_font() -> Option<String> {
-    let candidates = [
+fn resolve_drawtext_font_for_style(family: Option<&str>, bold: bool, italic: bool) -> Option<String> {
+    let fam = family.unwrap_or("Arial").trim().to_lowercase();
+    let mut candidates: Vec<&str> = Vec::new();
+    if fam.contains("impact") {
+        candidates.push("C:\\Windows\\Fonts\\impact.ttf");
+    } else if fam.contains("georgia") {
+        match (bold, italic) {
+            (true, true) => candidates.push("C:\\Windows\\Fonts\\georgiaz.ttf"),
+            (true, false) => candidates.push("C:\\Windows\\Fonts\\georgiab.ttf"),
+            (false, true) => candidates.push("C:\\Windows\\Fonts\\georgiai.ttf"),
+            _ => candidates.push("C:\\Windows\\Fonts\\georgia.ttf"),
+        }
+    } else if fam.contains("trebuchet") {
+        match (bold, italic) {
+            (true, true) => candidates.push("C:\\Windows\\Fonts\\trebucbi.ttf"),
+            (true, false) => candidates.push("C:\\Windows\\Fonts\\trebucbd.ttf"),
+            (false, true) => candidates.push("C:\\Windows\\Fonts\\trebucit.ttf"),
+            _ => candidates.push("C:\\Windows\\Fonts\\trebuc.ttf"),
+        }
+    } else if fam.contains("courier") {
+        match (bold, italic) {
+            (true, true) => candidates.push("C:\\Windows\\Fonts\\courbi.ttf"),
+            (true, false) => candidates.push("C:\\Windows\\Fonts\\courbd.ttf"),
+            (false, true) => candidates.push("C:\\Windows\\Fonts\\couri.ttf"),
+            _ => candidates.push("C:\\Windows\\Fonts\\cour.ttf"),
+        }
+    } else if fam.contains("segoe") {
+        match (bold, italic) {
+            (true, true) => candidates.push("C:\\Windows\\Fonts\\segoeuiz.ttf"),
+            (true, false) => candidates.push("C:\\Windows\\Fonts\\segoeuib.ttf"),
+            (false, true) => candidates.push("C:\\Windows\\Fonts\\segoeuii.ttf"),
+            _ => candidates.push("C:\\Windows\\Fonts\\segoeui.ttf"),
+        }
+    } else {
+        match (bold, italic) {
+            (true, true) => candidates.push("C:\\Windows\\Fonts\\arialbi.ttf"),
+            (true, false) => candidates.push("C:\\Windows\\Fonts\\arialbd.ttf"),
+            (false, true) => candidates.push("C:\\Windows\\Fonts\\ariali.ttf"),
+            _ => candidates.push("C:\\Windows\\Fonts\\arial.ttf"),
+        }
+    }
+    candidates.extend_from_slice(&[
         "C:\\Windows\\Fonts\\arialbd.ttf",
         "C:\\Windows\\Fonts\\segoeuib.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ];
+    ]);
     for c in candidates {
         if Path::new(c).exists() {
             return Some(c.replace('\\', "/").replace(':', "\\:"));
         }
     }
     None
+}
+
+fn resolve_drawtext_font() -> Option<String> {
+    resolve_drawtext_font_for_style(Some("Arial"), true, false)
 }
 
 fn escape_drawtext_text(raw: &str) -> String {
@@ -2928,7 +2988,6 @@ async fn run_ffmpeg_export_attempt(
     }
 
     if !text_list.is_empty() {
-        let font_opt = resolve_drawtext_font();
         let mut prev_v = current_v_label.clone();
         for (ti, tc) in text_list.iter().enumerate() {
             let is_last_t = ti + 1 == text_list.len();
@@ -2941,7 +3000,17 @@ async fn run_ffmpeg_export_attempt(
             } else {
                 format!("[vt{ti}]")
             };
-            let escaped_text = escape_drawtext_text(tc.text.trim());
+            let raw_text = if tc.uppercase.unwrap_or(false) {
+                tc.text.trim().to_uppercase()
+            } else {
+                tc.text.trim().to_string()
+            };
+            let escaped_text = escape_drawtext_text(&raw_text);
+            let font_opt = resolve_drawtext_font_for_style(
+                tc.font_family.as_deref(),
+                tc.bold.unwrap_or(true),
+                tc.italic.unwrap_or(false),
+            );
             let font_arg = font_opt
                 .as_ref()
                 .map(|f| format!("fontfile='{f}':"))
@@ -2954,10 +3023,18 @@ async fn run_ffmpeg_export_attempt(
             } else {
                 tc.color.trim()
             };
+            let bg_col = tc
+                .bg_color
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("#000000");
+            let bg_alpha = tc.bg_opacity.unwrap_or(0.72).clamp(0.1, 1.0);
+            let outline_w = tc.outline_width.unwrap_or(4.0).clamp(1.0, 10.0).round() as u32;
             let style_args = match tc.bg_style.as_str() {
-                "pill" => "box=1:boxcolor=black@0.65:boxborderw=14",
-                "outline" => "borderw=4:bordercolor=black",
-                _ => "shadowx=2:shadowy=2:shadowcolor=black@0.7",
+                "pill" => format!("box=1:boxcolor={bg_col}@{bg_alpha:.2}:boxborderw=14"),
+                "outline" => format!("borderw={outline_w}:bordercolor={bg_col}"),
+                _ => "shadowx=2:shadowy=2:shadowcolor=black@0.75".to_string(),
             };
             filter_parts.push(format!(
                 "{prev_v}drawtext={font_arg}text='{escaped_text}':fontsize={fsize}:fontcolor={color}:{style_args}:x=(w*{x_ratio:.4})-text_w/2:y=(h*{y_ratio:.4})-text_h/2:enable='between(t,{:.3},{:.3})'{next_v}",
