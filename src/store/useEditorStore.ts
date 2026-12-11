@@ -4683,7 +4683,6 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     });
     void get().loadDefaultBgmLibrary();
   },
-  },
 
   runSnapToBeats: async () => {
     const { timelineClips, masterAudio, audioClips } = get();
