@@ -235,7 +235,7 @@ export async function getSfxPack(): Promise<SfxPackItem[]> {
 
 export async function searchVisualCandidates(
   query: string,
-  limit = 4,
+  limit = 9,
   pexelsApiKey?: string,
   unsplashAccessKey?: string
 ): Promise<VisualCandidate[]> {

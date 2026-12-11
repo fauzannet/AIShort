@@ -1857,6 +1857,13 @@ fn hit_meta_matches_token(meta_tokens: &[String], meta_joined: &str, tok: &str) 
             return true;
         }
     }
+    if tok.len() >= 4
+        && meta_tokens
+            .iter()
+            .any(|mt| mt.len() >= 4 && token_similarity(mt, tok) >= 0.70)
+    {
+        return true;
+    }
     false
 }
 
@@ -1869,11 +1876,11 @@ fn score_image_hit(
     query: &str,
     category: &str,
 ) -> i32 {
-    if width < 260 || height < 180 || is_low_quality_host_or_url(url) {
+    if width < 120 || height < 90 || is_low_quality_host_or_url(url) {
         return -500;
     }
     let aspect = width as f64 / height.max(1) as f64;
-    if !(0.45..=2.25).contains(&aspect) {
+    if !(0.30..=3.20).contains(&aspect) {
         return -300;
     }
 
@@ -1931,7 +1938,14 @@ fn score_image_hit(
         if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
             return -400;
         }
-        return -250;
+        if source_name == "Web Search"
+            || source_name.contains("Pexels")
+            || source_name.contains("Unsplash")
+        {
+            score = 22;
+        } else {
+            return -250;
+        }
     }
 
     if combined_meta.contains("slideshare")
@@ -1969,14 +1983,6 @@ fn score_image_hit(
         || combined_meta.contains("vector")
     {
         score -= 220;
-    }
-    if combined_meta.contains("stok foto")
-        || combined_meta.contains("foto stok")
-        || combined_meta.contains("bebas royalti")
-        || combined_meta.contains("royalty-free")
-        || combined_meta.contains("royalty free")
-    {
-        score -= 35;
     }
     if combined_meta.contains("unsplash.com")
         || combined_meta.contains("pexels.com")
@@ -2588,7 +2594,7 @@ async fn download_and_normalize_image(
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    if bytes.len() < 4096 || bytes.len() > 14 * 1024 * 1024 {
+    if bytes.len() < 1500 || bytes.len() > 14 * 1024 * 1024 {
         return None;
     }
 
@@ -2763,6 +2769,57 @@ async fn search_unsplash_images(
     hits
 }
 
+fn extract_hit_host(hit: &RemoteImageHit) -> String {
+    let origin = decode_brave_origin_url(&hit.url);
+    let target = origin.as_deref().unwrap_or(hit.url.as_str());
+    target
+        .split("://")
+        .nth(1)
+        .unwrap_or(target)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_ascii_lowercase()
+}
+
+fn diversify_ranked_hits(hits: Vec<RemoteImageHit>) -> Vec<RemoteImageHit> {
+    if hits.len() <= 2 {
+        return hits;
+    }
+    let mut picked: Vec<RemoteImageHit> = Vec::with_capacity(hits.len());
+    let mut deferred: Vec<RemoteImageHit> = Vec::new();
+    let mut seen_hosts: HashSet<String> = HashSet::new();
+    let mut source_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for (idx, hit) in hits.into_iter().enumerate() {
+        if idx == 0 {
+            let host = extract_hit_host(&hit);
+            if !host.is_empty() {
+                seen_hosts.insert(host);
+            }
+            *source_counts.entry(hit.source_name.clone()).or_insert(0) += 1;
+            picked.push(hit);
+            continue;
+        }
+        let host = extract_hit_host(&hit);
+        let src_cnt = source_counts.get(&hit.source_name).copied().unwrap_or(0);
+        let fresh_host = host.is_empty() || !seen_hosts.contains(&host);
+        if fresh_host && src_cnt < 3 {
+            if !host.is_empty() {
+                seen_hosts.insert(host);
+            }
+            *source_counts.entry(hit.source_name.clone()).or_insert(0) += 1;
+            picked.push(hit);
+        } else {
+            deferred.push(hit);
+        }
+    }
+    picked.extend(deferred);
+    picked
+}
+
 async fn search_candidates_for_query(
     client: &reqwest::Client,
     ffmpeg_bin: &Path,
@@ -2818,9 +2875,10 @@ async fn search_candidates_for_query(
     }
 
     if merged.len() < limit {
+        let max_openverse = if merged.is_empty() { 4 } else { 2 };
         let mut openverse_added = 0usize;
         for hit in openverse {
-            if openverse_added >= 1 && !merged.is_empty() {
+            if openverse_added >= max_openverse {
                 break;
             }
             if exclude_urls.map(|s| s.contains(&hit.url)).unwrap_or(false) {
@@ -2834,8 +2892,9 @@ async fn search_candidates_for_query(
     }
 
     merged.sort_by(|a, b| b.score.cmp(&a.score));
+    let merged = diversify_ranked_hits(merged);
 
-    let fetch_slice = &merged[..merged.len().min((limit * 2 + 4).min(12))];
+    let fetch_slice = &merged[..merged.len().min((limit * 2 + 4).min(22))];
     let dl_tasks = fetch_slice.iter().map(|hit| async move {
         tokio::time::timeout(
             Duration::from_secs(7),
@@ -2878,7 +2937,7 @@ async fn score_candidate_with_vision(
     } else {
         format!(" Video topic: \"{}\".", topic.trim())
     };
-    let system_prompt = "You rank candidate reference images for short videos. Score 8-10 ONLY if clean photo/map/artwork clearly matches keyword and context without watermarks. Score 1-2 for ANY stock watermark (Shutterstock/Alamy/Getty/iStock/Dreamstime), multi-panel messy collages, pure text memes, blurry thumbnails, or unrelated clicks. Reply JSON only: {\"match_score\":1-10,\"is_relevant\":bool,\"has_heavy_text\":bool}";
+    let system_prompt = "You pick the best matching photo/map/artwork for a short video context. Accept normal or non-HD web photos if the subject matches the keyword or context. Only score 1-2 if clearly off-topic, cluttered stock-watermark grid, or pure text meme. Reply JSON only: {\"match_score\":1-10,\"is_relevant\":bool,\"has_heavy_text\":bool}";
     let prompt = format!(
         "Rate how well this image matches \"{keyword}\" for context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\"."
     );
@@ -3036,7 +3095,7 @@ async fn rerank_grid_with_vision(
     } else {
         format!(" Video topic: \"{}\".", topic.trim())
     };
-    let system_prompt = "You compare candidate photos side-by-side in a 2x2 grid: Panel 1=TOP-LEFT, Panel 2=TOP-RIGHT, Panel 3=BOTTOM-LEFT, Panel 4=BOTTOM-RIGHT. Score each active panel 1-10 for clean relevance. STRICTLY penalize (score 1-2 and include in text_heavy_indices) any panel with stock watermark text (Shutterstock/Alamy/Getty/iStock/Dreamstime), messy collages, or clickbait text banners. Pick best_index (1..N). Reply JSON only: {\"best_index\":1,\"scores\":[8,6,4,2],\"text_heavy_indices\":[],\"is_any_relevant\":true}";
+    let system_prompt = "You compare candidate photos in a 2x2 grid (1=TOP-LEFT, 2=TOP-RIGHT, 3=BOTTOM-LEFT, 4=BOTTOM-RIGHT). Pick the panel whose subject best fits the keyword/context; normal or non-HD web photos are acceptable as long as relevant. Only mark text_heavy_indices or score 1-2 for cluttered watermarked stock grids or completely off-topic text banners. Reply JSON only: {\"best_index\":1,\"scores\":[8,6,5,4],\"text_heavy_indices\":[],\"is_any_relevant\":true}";
     let prompt = format!(
         "Compare panels 1..{panel_count} for \"{keyword}\" in spoken context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\"."
     );
@@ -3226,7 +3285,7 @@ async fn rerank_candidates_with_vision(
                             - (i as f64 * 2.0);
                         ranked.push((cand, combined, base_s));
                     } else {
-                        ranked.push((cand, 400.0 - (i as f64 * 5.0), 4.5));
+                        ranked.push((cand, 300.0 - (i as f64 * 2.0), 4.5));
                     }
                 }
                 ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -3574,7 +3633,7 @@ pub async fn search_visual_candidates(
     fs::create_dir_all(&visual_cache_dir)
         .map_err(|e| format!("Gagal membuat folder visual cache: {e}"))?;
     let client = build_http_client()?;
-    let max_items = limit.unwrap_or(4).clamp(1, 6);
+    let max_items = limit.unwrap_or(9).clamp(1, 9);
     let cat = infer_category_from_query(trimmed);
     let pexels_ref = pexels_api_key
         .as_deref()
@@ -3949,7 +4008,7 @@ pub async fn generate_visual_sfx_overlays(
     }
 
     let total_plans = resolved_windows.len().max(1);
-    let cand_limit = 3;
+    let cand_limit = 9;
 
     emit_visual_progress(
         &app,
@@ -4216,12 +4275,7 @@ pub async fn generate_visual_sfx_overlays(
                 }
             }
 
-            let min_accept = if plan.is_user_suggested {
-                final_best_score < 2.2
-            } else {
-                (!final_best_rel && final_best_score < 4.5) || final_best_score < 3.6
-            };
-            if eval_ok && min_accept {
+            if eval_ok && !plan.is_user_suggested && !final_best_rel && final_best_score < 2.5 {
                 continue;
             }
         } else if let Some(ref text_m) = chosen_model {
@@ -4291,7 +4345,7 @@ pub async fn generate_visual_sfx_overlays(
                 }
             }
 
-            if eval_ok && !plan.is_user_suggested && (!final_best_rel || final_best_score < 4.5) {
+            if eval_ok && !plan.is_user_suggested && !final_best_rel && final_best_score < 2.8 {
                 continue;
             }
         }

@@ -2214,12 +2214,15 @@ export const RightDetailsPanel: React.FC = () => {
               </div>
 
               {selectedVisual.candidates.length > 0 && (
-                <div className="space-y-1">
-                  <span className="text-[10px] text-zinc-400">
-                    Pilih Kandidat ({selectedVisual.candidates.length})
-                  </span>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                    <span>Pilih Kandidat (Grid 3×3)</span>
+                    <span className="text-zinc-500">
+                      {Math.min(selectedVisual.candidates.length, 9)} foto
+                    </span>
+                  </div>
                   <div className="grid grid-cols-3 gap-1.5">
-                    {selectedVisual.candidates.map((cand) => {
+                    {selectedVisual.candidates.slice(0, 9).map((cand, idx) => {
                       const active = selectedVisual.activePath === cand.localPath;
                       return (
                         <button
@@ -2241,6 +2244,9 @@ export const RightDetailsPanel: React.FC = () => {
                             alt={cand.title}
                             className="h-full w-full object-cover"
                           />
+                          <span className="absolute left-1 top-1 rounded bg-black/75 px-1 text-[8px] font-semibold text-zinc-200">
+                            {idx + 1}
+                          </span>
                           <span className="absolute bottom-0 left-0 right-0 truncate bg-black/75 px-1 py-0.5 text-[8px] text-zinc-300">
                             {cand.sourceName}
                           </span>

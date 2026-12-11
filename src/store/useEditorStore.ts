@@ -3471,7 +3471,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     try {
       candidates = await searchVisualCandidates(
         trimmed,
-        4,
+        9,
         state.pexelsApiKey,
         state.unsplashAccessKey
       );
@@ -3559,7 +3559,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     try {
       const candidates = await searchVisualCandidates(
         trimmed,
-        4,
+        9,
         st.pexelsApiKey,
         st.unsplashAccessKey
       );

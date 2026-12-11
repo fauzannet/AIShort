@@ -5,6 +5,8 @@ Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otom
 ## [v1.3.10] - 2026-12-11
 ### Pembaruan Utama
 - **Perbaikan Deteksi `-fps_mode` FFmpeg (`-h long`)**: Memperbaiki `ffmpeg_fps_mode_flag` di `env_manager.rs` agar memeriksa `ffmpeg -hide_banner -h long` (membaca `stdout` & `stderr`), karena opsi `-fps_mode` pada FFmpeg modern (8.x / 2026) tidak muncul di output `-h` dasar dan sebelumnya memicu fallback keliru ke `-vsync` saat ekspor video (`h264_nvenc` maupun `libx264`).
+- **Auto Image & Pencarian Gambar Lebih Luas (Tidak Terlalu Ketat)**: Menambahkan toleransi ejaan/typo fuzzy (`token_similarity >= 0.70`) di `hit_meta_matches_token`, melonggarkan batas resolusi minimum ke `120x90`, ukuran unduhan ke `1500` byte, dan rentang rasio aspek `0.30..=3.20`, memberi baseline positif untuk hasil `Web Search` / `Pexels` / `Unsplash` yang kontekstual, serta melonggarkan prompt & batas skor penolakan Vision AI / Text AI agar gambar relevan non-HD tetap dipakai.
+- **Kandidat Gambar Grid 3×3 (9 Pilihan Variatif)**: Menaikkan jumlah kandidat ke `9` untuk pencarian manual maupun **Auto Image** (`search_visual_candidates` & `generate_visual_sfx_overlays`), menambahkan penyebaran sumber & host (`diversify_ranked_hits`) agar ke-9 kandidat lebih bervariasi, serta memperbarui tampilan `Pilih Kandidat (Grid 3×3)` di panel kanan dengan penomoran `1–9`.
 
 ## [v1.3.9] - 2026-12-11
 ### Pembaruan Utama
