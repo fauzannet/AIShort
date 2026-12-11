@@ -2,6 +2,10 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.0] - 2026-12-11
+### Pembaruan Utama
+- **Rilis v1.4.0 (Paket Musik Backsound Default, Grid Kandidat 3×3 & Auto Image Cepat)**: Mengonsolidasikan bundel **6 track Music Backsound default** (`Medieval.m4a`, `Arabian Oud.m4a`, `Chill Ambient.m4a`, `Acoustic Story.m4a`, `European Folk.m4a`, `Oriental Guzheng.m4a`) untuk installer maupun versi portabel, pencarian gambar **Grid 3×3 penuh (`9/9`)** yang lebih luwes terhadap variasi konteks serta cadangan URL CDN, percepatan pipeline Auto Image (`FuturesUnordered` + *circuit breaker* AI), serta perbaikan stabilitas ekspor `-fps_mode` FFmpeg dan build TypeScript `useEditorStore.ts`.
+
 ## [v1.3.10] - 2026-12-11
 ### Pembaruan Utama
 - **Perbaikan Deteksi `-fps_mode` FFmpeg (`-h long`)**: Memperbaiki `ffmpeg_fps_mode_flag` di `env_manager.rs` agar memeriksa `ffmpeg -hide_banner -h long` (membaca `stdout` & `stderr`), karena opsi `-fps_mode` pada FFmpeg modern (8.x / 2026) tidak muncul di output `-h` dasar dan sebelumnya memicu fallback keliru ke `-vsync` saat ekspor video (`h264_nvenc` maupun `libx264`).
