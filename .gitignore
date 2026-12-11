@@ -58,6 +58,8 @@ cache/
 *.wav
 *.m4a
 *.aac
+!src-tauri/default-bgm/
+!src-tauri/default-bgm/*.m4a
 
 release-assets/
 portable-stage/

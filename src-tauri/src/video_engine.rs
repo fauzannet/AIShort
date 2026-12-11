@@ -24,7 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
@@ -979,6 +979,199 @@ pub async fn import_master_audio(
     })
     .await
     .map_err(|e| format!("Gagal memproses file audio: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedDefaultBgmEntry {
+    size: u64,
+    duration: f64,
+    waveform_peaks: Vec<f32>,
+    beat_times: Vec<f64>,
+}
+
+fn is_supported_bgm_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "m4a" | "mp3" | "wav" | "ogg" | "aac" | "flac")
+}
+
+fn dir_has_audio_files(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|entry| is_supported_bgm_file(&entry.path()))
+}
+
+fn resolve_default_bgm_dir(app: &AppHandle, storage_root: &Path) -> Option<PathBuf> {
+    let custom_dir = storage_root.join("default-bgm");
+    if dir_has_audio_files(&custom_dir) {
+        return Some(custom_dir);
+    }
+
+    if let Ok(res_dir) = app.path().resource_dir() {
+        let cand = res_dir.join("default-bgm");
+        if dir_has_audio_files(&cand) {
+            return Some(cand);
+        }
+    }
+
+    if let Ok(curr_exe) = std::env::current_exe() {
+        for anc in curr_exe.ancestors().take(5) {
+            for cand in [anc.join("default-bgm"), anc.join("resources").join("default-bgm")] {
+                if dir_has_audio_files(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for cand in [cwd.join("default-bgm"), cwd.join("src-tauri").join("default-bgm")] {
+            if dir_has_audio_files(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    let manifest_bgm = Path::new(env!("CARGO_MANIFEST_DIR")).join("default-bgm");
+    if dir_has_audio_files(&manifest_bgm) {
+        return Some(manifest_bgm);
+    }
+
+    None
+}
+
+#[tauri::command]
+pub async fn list_default_bgm_assets(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<MasterAudioAsset>, String> {
+    let storage_root = get_storage_root(&app, &state)?;
+    let Some(bgm_dir) = resolve_default_bgm_dir(&app, &storage_root) else {
+        return Ok(Vec::new());
+    };
+    let Ok((ffmpeg_bin, ffprobe_bin)) = get_ffmpeg_and_ffprobe(&app, &state) else {
+        return Ok(Vec::new());
+    };
+
+    let Ok(rd) = fs::read_dir(&bgm_dir) else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !is_supported_bgm_file(&p) {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        files.push((name, p, size));
+    }
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    files.sort_by(|a, b| {
+        let a_med = a.0.to_ascii_lowercase().starts_with("medieval");
+        let b_med = b.0.to_ascii_lowercase().starts_with("medieval");
+        b_med
+            .cmp(&a_med)
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+
+    let cache_dir = storage_root.join("cache");
+    let cache_file = cache_dir.join("default_bgm_cache.json");
+    let mut cache_map: HashMap<String, CachedDefaultBgmEntry> = fs::read_to_string(&cache_file)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+    let mut ready_by_name: HashMap<String, MasterAudioAsset> = HashMap::new();
+    let mut to_probe: Vec<(String, PathBuf, u64)> = Vec::new();
+
+    for (name, p, size) in &files {
+        if let Some(cached) = cache_map.get(name) {
+            if cached.size == *size && cached.duration > 0.1 {
+                ready_by_name.insert(
+                    name.clone(),
+                    MasterAudioAsset {
+                        name: name.clone(),
+                        path: p.to_string_lossy().to_string(),
+                        duration: cached.duration,
+                        waveform_peaks: cached.waveform_peaks.clone(),
+                        beat_times: cached.beat_times.clone(),
+                    },
+                );
+                continue;
+            }
+        }
+        to_probe.push((name.clone(), p.clone(), *size));
+    }
+
+    if !to_probe.is_empty() {
+        let tasks = to_probe.into_iter().map(|(name, p, size)| {
+            let ff = ffmpeg_bin.clone();
+            let fp = ffprobe_bin.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let info = probe_media(&fp, &p).ok()?;
+                    let (waveform_peaks, beat_times) =
+                        extract_audio_waveform_and_beats(&ff, &p, 720);
+                    let dur = (info.duration * 1000.0).round() / 1000.0;
+                    Some((name, p, size, dur, waveform_peaks, beat_times))
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        });
+
+        let results = join_all(tasks).await;
+        let mut cache_updated = false;
+        for item in results.into_iter().flatten() {
+            let (name, p, size, dur, peaks, beats) = item;
+            cache_map.insert(
+                name.clone(),
+                CachedDefaultBgmEntry {
+                    size,
+                    duration: dur,
+                    waveform_peaks: peaks.clone(),
+                    beat_times: beats.clone(),
+                },
+            );
+            ready_by_name.insert(
+                name.clone(),
+                MasterAudioAsset {
+                    name,
+                    path: p.to_string_lossy().to_string(),
+                    duration: dur,
+                    waveform_peaks: peaks,
+                    beat_times: beats,
+                },
+            );
+            cache_updated = true;
+        }
+        if cache_updated {
+            let _ = fs::create_dir_all(&cache_dir);
+            if let Ok(json_str) = serde_json::to_string(&cache_map) {
+                let _ = fs::write(&cache_file, json_str);
+            }
+        }
+    }
+
+    let out = files
+        .into_iter()
+        .filter_map(|(name, _, _)| ready_by_name.remove(&name))
+        .collect();
+    Ok(out)
 }
 
 fn analyze_audio_vibe(

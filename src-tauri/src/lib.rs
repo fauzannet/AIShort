@@ -42,6 +42,7 @@ pub fn run() {
             video_engine::import_raw_videos,
             video_engine::ensure_video_proxy,
             video_engine::import_master_audio,
+            video_engine::list_default_bgm_assets,
             video_engine::auto_generate_cut,
             video_engine::rebalance_timeline_clips,
             video_engine::snap_timeline_to_beats,

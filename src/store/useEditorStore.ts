@@ -69,6 +69,7 @@ import {
   importMasterAudio,
   importRawVideos,
   installMissingEngines,
+  listDefaultBgmAssets,
   listInstalledModels,
   listOpenAiModels,
   listWhisperModels,
@@ -402,6 +403,7 @@ interface EditorState {
   loadMasterAudio: (path: string) => Promise<void>;
   clearMasterAudio: () => void;
   addBgmAudioFiles: (paths: string[]) => Promise<void>;
+  loadDefaultBgmLibrary: () => Promise<void>;
   removeBgmFromLibrary: (path: string) => void;
   addAudioClipToTrack: (asset: MasterAudioAsset, track: AudioTrackKind) => void;
 
@@ -1652,6 +1654,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       await get().refreshCacheSize();
       await get().refreshDownloadCacheSize();
       await get().refreshWhisperModels();
+      await get().loadDefaultBgmLibrary();
       if (status.ollamaRunning) {
         await get().refreshModels();
       }
@@ -1681,6 +1684,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       await get().refreshCacheSize();
       await get().refreshDownloadCacheSize();
       await get().refreshWhisperModels();
+      await get().loadDefaultBgmLibrary();
       if (status.ollamaRunning) {
         await get().refreshModels();
       } else {
@@ -1719,6 +1723,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         await get().refreshModels();
       }
       if (status.ready) {
+        await get().loadDefaultBgmLibrary();
         set({
           installingEngines: false,
           setupProgress: {
@@ -2416,6 +2421,29 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((state) => ({
       bgmLibrary: state.bgmLibrary.filter((b) => b.path !== path),
     }));
+  },
+
+  loadDefaultBgmLibrary: async () => {
+    try {
+      const defaults = await listDefaultBgmAssets();
+      if (!defaults || defaults.length === 0) return;
+      set((state) => {
+        const existingPaths = new Set(state.bgmLibrary.map((b) => b.path));
+        const existingNames = new Set(
+          state.bgmLibrary.map((b) => b.name.toLowerCase())
+        );
+        const toAdd = defaults.filter(
+          (item) =>
+            !existingPaths.has(item.path) &&
+            !existingNames.has(item.name.toLowerCase())
+        );
+        if (toAdd.length === 0) return state;
+        return {
+          bgmLibrary: [...state.bgmLibrary, ...toAdd],
+        };
+      });
+    } catch {
+    }
   },
 
   addAudioClipToTrack: (asset, track) => {
@@ -4653,6 +4681,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       exportError: null,
       autosaveDraftAvailable: null,
     });
+    void get().loadDefaultBgmLibrary();
+  },
   },
 
   runSnapToBeats: async () => {
@@ -5099,6 +5129,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           `Proyek dimuat dari ${path}`
         ),
       }));
+      void get().loadDefaultBgmLibrary();
     } catch (err) {
       set((state) => ({
         notifications: appendNotification(
@@ -5249,6 +5280,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           "Draft sesi terakhir berhasil dipulihkan."
         ),
       }));
+      void get().loadDefaultBgmLibrary();
     } catch {
       set({ autosaveDraftAvailable: null });
     }

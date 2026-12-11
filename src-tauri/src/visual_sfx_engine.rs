@@ -13,6 +13,7 @@ use crate::video_engine::extract_audio_waveform_and_beats;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -165,6 +166,7 @@ struct MatchedVisualPlan {
 struct RemoteImageHit {
     title: String,
     url: String,
+    fallback_url: Option<String>,
     source_name: String,
     width: u32,
     height: u32,
@@ -208,8 +210,8 @@ fn encode_uri_component(input: &str) -> String {
 
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(7))
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| format!("Gagal membuat HTTP client: {e}"))
@@ -1261,7 +1263,7 @@ async fn extract_keywords_with_ollama(
                 "options": {
                     "temperature": 0.15,
                     "num_ctx": ctx_size,
-                    "num_predict": 950
+                    "num_predict": 650
                 }
             });
             if is_thinking {
@@ -1279,16 +1281,13 @@ async fn extract_keywords_with_ollama(
                 client,
                 &body,
                 model_name,
-                45,
+                30,
                 cancel,
                 live_ctx,
             )
             .await
             else {
-                if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
-                    return None;
-                }
-                continue;
+                break;
             };
             if let Some(app_h) = telemetry_app {
                 emit_ai_speed_telemetry(
@@ -1724,10 +1723,9 @@ fn resolve_precise_word_timing(
     None
 }
 
-fn is_low_quality_host_or_url(url: &str) -> bool {
+fn is_watermark_stock_host(url: &str) -> bool {
     let lower = url.to_lowercase();
-    lower.ends_with(".gif")
-        || lower.contains("shutterstock")
+    lower.contains("shutterstock")
         || lower.contains("istockphoto")
         || lower.contains("gettyimages")
         || lower.contains("alamy")
@@ -1736,32 +1734,17 @@ fn is_low_quality_host_or_url(url: &str) -> bool {
         || lower.contains("depositphotos")
         || lower.contains("vecteezy")
         || lower.contains("freepik")
-        || lower.contains("pond5")
-        || lower.contains("dissolve")
-        || lower.contains("stockcake")
-        || lower.contains("shopee")
-        || lower.contains("tokopedia")
-        || lower.contains("lazada")
-        || lower.contains("bukalapak")
-        || lower.contains("aliexpress")
-        || lower.contains("temu.com")
-        || lower.contains("tenor.com")
-        || lower.contains("giphy.com")
-        || lower.contains("pngwing")
-        || lower.contains("pngegg")
-        || lower.contains("cleanpng")
-        || lower.contains("kindpng")
-        || lower.contains("imgbin")
-        || lower.contains("klook.com")
-        || lower.contains("slideshare")
-        || lower.contains("scribd")
-        || lower.contains("studocu")
-        || lower.contains("brainly")
+}
+
+fn is_low_quality_host_or_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.ends_with(".gif")
         || lower.contains("favicon")
         || lower.contains("sprite")
         || lower.contains("avatar")
         || lower.contains("badge")
-        || lower.contains("icon")
+        || lower.contains("/icon")
+        || lower.contains("_icon")
 }
 
 fn is_supported_image_url(url: &str) -> bool {
@@ -1880,7 +1863,7 @@ fn score_image_hit(
         return -500;
     }
     let aspect = width as f64 / height.max(1) as f64;
-    if !(0.30..=3.20).contains(&aspect) {
+    if !(0.25..=3.60).contains(&aspect) {
         return -300;
     }
 
@@ -1898,10 +1881,9 @@ fn score_image_hit(
             || combined_meta.contains("flag of")
             || combined_meta.contains("coat_of_arms")
             || combined_meta.contains("coat of arms")
-            || combined_meta.contains("emblem")
             || combined_meta.contains("bendera"))
     {
-        return -450;
+        return 12;
     }
 
     let mut score = 45;
@@ -1935,16 +1917,13 @@ fn score_image_hit(
     }
 
     if (entity_count > 0 && entity_matches == 0) || (core_count > 0 && subject_matches == 0) {
-        if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
-            return -400;
+        if source_name == "Bing Web" {
+            return -250;
         }
-        if source_name == "Web Search"
-            || source_name.contains("Pexels")
-            || source_name.contains("Unsplash")
-        {
+        if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
             score = 22;
         } else {
-            return -250;
+            score = 28;
         }
     }
 
@@ -1958,31 +1937,26 @@ fn score_image_hit(
         || combined_meta.contains("macam-macam")
         || combined_meta.contains("hubungan antar")
         || combined_meta.contains("ppkn")
-        || combined_meta.contains("materi")
-        || combined_meta.contains("rangkuman")
         || combined_meta.contains("makalah")
         || combined_meta.contains("worksheet")
         || combined_meta.contains("pptx")
-        || combined_meta.contains("flowchart")
-        || combined_meta.contains("infografis")
-        || combined_meta.contains("tutorial")
         || combined_meta.contains("pelatihan")
-        || combined_meta.contains("media massa")
         || combined_meta.contains("microsoft word")
     {
         score -= 350;
     }
 
+    if is_watermark_stock_host(url) {
+        score -= 28;
+    }
     if combined_meta.contains("meme")
         || combined_meta.contains("youtube")
-        || combined_meta.contains("thumbnail")
         || combined_meta.contains("infographic")
         || combined_meta.contains("diagram")
-        || combined_meta.contains("poster")
         || combined_meta.contains("clipart")
         || combined_meta.contains("vector")
     {
-        score -= 220;
+        score -= 22;
     }
     if combined_meta.contains("unsplash.com")
         || combined_meta.contains("pexels.com")
@@ -1996,7 +1970,7 @@ fn score_image_hit(
             || combined_meta.contains("grayscale")
             || combined_meta.contains("black_and_white"))
     {
-        score -= 40;
+        score -= 15;
     }
 
     if width >= 520 && height >= 360 {
@@ -2017,26 +1991,34 @@ fn score_image_hit(
                 || combined_meta.contains("region")
                 || combined_meta.contains("empire")
             {
-                score += 90;
+                score += 65;
             } else {
-                score -= 70;
+                score -= 10;
             }
             if source_name.contains("Wikimedia") || source_name.contains("Wikipedia") {
-                score += 28;
+                score += 20;
             }
         }
         "history" => {
             if source_name.contains("Wikipedia") || source_name.contains("Wikimedia") {
-                score += 32;
+                score += 24;
             }
         }
         _ => {
             if source_name.contains("Bing") || source_name.contains("Web Search") {
                 score += 26;
             } else if source_name.contains("Wikimedia") || source_name.contains("Wikipedia") {
-                score += 16;
+                score += 18;
             }
         }
+    }
+
+    if !combined_meta.contains("slideshare")
+        && !combined_meta.contains("scribd")
+        && !combined_meta.contains("brainly")
+        && score <= 0
+    {
+        score = 10;
     }
 
     score
@@ -2099,6 +2081,7 @@ async fn search_wikipedia_images(
                     hits.push(RemoteImageHit {
                         title,
                         url: img_url,
+                        fallback_url: None,
                         source_name: src,
                         width: w,
                         height: h,
@@ -2184,6 +2167,7 @@ async fn search_wikimedia_commons(
                 hits.push(RemoteImageHit {
                     title,
                     url: raw_url,
+                    fallback_url: None,
                     source_name: "Wikimedia".to_string(),
                     width: w,
                     height: h,
@@ -2246,9 +2230,14 @@ async fn search_bing_images(
                 let h = val.get("mh").and_then(|n| n.as_u64()).unwrap_or(480) as u32;
                 let sc = score_image_hit(&title, &img_url, "Bing Web", w, h, query, category);
                 if sc > 0 && is_supported_image_url(&img_url) {
+                    let turl = val
+                        .get("turl")
+                        .and_then(|u| u.as_str())
+                        .map(str::to_string);
                     hits.push(RemoteImageHit {
                         title,
                         url: img_url,
+                        fallback_url: turl,
                         source_name: "Web Search".to_string(),
                         width: w,
                         height: h,
@@ -2336,6 +2325,7 @@ async fn search_duckduckgo_images(
                 hits.push(RemoteImageHit {
                     title,
                     url: img_url,
+                    fallback_url: None,
                     source_name: "Web Search".to_string(),
                     width: w,
                     height: h,
@@ -2398,6 +2388,7 @@ async fn search_openverse_images(
                     hits.push(RemoteImageHit {
                         title,
                         url: img_url,
+                        fallback_url: None,
                         source_name: "Openverse".to_string(),
                         width: w,
                         height: h,
@@ -2520,13 +2511,14 @@ async fn search_brave_images(
             hits.push(RemoteImageHit {
                 title,
                 url: proxy_url,
+                fallback_url: orig_url,
                 source_name: "Web Search".to_string(),
                 width: w,
                 height: h,
                 score: sc + 12,
             });
         }
-        if hits.len() >= 14 {
+        if hits.len() >= 28 {
             break;
         }
     }
@@ -2542,30 +2534,12 @@ fn hash_url_key(url: &str) -> String {
     format!("{h:016x}")
 }
 
-async fn download_and_normalize_image(
+async fn fetch_image_bytes_for_url(
     client: &reqwest::Client,
-    ffmpeg_bin: &Path,
-    visual_cache_dir: &Path,
-    hit: &RemoteImageHit,
-) -> Option<VisualCandidate> {
-    let url_key = hash_url_key(&hit.url);
-    for ext in ["jpg", "png"] {
-        let cached = visual_cache_dir.join(format!("vis_url_{url_key}.{ext}"));
-        if cached.is_file() && fs::metadata(&cached).map(|m| m.len() > 2048).unwrap_or(false) {
-            return Some(VisualCandidate {
-                id: format!("url_{url_key}"),
-                title: hit.title.clone(),
-                image_url: hit.url.clone(),
-                local_path: cached.to_string_lossy().to_string(),
-                source_name: hit.source_name.clone(),
-                width: hit.width,
-                height: hit.height,
-            });
-        }
-    }
-
-    let url_low = hit.url.to_lowercase();
-    let mut req = client.get(&hit.url).header(
+    target_url: &str,
+) -> Option<(reqwest::Response, String)> {
+    let url_low = target_url.to_lowercase();
+    let mut req = client.get(target_url).header(
         reqwest::header::ACCEPT,
         "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     );
@@ -2593,12 +2567,69 @@ async fn download_and_normalize_image(
     if !content_type.is_empty() && !content_type.starts_with("image/") {
         return None;
     }
+    Some((resp, content_type))
+}
+
+async fn download_and_normalize_image(
+    client: &reqwest::Client,
+    ffmpeg_bin: &Path,
+    visual_cache_dir: &Path,
+    hit: &RemoteImageHit,
+) -> Option<VisualCandidate> {
+    let url_key = hash_url_key(&hit.url);
+    for ext in ["jpg", "png"] {
+        let cached = visual_cache_dir.join(format!("vis_url_{url_key}.{ext}"));
+        if cached.is_file() && fs::metadata(&cached).map(|m| m.len() > 800).unwrap_or(false) {
+            return Some(VisualCandidate {
+                id: format!("url_{url_key}"),
+                title: hit.title.clone(),
+                image_url: hit.url.clone(),
+                local_path: cached.to_string_lossy().to_string(),
+                source_name: hit.source_name.clone(),
+                width: hit.width,
+                height: hit.height,
+            });
+        }
+    }
+
+    let mut fetched = fetch_image_bytes_for_url(client, &hit.url).await;
+    if fetched.is_none() {
+        if let Some(ref fb) = hit.fallback_url {
+            if fb != &hit.url {
+                fetched = fetch_image_bytes_for_url(client, fb).await;
+            }
+        }
+    }
+    let (resp, content_type) = fetched?;
     let bytes = resp.bytes().await.ok()?;
-    if bytes.len() < 1500 || bytes.len() > 14 * 1024 * 1024 {
+    if bytes.len() < 800 || bytes.len() > 14 * 1024 * 1024 {
         return None;
     }
 
     let tmp_id = Uuid::new_v4().to_string();
+    let is_valid_jpeg = bytes.len() >= 12 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let is_valid_png = bytes.len() >= 24
+        && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    if (is_valid_jpeg || is_valid_png) && bytes.len() <= 1_200_000 {
+        let out_ext = if is_valid_png { "png" } else { "jpg" };
+        let out_path = visual_cache_dir.join(format!("vis_url_{url_key}.{out_ext}"));
+        let tmp_out = visual_cache_dir.join(format!("tmp_vis_{tmp_id}.{out_ext}"));
+        if fs::write(&tmp_out, &bytes).is_ok()
+            && (fs::rename(&tmp_out, &out_path).is_ok() || out_path.exists())
+        {
+            return Some(VisualCandidate {
+                id: format!("url_{url_key}"),
+                title: hit.title.clone(),
+                image_url: hit.url.clone(),
+                local_path: out_path.to_string_lossy().to_string(),
+                source_name: hit.source_name.clone(),
+                width: hit.width,
+                height: hit.height,
+            });
+        }
+        let _ = fs::remove_file(&tmp_out);
+    }
+
     let is_png = content_type.contains("png") || hit.url.to_lowercase().contains(".png");
     let raw_ext = if is_png {
         "png"
@@ -2697,6 +2728,7 @@ async fn search_pexels_images(
                 hits.push(RemoteImageHit {
                     title,
                     url: img_url,
+                    fallback_url: None,
                     source_name: "Pexels HD".to_string(),
                     width: w,
                     height: h,
@@ -2758,6 +2790,7 @@ async fn search_unsplash_images(
                 hits.push(RemoteImageHit {
                     title,
                     url: img_url,
+                    fallback_url: None,
                     source_name: "Unsplash HD".to_string(),
                     width: w,
                     height: h,
@@ -2833,23 +2866,19 @@ async fn search_candidates_for_query(
 ) -> Vec<VisualCandidate> {
     let p_key = pexels_key.unwrap_or("");
     let u_key = unsplash_key.unwrap_or("");
-    let (pexels_r, unsplash_r, brave_r, openverse_r, bing_r, ddg_r, wp_en_r, wp_id_r, commons_r) = tokio::join!(
-        tokio::time::timeout(Duration::from_millis(3800), search_pexels_images(client, query, p_key, category)),
-        tokio::time::timeout(Duration::from_millis(3800), search_unsplash_images(client, query, u_key, category)),
-        tokio::time::timeout(Duration::from_millis(4200), search_brave_images(client, query, category)),
-        tokio::time::timeout(Duration::from_millis(3500), search_openverse_images(client, query, category)),
-        tokio::time::timeout(Duration::from_millis(3500), search_bing_images(client, query, category)),
-        tokio::time::timeout(Duration::from_millis(2500), search_duckduckgo_images(client, query, category)),
-        tokio::time::timeout(Duration::from_millis(3800), search_wikipedia_images(client, "en", query, category)),
-        tokio::time::timeout(Duration::from_millis(3800), search_wikipedia_images(client, "id", query, category)),
-        tokio::time::timeout(Duration::from_millis(3800), search_wikimedia_commons(client, query, category))
+    let (pexels_r, unsplash_r, brave_r, bing_r, wp_en_r, wp_id_r, commons_r) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(2400), search_pexels_images(client, query, p_key, category)),
+        tokio::time::timeout(Duration::from_millis(2400), search_unsplash_images(client, query, u_key, category)),
+        tokio::time::timeout(Duration::from_millis(2600), search_brave_images(client, query, category)),
+        tokio::time::timeout(Duration::from_millis(2200), search_bing_images(client, query, category)),
+        tokio::time::timeout(Duration::from_millis(2400), search_wikipedia_images(client, "en", query, category)),
+        tokio::time::timeout(Duration::from_millis(2400), search_wikipedia_images(client, "id", query, category)),
+        tokio::time::timeout(Duration::from_millis(2400), search_wikimedia_commons(client, query, category))
     );
     let pexels = pexels_r.unwrap_or_default();
     let unsplash = unsplash_r.unwrap_or_default();
     let brave = brave_r.unwrap_or_default();
-    let openverse = openverse_r.unwrap_or_default();
     let bing = bing_r.unwrap_or_default();
-    let ddg = ddg_r.unwrap_or_default();
     let wp_en = wp_en_r.unwrap_or_default();
     let wp_id = wp_id_r.unwrap_or_default();
     let commons = commons_r.unwrap_or_default();
@@ -2864,7 +2893,6 @@ async fn search_candidates_for_query(
         .chain(wp_en.into_iter())
         .chain(wp_id.into_iter())
         .chain(bing.into_iter())
-        .chain(ddg.into_iter())
     {
         if exclude_urls.map(|s| s.contains(&hit.url)).unwrap_or(false) {
             continue;
@@ -2875,18 +2903,32 @@ async fn search_candidates_for_query(
     }
 
     if merged.len() < limit {
-        let max_openverse = if merged.is_empty() { 4 } else { 2 };
-        let mut openverse_added = 0usize;
-        for hit in openverse {
-            if openverse_added >= max_openverse {
-                break;
-            }
+        let (ddg_r, openverse_r) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(1800), search_duckduckgo_images(client, query, category)),
+            tokio::time::timeout(Duration::from_millis(2000), search_openverse_images(client, query, category))
+        );
+        for hit in ddg_r.unwrap_or_default() {
             if exclude_urls.map(|s| s.contains(&hit.url)).unwrap_or(false) {
                 continue;
             }
             if seen_urls.insert(hit.url.clone()) {
                 merged.push(hit);
-                openverse_added += 1;
+            }
+        }
+        if merged.len() < limit {
+            let max_openverse = if merged.is_empty() { 4 } else { 2 };
+            let mut openverse_added = 0usize;
+            for hit in openverse_r.unwrap_or_default() {
+                if openverse_added >= max_openverse {
+                    break;
+                }
+                if exclude_urls.map(|s| s.contains(&hit.url)).unwrap_or(false) {
+                    continue;
+                }
+                if seen_urls.insert(hit.url.clone()) {
+                    merged.push(hit);
+                    openverse_added += 1;
+                }
             }
         }
     }
@@ -2894,24 +2936,55 @@ async fn search_candidates_for_query(
     merged.sort_by(|a, b| b.score.cmp(&a.score));
     let merged = diversify_ranked_hits(merged);
 
-    let fetch_slice = &merged[..merged.len().min((limit * 2 + 4).min(22))];
-    let dl_tasks = fetch_slice.iter().map(|hit| async move {
-        tokio::time::timeout(
-            Duration::from_secs(7),
-            download_and_normalize_image(client, ffmpeg_bin, visual_cache_dir, hit),
-        )
-        .await
-        .ok()
-        .flatten()
-    });
-    let mut candidates: Vec<VisualCandidate> = join_all(dl_tasks).await.into_iter().flatten().collect();
-    candidates.truncate(limit);
-    candidates
+    let slice_len = merged.len().min((limit * 2 + 2).min(18));
+    let mut dl_tasks: FuturesUnordered<_> = merged[..slice_len]
+        .iter()
+        .enumerate()
+        .map(|(rank_idx, hit)| async move {
+            let res = tokio::time::timeout(
+                Duration::from_millis(3600),
+                download_and_normalize_image(client, ffmpeg_bin, visual_cache_dir, hit),
+            )
+            .await
+            .ok()
+            .flatten();
+            (rank_idx, res)
+        })
+        .collect();
+
+    let mut collected: Vec<(usize, VisualCandidate)> = Vec::with_capacity(limit);
+    let dl_deadline = tokio::time::sleep(Duration::from_millis(4500));
+    tokio::pin!(dl_deadline);
+    loop {
+        if collected.len() >= limit {
+            break;
+        }
+        tokio::select! {
+            _ = &mut dl_deadline => {
+                break;
+            }
+            next_item = dl_tasks.next() => {
+                match next_item {
+                    Some((rank_idx, Some(cand))) => {
+                        collected.push((rank_idx, cand));
+                    }
+                    Some((_, None)) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+    collected.sort_by_key(|(rank_idx, _)| *rank_idx);
+    collected.into_iter().map(|(_, cand)| cand).collect()
 }
 
 fn infer_category_from_query(query: &str) -> &'static str {
     let lower = query.to_lowercase();
-    if lower.contains("map") || lower.contains("peta") || map_country_to_english(query).is_some() {
+    if lower.contains("map")
+        || lower.contains("peta")
+        || lower.contains("atlas")
+        || (query.split_whitespace().count() == 1 && map_country_to_english(query).is_some())
+    {
         return "map";
     }
     if lower.contains("store") || lower.contains("toko") || lower.contains("logo") {
@@ -3167,7 +3240,7 @@ async fn rerank_grid_with_vision(
             "/api/generate",
             &payload,
             vision_model,
-            Some(25),
+            Some(18),
             cancel,
             live_ctx,
         )
@@ -3367,16 +3440,18 @@ async fn verify_candidates_with_text_ai(
     if candidates.is_empty() {
         return (candidates, 0.0, false, false);
     }
+    let eval_n = candidates.len().min(5);
     let cand_lines: Vec<String> = candidates
         .iter()
+        .take(eval_n)
         .enumerate()
         .map(|(i, c)| {
             format!(
                 "{}. source=\"{}\" title=\"{}\" url=\"{}\"",
                 i + 1,
                 c.source_name,
-                c.title.chars().take(110).collect::<String>(),
-                c.image_url.chars().take(120).collect::<String>()
+                c.title.chars().take(90).collect::<String>(),
+                c.image_url.chars().take(100).collect::<String>()
             )
         })
         .collect();
@@ -3434,7 +3509,7 @@ async fn verify_candidates_with_text_ai(
             "options": {
                 "temperature": 0.1,
                 "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
-                "num_predict": if is_thinking { 320 } else { 180 }
+                "num_predict": if is_thinking { 200 } else { 120 }
             }
         });
         if is_thinking {
@@ -3448,7 +3523,7 @@ async fn verify_candidates_with_text_ai(
             client,
             &body,
             model_name,
-            30,
+            16,
             cancel,
             live_ctx,
         )
@@ -3492,7 +3567,7 @@ async fn verify_candidates_with_text_ai(
         return (candidates, 6.0, true, false);
     };
 
-    let n = candidates.len();
+    let n = eval_n;
     let best_idx_1 = parsed
         .get("best_index")
         .and_then(|v| v.as_u64())
@@ -3522,15 +3597,19 @@ async fn verify_candidates_with_text_ai(
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let s = scores.get(i).copied().unwrap_or(4.5);
-            let bonus = if i + 1 == best_idx_1 { 60.0 } else { 0.0 };
-            (c, s * 100.0 + bonus - (i as f64 * 2.0), s)
+            if i < eval_n {
+                let s = scores.get(i).copied().unwrap_or(4.5);
+                let bonus = if i + 1 == best_idx_1 { 60.0 } else { 0.0 };
+                (c, s * 100.0 + bonus - (i as f64 * 2.0), s)
+            } else {
+                (c, 300.0 - (i as f64 * 2.0), 4.5)
+            }
         })
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     let best_sc = ranked.first().map(|r| r.2).unwrap_or(0.0);
     let sorted = ranked.into_iter().map(|r| r.0).collect();
-    (sorted, best_sc, any_rel && best_sc >= 4.5, true)
+    (sorted, best_sc, any_rel && best_sc >= 3.8, true)
 }
 
 async fn generate_ai_fallback_image(
@@ -3668,6 +3747,32 @@ pub async fn search_visual_candidates(
                 &visual_cache_dir,
                 &stripped_q,
                 cat,
+                max_items.saturating_sub(candidates.len()),
+                Some(&seen_urls),
+                pexels_ref,
+                unsplash_ref,
+            )
+            .await;
+            candidates.extend(extra);
+            candidates.truncate(max_items);
+        }
+    }
+
+    if candidates.len() < max_items {
+        let core_tok = trimmed
+            .split_whitespace()
+            .map(clean_token)
+            .find(|t| t.len() >= 3 && !is_query_fluff_word(t) && !is_indonesian_query_wrapper(t))
+            .unwrap_or_default();
+        if !core_tok.is_empty() && !core_tok.eq_ignore_ascii_case(trimmed) {
+            let seen_urls: HashSet<String> =
+                candidates.iter().map(|c| c.image_url.clone()).collect();
+            let extra = search_candidates_for_query(
+                &client,
+                &ffmpeg_bin,
+                &visual_cache_dir,
+                &core_tok,
+                "object",
                 max_items.saturating_sub(candidates.len()),
                 Some(&seen_urls),
                 pexels_ref,
@@ -4018,7 +4123,7 @@ pub async fn generate_visual_sfx_overlays(
         None,
     );
 
-    let search_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let search_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
     let search_tasks = resolved_windows.into_iter().enumerate().map(|(idx, (plan, start, end))| {
         let sem_c = search_sem.clone();
         let client_c = client.clone();
@@ -4077,6 +4182,9 @@ pub async fn generate_visual_sfx_overlays(
     let mut sfx_clips = Vec::new();
     let mut used_urls = HashSet::new();
     let mut vision_verified_any = false;
+    let mut vision_failures = 0usize;
+    let text_ai_alive = use_openai || ai_judged || use_fast_suggest_only;
+    let mut text_failures = 0usize;
 
     for (idx, plan, start, end, initial_cands) in prefetched_windows.into_iter() {
         if cancel_tok.is_cancelled() {
@@ -4101,10 +4209,14 @@ pub async fn generate_visual_sfx_overlays(
             .filter(|c| !used_urls.contains(&c.image_url))
             .collect();
         let mut tried_fallback = false;
-        if cands.is_empty() {
+        if cands.len() < cand_limit {
             if let Some(ref fq) = plan.fallback_query {
                 tried_fallback = true;
-                cands = tokio::select! {
+                let mut ex = used_urls.clone();
+                for cur in &cands {
+                    ex.insert(cur.image_url.clone());
+                }
+                let extra = tokio::select! {
                     _ = cancel_tok.cancelled() => {
                         return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
                     }
@@ -4114,16 +4226,22 @@ pub async fn generate_visual_sfx_overlays(
                         &visual_cache_dir,
                         fq,
                         &plan.category,
-                        cand_limit,
-                        Some(&used_urls),
+                        cand_limit.saturating_sub(cands.len()),
+                        Some(&ex),
                         pexels_key,
                         unsplash_key,
                     ) => c,
                 };
+                cands.extend(extra);
+                cands.truncate(cand_limit);
             }
         }
-        if cands.is_empty() && plan.search_query != plan.keyword {
-            cands = tokio::select! {
+        if cands.len() < cand_limit && plan.search_query != plan.keyword {
+            let mut ex = used_urls.clone();
+            for cur in &cands {
+                ex.insert(cur.image_url.clone());
+            }
+            let extra = tokio::select! {
                 _ = cancel_tok.cancelled() => {
                     return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
                 }
@@ -4133,12 +4251,14 @@ pub async fn generate_visual_sfx_overlays(
                     &visual_cache_dir,
                     &plan.keyword,
                     &plan.category,
-                    cand_limit,
-                    Some(&used_urls),
+                    cand_limit.saturating_sub(cands.len()),
+                    Some(&ex),
                     pexels_key,
                     unsplash_key,
                 ) => c,
             };
+            cands.extend(extra);
+            cands.truncate(cand_limit);
         }
         if cands.is_empty() {
             if allow_ai_img_fallback {
@@ -4164,7 +4284,10 @@ pub async fn generate_visual_sfx_overlays(
             }
         }
 
-        if let Some(ref vm) = chosen_vision_model {
+        if let Some(vm) = chosen_vision_model
+            .as_deref()
+            .filter(|_| vision_failures < 2)
+        {
             emit_visual_progress(
                 &app,
                 (pct + 2).min(97),
@@ -4195,12 +4318,15 @@ pub async fn generate_visual_sfx_overlays(
             }
             if eval_ok {
                 vision_verified_any = true;
+                vision_failures = 0;
+            } else {
+                vision_failures += 1;
             }
             cands = reranked;
             let mut final_best_score = best_score;
             let mut final_best_rel = best_rel;
 
-            if eval_ok && !best_rel && best_score < 4.0 && !tried_fallback {
+            if eval_ok && !best_rel && best_score < 3.0 && !tried_fallback {
                 let retry_q = plan
                     .fallback_query
                     .as_deref()
@@ -4278,7 +4404,10 @@ pub async fn generate_visual_sfx_overlays(
             if eval_ok && !plan.is_user_suggested && !final_best_rel && final_best_score < 2.5 {
                 continue;
             }
-        } else if let Some(ref text_m) = chosen_model {
+        } else if let Some(text_m) = chosen_model
+            .as_deref()
+            .filter(|_| text_ai_alive && text_failures < 2)
+        {
             let (reranked, best_score, best_rel, eval_ok) = verify_candidates_with_text_ai(
                 &ai_client,
                 text_m,
@@ -4295,11 +4424,16 @@ pub async fn generate_visual_sfx_overlays(
             if cancel_tok.is_cancelled() {
                 return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
             }
+            if eval_ok {
+                text_failures = 0;
+            } else {
+                text_failures += 1;
+            }
             cands = reranked;
             let mut final_best_score = best_score;
             let mut final_best_rel = best_rel;
 
-            if eval_ok && (!best_rel || best_score < 5.8) && !tried_fallback {
+            if eval_ok && !best_rel && best_score < 3.5 && !tried_fallback {
                 let retry_q = plan
                     .fallback_query
                     .as_deref()

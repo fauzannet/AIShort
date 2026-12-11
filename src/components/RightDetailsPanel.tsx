@@ -2213,49 +2213,61 @@ export const RightDetailsPanel: React.FC = () => {
                 )}
               </div>
 
-              {selectedVisual.candidates.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[10px] text-zinc-400">
-                    <span>Pilih Kandidat (Grid 3×3)</span>
-                    <span className="text-zinc-500">
-                      {Math.min(selectedVisual.candidates.length, 9)} foto
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {selectedVisual.candidates.slice(0, 9).map((cand, idx) => {
-                      const active = selectedVisual.activePath === cand.localPath;
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                  <span>Pilih Kandidat (Grid 3×3)</span>
+                  <span className="text-zinc-500">
+                    {Math.min(selectedVisual.candidates.length, 9)}/9 gambar
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {Array.from({ length: 9 }, (_, idx) => {
+                    const cand = selectedVisual.candidates[idx];
+                    if (!cand) {
                       return (
-                        <button
-                          key={cand.id}
-                          onClick={() =>
-                            updateVisualCue(selectedVisual.id, {
-                              activePath: cand.localPath,
-                            })
-                          }
-                          title={`${cand.sourceName}: ${cand.title}`}
-                          className={`group relative aspect-square overflow-hidden rounded border bg-black ${
-                            active
-                              ? "border-[#5a9ca8] ring-1 ring-[#5a9ca8]"
-                              : "border-[#2c2c32] hover:border-zinc-500"
-                          }`}
+                        <div
+                          key={`empty-slot-${idx}`}
+                          className="relative aspect-square rounded border border-dashed border-[#26262c] bg-[#101013] flex items-center justify-center text-[9px] text-zinc-600"
                         >
-                          <img
-                            src={convertFileSrc(cand.localPath)}
-                            alt={cand.title}
-                            className="h-full w-full object-cover"
-                          />
-                          <span className="absolute left-1 top-1 rounded bg-black/75 px-1 text-[8px] font-semibold text-zinc-200">
+                          <span className="absolute left-1 top-1 text-[8px] text-zinc-700">
                             {idx + 1}
                           </span>
-                          <span className="absolute bottom-0 left-0 right-0 truncate bg-black/75 px-1 py-0.5 text-[8px] text-zinc-300">
-                            {cand.sourceName}
-                          </span>
-                        </button>
+                          <span>—</span>
+                        </div>
                       );
-                    })}
-                  </div>
+                    }
+                    const active = selectedVisual.activePath === cand.localPath;
+                    return (
+                      <button
+                        key={cand.id}
+                        onClick={() =>
+                          updateVisualCue(selectedVisual.id, {
+                            activePath: cand.localPath,
+                          })
+                        }
+                        title={`${cand.sourceName}: ${cand.title}`}
+                        className={`group relative aspect-square overflow-hidden rounded border bg-black ${
+                          active
+                            ? "border-[#5a9ca8] ring-1 ring-[#5a9ca8]"
+                            : "border-[#2c2c32] hover:border-zinc-500"
+                        }`}
+                      >
+                        <img
+                          src={convertFileSrc(cand.localPath)}
+                          alt={cand.title}
+                          className="h-full w-full object-cover"
+                        />
+                        <span className="absolute left-1 top-1 rounded bg-black/75 px-1 text-[8px] font-semibold text-zinc-200">
+                          {idx + 1}
+                        </span>
+                        <span className="absolute bottom-0 left-0 right-0 truncate bg-black/75 px-1 py-0.5 text-[8px] text-zinc-300">
+                          {cand.sourceName}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
+              </div>
 
               <button
                 onClick={async () => {

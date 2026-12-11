@@ -133,6 +133,10 @@ export async function importMasterAudio(path: string): Promise<MasterAudioAsset>
   return invoke<MasterAudioAsset>("import_master_audio", { path });
 }
 
+export async function listDefaultBgmAssets(): Promise<MasterAudioAsset[]> {
+  return invoke<MasterAudioAsset[]>("list_default_bgm_assets");
+}
+
 export async function autoGenerateCut(payload: {
   videos: { id: string; name: string; path: string; duration: number }[];
   audioDuration: number;
