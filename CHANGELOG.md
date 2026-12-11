@@ -2,6 +2,10 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.10] - 2026-12-11
+### Pembaruan Utama
+- **Perbaikan Deteksi `-fps_mode` FFmpeg (`-h long`)**: Memperbaiki `ffmpeg_fps_mode_flag` di `env_manager.rs` agar memeriksa `ffmpeg -hide_banner -h long` (membaca `stdout` & `stderr`), karena opsi `-fps_mode` pada FFmpeg modern (8.x / 2026) tidak muncul di output `-h` dasar dan sebelumnya memicu fallback keliru ke `-vsync` saat ekspor video (`h264_nvenc` maupun `libx264`).
+
 ## [v1.3.9] - 2026-12-11
 ### Pembaruan Utama
 - **Pencarian Gambar Web Lebih Akurat (`search_brave_images`) & Kurangi Dominasi Openverse**: Menambahkan integrasi pencarian gambar web via Brave Images (`decode_brave_origin_url` + penyaringan host watermark stok sebelum scoring + `Referer` CDN), menurunkan prioritas Openverse (`score - 25` serta dibatasi maksimal 1 item hanya sebagai cadangan bila hasil utama kurang), dan memberi prioritas lebih tinggi untuk hasil foto bersih dari Web Search, Wikimedia, Wikipedia, Pexels, dan Unsplash.

@@ -2134,15 +2134,18 @@ pub fn ffmpeg_fps_mode_flag(ffmpeg_bin: &Path) -> &'static str {
     static SUPPORTS_FPS_MODE: OnceLock<bool> = OnceLock::new();
     let supported = *SUPPORTS_FPS_MODE.get_or_init(|| {
         let Ok(out) = create_std_command(ffmpeg_bin)
-            .args(["-hide_banner", "-h"])
+            .args(["-hide_banner", "-h", "long"])
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
         else {
             return true;
         };
-        let help = String::from_utf8_lossy(&out.stdout);
-        help.contains("-fps_mode")
+        let stdout_txt = String::from_utf8_lossy(&out.stdout);
+        let stderr_txt = String::from_utf8_lossy(&out.stderr);
+        if stdout_txt.contains("-fps_mode") || stderr_txt.contains("-fps_mode") {
+            return true;
+        }
+        !(stdout_txt.contains("-vsync") || stderr_txt.contains("-vsync"))
     });
     if supported {
         "-fps_mode"
