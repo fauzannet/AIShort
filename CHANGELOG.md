@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.9] - 2026-12-11
+### Pembaruan Utama
+- **Pencarian Gambar Web Lebih Akurat (`search_brave_images`) & Kurangi Dominasi Openverse**: Menambahkan integrasi pencarian gambar web via Brave Images (`decode_brave_origin_url` + penyaringan host watermark stok sebelum scoring + `Referer` CDN), menurunkan prioritas Openverse (`score - 25` serta dibatasi maksimal 1 item hanya sebagai cadangan bila hasil utama kurang), dan memberi prioritas lebih tinggi untuk hasil foto bersih dari Web Search, Wikimedia, Wikipedia, Pexels, dan Unsplash.
+- **Percepatan Download Update Paralel 4 Koneksi**: Mengoptimalkan `updater_engine.rs` memakai `build_github_download_client` (HTTP/1.1 + `tcp_nodelay`), pengecekan `HEAD` untuk `Accept-Ranges: bytes`, pengunduhan paralel 4 segmen `Range` dengan `BufWriter`, dan pembacaan kecepatan *moving-window* agar update tidak lagi macet di `0.1 MB/s`.
+- **Pembersihan Compiler Warning Rust**: Menghapus fungsi/field tidak terpakai (`emit_ai_telemetry_from_ollama_value` di `ollama_manager.rs`, `resolve_drawtext_font` di `video_engine.rs`, dan field `KeywordPlanItem.duration` di `visual_sfx_engine.rs`) sehingga build bersih tanpa warning.
+
 ## [v1.3.8] - 2026-12-11
 ### Pembaruan Utama
 - **Perbaikan Error Ekspor FFmpeg (`Unrecognized option 'vsync'`)**: Menambahkan helper `ffmpeg_fps_mode_flag` di `env_manager.rs` untuk mendeteksi dukungan `-fps_mode` pada FFmpeg modern (5.1–8.x) maupun fallback `-vsync` pada FFmpeg lawas, lalu menerapkannya di pipeline ekspor (`video_engine.rs`) dan analisis adegan (`clip_scorer.rs`) agar ekspor video (dengan maupun tanpa voice over, GPU `h264_nvenc` maupun CPU `libx264`) berjalan lancar tanpa error opsi argumen.

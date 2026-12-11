@@ -137,7 +137,6 @@ struct KeywordPlanItem {
     fallback_query: Option<String>,
     category: String,
     sfx_type: String,
-    duration: f64,
     importance: f64,
     is_user_suggested: bool,
 }
@@ -748,7 +747,6 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                             fallback_query: None,
                             category: cat,
                             sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
-                            duration: 2.2,
                             importance: if plans.is_empty() { 8.5 } else { 7.5 },
                             is_user_suggested: false,
                         });
@@ -797,7 +795,6 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                 fallback_query: None,
                 category,
                 sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
-                duration: 2.2,
                 importance: if country_en.is_some() { 8.5 } else { 7.5 },
                 is_user_suggested: false,
             });
@@ -1034,7 +1031,6 @@ fn find_best_cue_index_for_keyword(cues: &[SubtitleCue], kw: &str, min_start_sec
         fallback_query: None,
         category: "object".to_string(),
         sfx_type: "pop".to_string(),
-        duration: 2.2,
         importance: 9.8,
         is_user_suggested: true,
     };
@@ -1107,7 +1103,6 @@ fn merge_suggested_keyword_plans(
                     fallback_query,
                     category,
                     sfx_type: sfx_cycle[idx % sfx_cycle.len()].to_string(),
-                    duration: 2.2,
                     importance: 9.8,
                     is_user_suggested: true,
                 });
@@ -1432,11 +1427,6 @@ async fn extract_keywords_with_ollama(
             "ding" | "whoosh" | "swing" | "pop" => raw_sfx,
             _ => "pop".to_string(),
         };
-        let duration = item
-            .get("duration")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(2.2)
-            .clamp(1.1, 3.4);
         let raw_imp = item
             .get("importance")
             .and_then(|v| v.as_f64())
@@ -1455,7 +1445,6 @@ async fn extract_keywords_with_ollama(
             fallback_query,
             category,
             sfx_type,
-            duration,
             importance,
             is_user_suggested,
         });
@@ -1981,6 +1970,21 @@ fn score_image_hit(
     {
         score -= 220;
     }
+    if combined_meta.contains("stok foto")
+        || combined_meta.contains("foto stok")
+        || combined_meta.contains("bebas royalti")
+        || combined_meta.contains("royalty-free")
+        || combined_meta.contains("royalty free")
+    {
+        score -= 35;
+    }
+    if combined_meta.contains("unsplash.com")
+        || combined_meta.contains("pexels.com")
+        || combined_meta.contains("pixabay.com")
+        || combined_meta.contains("magnific.com")
+    {
+        score += 24;
+    }
     if category != "history"
         && (combined_meta.contains("monochrome")
             || combined_meta.contains("grayscale")
@@ -2391,10 +2395,133 @@ async fn search_openverse_images(
                         source_name: "Openverse".to_string(),
                         width: w,
                         height: h,
-                        score: sc + 18,
+                        score: (sc - 25).max(1),
                     });
                 }
             }
+        }
+    }
+    hits
+}
+
+fn decode_brave_origin_url(proxy_url: &str) -> Option<String> {
+    let idx = proxy_url.find("/g:ce/")?;
+    let raw_b64 = &proxy_url[idx + 6..];
+    let mut b64 = String::with_capacity(raw_b64.len() + 4);
+    for ch in raw_b64.chars() {
+        match ch {
+            '/' => {}
+            '-' => b64.push('+'),
+            '_' => b64.push('/'),
+            c if c.is_ascii_alphanumeric() || c == '+' || c == '=' => b64.push(c),
+            _ => break,
+        }
+    }
+    while b64.len() % 4 != 0 {
+        b64.push('=');
+    }
+    let decoded = BASE64_STANDARD.decode(b64.as_bytes()).ok()?;
+    let url = String::from_utf8(decoded).ok()?;
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+fn parse_brave_int_field(slice: &str, key: &str) -> Option<u32> {
+    let idx = slice.find(key)?;
+    let rest = &slice[idx + key.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+async fn search_brave_images(
+    client: &reqwest::Client,
+    query: &str,
+    category: &str,
+) -> Vec<RemoteImageHit> {
+    let encoded = encode_uri_component(query);
+    let url = format!("https://search.brave.com/images?q={encoded}&source=web");
+    let Ok(resp) = client
+        .get(&url)
+        .header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+
+    let marker = "thumbnail:{src:\"https://imgs.search.brave.com/";
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_idx) = html[cursor..].find(marker) {
+        let abs_marker = cursor + rel_idx;
+        let url_start = abs_marker + "thumbnail:{src:\"".len();
+        let Some(url_end_rel) = html[url_start..].find('"') else {
+            break;
+        };
+        let url_end = url_start + url_end_rel;
+        let proxy_url = html[url_start..url_end].to_string();
+        cursor = url_end + 1;
+
+        if !seen.insert(proxy_url.clone()) {
+            continue;
+        }
+
+        let mut look_back = abs_marker.saturating_sub(650);
+        while look_back > 0 && !html.is_char_boundary(look_back) {
+            look_back -= 1;
+        }
+        let back_slice = &html[look_back..abs_marker];
+        let mut title = String::new();
+        if let Some(t_rel) = back_slice.rfind("title:\"") {
+            let t_slice = &back_slice[t_rel + 7..];
+            if let Some(t_end) = t_slice.find('"') {
+                let candidate_title = unescape_html_attr(t_slice[..t_end].trim());
+                if !candidate_title.is_empty() && !candidate_title.starts_with("http") {
+                    title = candidate_title;
+                }
+            }
+        }
+        if title.is_empty() {
+            title = query.to_string();
+        }
+
+        let mut look_fwd = (url_end + 550).min(html.len());
+        while look_fwd < html.len() && !html.is_char_boundary(look_fwd) {
+            look_fwd += 1;
+        }
+        let fwd_slice = &html[url_end..look_fwd];
+        let w = parse_brave_int_field(fwd_slice, "width:").unwrap_or(800);
+        let h = parse_brave_int_field(fwd_slice, "height:").unwrap_or(600);
+
+        let orig_url = decode_brave_origin_url(&proxy_url);
+        let check_url = orig_url.as_deref().unwrap_or(&proxy_url);
+        if is_low_quality_host_or_url(check_url) || !is_supported_image_url(check_url) {
+            continue;
+        }
+        let sc = score_image_hit(&title, check_url, "Web Search", w, h, query, category);
+        if sc > 0 {
+            hits.push(RemoteImageHit {
+                title,
+                url: proxy_url,
+                source_name: "Web Search".to_string(),
+                width: w,
+                height: h,
+                score: sc + 12,
+            });
+        }
+        if hits.len() >= 14 {
+            break;
         }
     }
     hits
@@ -2444,6 +2571,8 @@ async fn download_and_normalize_image(
             reqwest::header::USER_AGENT,
             "AIShort/1.3.7 (https://github.com/fauzannet/AIShort)",
         );
+    } else if url_low.contains("imgs.search.brave.com") {
+        req = req.header(reqwest::header::REFERER, "https://search.brave.com/");
     }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
@@ -2647,11 +2776,12 @@ async fn search_candidates_for_query(
 ) -> Vec<VisualCandidate> {
     let p_key = pexels_key.unwrap_or("");
     let u_key = unsplash_key.unwrap_or("");
-    let (pexels_r, unsplash_r, openverse_r, bing_r, ddg_r, wp_en_r, wp_id_r, commons_r) = tokio::join!(
+    let (pexels_r, unsplash_r, brave_r, openverse_r, bing_r, ddg_r, wp_en_r, wp_id_r, commons_r) = tokio::join!(
         tokio::time::timeout(Duration::from_millis(3800), search_pexels_images(client, query, p_key, category)),
         tokio::time::timeout(Duration::from_millis(3800), search_unsplash_images(client, query, u_key, category)),
-        tokio::time::timeout(Duration::from_millis(3800), search_openverse_images(client, query, category)),
-        tokio::time::timeout(Duration::from_millis(3800), search_bing_images(client, query, category)),
+        tokio::time::timeout(Duration::from_millis(4200), search_brave_images(client, query, category)),
+        tokio::time::timeout(Duration::from_millis(3500), search_openverse_images(client, query, category)),
+        tokio::time::timeout(Duration::from_millis(3500), search_bing_images(client, query, category)),
         tokio::time::timeout(Duration::from_millis(2500), search_duckduckgo_images(client, query, category)),
         tokio::time::timeout(Duration::from_millis(3800), search_wikipedia_images(client, "en", query, category)),
         tokio::time::timeout(Duration::from_millis(3800), search_wikipedia_images(client, "id", query, category)),
@@ -2659,6 +2789,7 @@ async fn search_candidates_for_query(
     );
     let pexels = pexels_r.unwrap_or_default();
     let unsplash = unsplash_r.unwrap_or_default();
+    let brave = brave_r.unwrap_or_default();
     let openverse = openverse_r.unwrap_or_default();
     let bing = bing_r.unwrap_or_default();
     let ddg = ddg_r.unwrap_or_default();
@@ -2671,7 +2802,7 @@ async fn search_candidates_for_query(
     for hit in pexels
         .into_iter()
         .chain(unsplash.into_iter())
-        .chain(openverse.into_iter())
+        .chain(brave.into_iter())
         .chain(commons.into_iter())
         .chain(wp_en.into_iter())
         .chain(wp_id.into_iter())
@@ -2683,6 +2814,22 @@ async fn search_candidates_for_query(
         }
         if seen_urls.insert(hit.url.clone()) {
             merged.push(hit);
+        }
+    }
+
+    if merged.len() < limit {
+        let mut openverse_added = 0usize;
+        for hit in openverse {
+            if openverse_added >= 1 && !merged.is_empty() {
+                break;
+            }
+            if exclude_urls.map(|s| s.contains(&hit.url)).unwrap_or(false) {
+                continue;
+            }
+            if seen_urls.insert(hit.url.clone()) {
+                merged.push(hit);
+                openverse_added += 1;
+            }
         }
     }
 

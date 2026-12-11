@@ -356,44 +356,6 @@ fn emit_ollama_wait_telemetry(
     }
 }
 
-pub fn emit_ai_telemetry_from_ollama_value(
-    app: &AppHandle,
-    task: &str,
-    stage: &str,
-    model: &str,
-    val: &serde_json::Value,
-    wall_ms: u64,
-) {
-    let eval_count = val.get("eval_count").and_then(|v| v.as_u64());
-    let eval_dur_ns = val.get("eval_duration").and_then(|v| v.as_u64());
-    let total_dur_ns = val.get("total_duration").and_then(|v| v.as_u64());
-    let tok_s = match (eval_count, eval_dur_ns) {
-        (Some(cnt), Some(ns)) if cnt > 0 && ns > 0 => {
-            let secs = ns as f64 / 1_000_000_000.0;
-            if secs > 0.0 {
-                Some(((cnt as f64 / secs) * 10.0).round() / 10.0)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    let latency_ms = total_dur_ns
-        .map(|ns| (ns / 1_000_000).max(1))
-        .unwrap_or_else(|| wall_ms.max(1));
-    emit_ai_speed_telemetry(
-        app,
-        task,
-        stage,
-        model,
-        "Ollama Lokal",
-        tok_s,
-        latency_ms,
-        eval_count,
-        None,
-    );
-}
-
 #[derive(Debug, Deserialize)]
 struct OllamaStreamMessage {
     content: Option<String>,

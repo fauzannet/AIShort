@@ -2644,10 +2644,6 @@ fn resolve_drawtext_font_for_style(family: Option<&str>, bold: bool, italic: boo
     None
 }
 
-fn resolve_drawtext_font() -> Option<String> {
-    resolve_drawtext_font_for_style(Some("Arial"), true, false)
-}
-
 fn escape_drawtext_text(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace(':', "\\:")

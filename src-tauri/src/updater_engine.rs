@@ -3,13 +3,16 @@ use crate::env_manager::{shutdown_ollama_daemon, AppState};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 #[cfg(target_os = "windows")]
 use base64::Engine;
+use futures_util::future::join_all;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
@@ -89,11 +92,24 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 
 fn build_github_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("AIShort-Updater/1.2")
+        .user_agent("AIShort-Updater/1.3")
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("Gagal membuat HTTP client updater: {e}"))
+}
+
+fn build_github_download_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("AIShort-Updater/1.3")
+        .http1_only()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(8)
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| format!("Gagal membuat HTTP download client updater: {e}"))
 }
 
 fn is_allowed_github_url(url: &str) -> bool {
@@ -353,64 +369,233 @@ pub async fn download_and_install_update(
         None,
     );
 
-    let client = build_github_client(600)?;
-    let resp = client
-        .get(&download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Gagal mengunduh installer: {e}"))?;
+    let client = build_github_download_client(600)?;
+    let mut final_url = download_url.clone();
+    let mut total_bytes: u64 = 0;
+    let mut supports_range = false;
 
-    if !resp.status().is_success() {
-        let st = resp.status();
-        return Err(format!("Gagal mengunduh installer (HTTP {st})."));
-    }
-
-    let total_bytes = resp.content_length().unwrap_or(0);
-    let mut out_file = File::create(&part_path)
-        .map_err(|e| format!("Gagal membuat file installer sementara: {e}"))?;
-
-    let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let started_at = Instant::now();
-    let mut last_emit = Instant::now();
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            format!("Koneksi unduhan terputus: {e}")
-        })?;
-        out_file.write_all(&chunk).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            format!("Gagal menulis file update: {e}")
-        })?;
-        downloaded += chunk.len() as u64;
-
-        if last_emit.elapsed() >= Duration::from_millis(120) {
-            let secs = started_at.elapsed().as_secs_f64().max(0.05);
-            let mbps = (downloaded as f64 / (1024.0 * 1024.0)) / secs;
-            let pct = if total_bytes > 0 {
-                ((downloaded as f64 / total_bytes as f64) * 96.0).clamp(2.0, 96.0)
-            } else {
-                50.0
-            };
-            emit_update_progress(
-                &app,
-                downloaded,
-                total_bytes,
-                pct,
-                mbps,
-                "Mengunduh paket pembaruan terbaru...",
-                false,
-                None,
-            );
-            last_emit = Instant::now();
+    if let Ok(head_resp) = client.head(&download_url).send().await {
+        if head_resp.status().is_success() {
+            let resolved = head_resp.url().to_string();
+            if is_allowed_github_url(&resolved) {
+                final_url = resolved;
+            }
+            total_bytes = head_resp.content_length().unwrap_or(0);
+            supports_range = head_resp
+                .headers()
+                .get(reqwest::header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.eq_ignore_ascii_case("bytes"))
+                .unwrap_or(false);
         }
     }
 
-    out_file
-        .flush()
-        .map_err(|e| format!("Gagal menyimpan paket update: {e}"))?;
-    drop(out_file);
+    let mut downloaded: u64 = 0;
+    let mut multi_ok = false;
+
+    if supports_range && total_bytes >= 2 * 1024 * 1024 {
+        const NUM_PARTS: usize = 4;
+        let part_size = (total_bytes + NUM_PARTS as u64 - 1) / NUM_PARTS as u64;
+        let mut ranges: Vec<(u64, u64, PathBuf)> = Vec::with_capacity(NUM_PARTS);
+        for idx in 0..NUM_PARTS {
+            let start = idx as u64 * part_size;
+            if start >= total_bytes {
+                break;
+            }
+            let end = ((start + part_size) - 1).min(total_bytes - 1);
+            let chunk_file = updates_dir.join(format!("{final_name}.part.{idx}"));
+            let _ = fs::remove_file(&chunk_file);
+            ranges.push((start, end, chunk_file));
+        }
+
+        let dl_counter = Arc::new(AtomicU64::new(0));
+        let stop_reporter = Arc::new(AtomicBool::new(false));
+        let app_rep = app.clone();
+        let counter_rep = dl_counter.clone();
+        let stop_rep = stop_reporter.clone();
+        let reporter_task = tokio::spawn(async move {
+            let mut prev_bytes: u64 = 0;
+            let mut prev_at = Instant::now();
+            let mut smooth_mbps: f64 = 0.0;
+            let mut ticker = tokio::time::interval(Duration::from_millis(160));
+            ticker.tick().await;
+            while !stop_rep.load(Ordering::Relaxed) {
+                ticker.tick().await;
+                if stop_rep.load(Ordering::Relaxed) {
+                    break;
+                }
+                let cur = counter_rep.load(Ordering::Relaxed);
+                let dt = prev_at.elapsed().as_secs_f64().max(0.05);
+                let inst_mbps = ((cur.saturating_sub(prev_bytes)) as f64 / (1024.0 * 1024.0)) / dt;
+                smooth_mbps = if smooth_mbps <= 0.01 {
+                    inst_mbps
+                } else {
+                    smooth_mbps * 0.4 + inst_mbps * 0.6
+                };
+                prev_bytes = cur;
+                prev_at = Instant::now();
+                let pct = ((cur as f64 / total_bytes as f64) * 96.0).clamp(2.0, 96.0);
+                emit_update_progress(
+                    &app_rep,
+                    cur,
+                    total_bytes,
+                    pct,
+                    smooth_mbps,
+                    "Mengunduh paket pembaruan terbaru...",
+                    false,
+                    None,
+                );
+            }
+        });
+
+        let chunk_tasks = ranges.iter().map(|(start, end, chunk_path)| {
+            let c_client = client.clone();
+            let c_url = final_url.clone();
+            let c_path = chunk_path.clone();
+            let c_counter = dl_counter.clone();
+            let range_hdr = format!("bytes={start}-{end}");
+            let expected_len = end - start + 1;
+            async move {
+                let resp = c_client
+                    .get(&c_url)
+                    .header(reqwest::header::RANGE, range_hdr)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Gagal mengunduh segmen update: {e}"))?;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    return Err(format!("Status segmen HTTP {st}"));
+                }
+                let f = File::create(&c_path)
+                    .map_err(|e| format!("Gagal membuat file segmen: {e}"))?;
+                let mut writer = BufWriter::with_capacity(256 * 1024, f);
+                let mut stream = resp.bytes_stream();
+                let mut written: u64 = 0;
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = chunk_res.map_err(|e| format!("Stream segmen terputus: {e}"))?;
+                    writer
+                        .write_all(&chunk)
+                        .map_err(|e| format!("Gagal menulis segmen update: {e}"))?;
+                    let n = chunk.len() as u64;
+                    written += n;
+                    c_counter.fetch_add(n, Ordering::Relaxed);
+                }
+                writer
+                    .flush()
+                    .map_err(|e| format!("Gagal menyimpan segmen update: {e}"))?;
+                if written != expected_len {
+                    return Err(format!("Ukuran segmen tidak cocok ({written} != {expected_len})"));
+                }
+                Ok::<(), String>(())
+            }
+        });
+
+        let results = join_all(chunk_tasks).await;
+        stop_reporter.store(true, Ordering::Relaxed);
+        let _ = reporter_task.await;
+
+        if results.iter().all(|r| r.is_ok()) {
+            let out_file = File::create(&part_path)
+                .map_err(|e| format!("Gagal membuat file installer gabungan: {e}"))?;
+            let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+            let mut merge_ok = true;
+            for (_, _, chunk_path) in &ranges {
+                match File::open(chunk_path) {
+                    Ok(mut cf) => {
+                        if std::io::copy(&mut cf, &mut writer).is_err() {
+                            merge_ok = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        merge_ok = false;
+                        break;
+                    }
+                }
+            }
+            if merge_ok && writer.flush().is_ok() {
+                downloaded = total_bytes;
+                multi_ok = true;
+            }
+        }
+        for (_, _, chunk_path) in &ranges {
+            let _ = fs::remove_file(chunk_path);
+        }
+        if !multi_ok {
+            let _ = fs::remove_file(&part_path);
+        }
+    }
+
+    if !multi_ok {
+        let resp = client
+            .get(&final_url)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal mengunduh installer: {e}"))?;
+
+        if !resp.status().is_success() {
+            let st = resp.status();
+            return Err(format!("Gagal mengunduh installer (HTTP {st})."));
+        }
+
+        if total_bytes == 0 {
+            total_bytes = resp.content_length().unwrap_or(0);
+        }
+        let out_file = File::create(&part_path)
+            .map_err(|e| format!("Gagal membuat file installer sementara: {e}"))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+
+        let mut stream = resp.bytes_stream();
+        let mut prev_bytes: u64 = 0;
+        let mut prev_at = Instant::now();
+        let mut smooth_mbps: f64 = 0.0;
+        let mut last_emit = Instant::now();
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                let _ = fs::remove_file(&part_path);
+                format!("Koneksi unduhan terputus: {e}")
+            })?;
+            writer.write_all(&chunk).map_err(|e| {
+                let _ = fs::remove_file(&part_path);
+                format!("Gagal menulis file update: {e}")
+            })?;
+            downloaded += chunk.len() as u64;
+
+            if last_emit.elapsed() >= Duration::from_millis(160) {
+                let dt = prev_at.elapsed().as_secs_f64().max(0.05);
+                let inst_mbps =
+                    ((downloaded.saturating_sub(prev_bytes)) as f64 / (1024.0 * 1024.0)) / dt;
+                smooth_mbps = if smooth_mbps <= 0.01 {
+                    inst_mbps
+                } else {
+                    smooth_mbps * 0.4 + inst_mbps * 0.6
+                };
+                prev_bytes = downloaded;
+                prev_at = Instant::now();
+                let pct = if total_bytes > 0 {
+                    ((downloaded as f64 / total_bytes as f64) * 96.0).clamp(2.0, 96.0)
+                } else {
+                    50.0
+                };
+                emit_update_progress(
+                    &app,
+                    downloaded,
+                    total_bytes,
+                    pct,
+                    smooth_mbps,
+                    "Mengunduh paket pembaruan terbaru...",
+                    false,
+                    None,
+                );
+                last_emit = Instant::now();
+            }
+        }
+
+        writer
+            .flush()
+            .map_err(|e| format!("Gagal menyimpan paket update: {e}"))?;
+    }
 
     if downloaded < 256 * 1024 {
         let _ = fs::remove_file(&part_path);
