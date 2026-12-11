@@ -4,8 +4,8 @@ use crate::clip_scorer::{
 };
 use crate::env_manager::{
     create_cancel_token, create_std_command, create_tokio_command, ensure_ollama_daemon_running,
-    get_ffmpeg_and_ffprobe, get_storage_root, is_ollama_api_online, kill_pid_tree,
-    resolve_ollama_binary, AppState, CancelToken,
+    ffmpeg_fps_mode_flag, get_ffmpeg_and_ffprobe, get_storage_root, is_ollama_api_online,
+    kill_pid_tree, resolve_ollama_binary, AppState, CancelToken,
 };
 use crate::ollama_manager::{
     analyze_frame_vision, build_openai_http_client, generate_storyline_json, is_openai_provider,
@@ -3223,7 +3223,10 @@ async fn run_ffmpeg_export_attempt(
     let filter_complex = filter_parts.join(";");
     cmd.arg("-filter_complex").arg(&filter_complex);
     cmd.arg("-map").arg("[vout]").arg("-map").arg("[aout]");
-    cmd.arg("-r").arg(target_fps.to_string()).arg("-vsync").arg("cfr");
+    cmd.arg("-r")
+        .arg(target_fps.to_string())
+        .arg(ffmpeg_fps_mode_flag(ffmpeg_bin))
+        .arg("cfr");
 
     for arg in encoder_args_for(encoder, target_fps) {
         cmd.arg(arg);

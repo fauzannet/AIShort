@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use sysinfo::System;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -2128,6 +2128,27 @@ pub async fn install_missing_engines(
     );
 
     Ok(status)
+}
+
+pub fn ffmpeg_fps_mode_flag(ffmpeg_bin: &Path) -> &'static str {
+    static SUPPORTS_FPS_MODE: OnceLock<bool> = OnceLock::new();
+    let supported = *SUPPORTS_FPS_MODE.get_or_init(|| {
+        let Ok(out) = create_std_command(ffmpeg_bin)
+            .args(["-hide_banner", "-h"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return true;
+        };
+        let help = String::from_utf8_lossy(&out.stdout);
+        help.contains("-fps_mode")
+    });
+    if supported {
+        "-fps_mode"
+    } else {
+        "-vsync"
+    }
 }
 
 #[tauri::command]

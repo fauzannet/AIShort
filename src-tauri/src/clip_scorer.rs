@@ -1,4 +1,4 @@
-use crate::env_manager::{create_std_command, CancelToken};
+use crate::env_manager::{create_std_command, ffmpeg_fps_mode_flag, CancelToken};
 use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::path::Path;
@@ -247,6 +247,7 @@ fn run_visual_and_scene_pass(
     if use_hwaccel {
         cmd.args(["-hwaccel", "auto"]);
     }
+    let fps_flag = ffmpeg_fps_mode_flag(ffmpeg_bin);
     cmd.arg("-i")
         .arg(media_path)
         .args([
@@ -262,7 +263,7 @@ fn run_visual_and_scene_pass(
             "pipe:1",
             "-map",
             "[out_sc]",
-            "-vsync",
+            fps_flag,
             "vfr",
             "-f",
             "null",

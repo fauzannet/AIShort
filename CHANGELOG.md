@@ -2,6 +2,10 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.3.8] - 2026-12-11
+### Pembaruan Utama
+- **Perbaikan Error Ekspor FFmpeg (`Unrecognized option 'vsync'`)**: Menambahkan helper `ffmpeg_fps_mode_flag` di `env_manager.rs` untuk mendeteksi dukungan `-fps_mode` pada FFmpeg modern (5.1–8.x) maupun fallback `-vsync` pada FFmpeg lawas, lalu menerapkannya di pipeline ekspor (`video_engine.rs`) dan analisis adegan (`clip_scorer.rs`) agar ekspor video (dengan maupun tanpa voice over, GPU `h264_nvenc` maupun CPU `libx264`) berjalan lancar tanpa error opsi argumen.
+
 ## [v1.3.7] - 2026-12-10
 ### Pembaruan Utama
 - **Perbaikan Akurasi Pencarian Gambar (Wikimedia HTTP 429, Openverse & Anti-Decoy Bing)**: Menambahkan `User-Agent` resmi (`AIShort/1.3.7`) pada `download_and_normalize_image`, `search_wikipedia_images`, dan `search_wikimedia_commons` agar pengunduhan foto Wikimedia tidak lagi terkena `HTTP 429`, menambahkan sumber foto baru **Openverse API** (`search_openverse_images`), menambahkan normalisasi kata pengantar Indonesia (`strip_indonesian_query_wrappers` & `hit_meta_matches_token` sehingga `"Suku Aztec"` akurat mencocokkan `"Aztec"`/`"Aztek"`), memblokir host clipart/slide di `is_low_quality_host_or_url`, dan menghapus mode *fallback* `allow_unmatched` Bing/DDG agar kartu meleset tidak ikut masuk ke kandidat.
