@@ -70,11 +70,21 @@ function getClipCssStyle(
     cool: "saturate(0.95) contrast(1.06) hue-rotate(8deg)",
   };
 
+  const hasCustomTransform =
+    Math.abs(zoom - 1) > 0.005 ||
+    Math.abs(panX) > 0.005 ||
+    Math.abs(panY) > 0.005 ||
+    flipX !== 1 ||
+    rot !== 0;
+
   return {
     opacity,
-    transform: `translate(${(-panX * 18).toFixed(2)}%, ${(-panY * 18).toFixed(
-      2
-    )}%) scale(${zoom.toFixed(2)}) scaleX(${flipX}) rotate(${rot}deg)`,
+    willChange: "transform, opacity",
+    transform: hasCustomTransform
+      ? `translate(${(-panX * 18).toFixed(2)}%, ${(-panY * 18).toFixed(
+          2
+        )}%) scale(${zoom.toFixed(2)}) scaleX(${flipX}) rotate(${rot}deg) translateZ(0)`
+      : "translateZ(0)",
     filter: filterMap[preset],
   };
 }
@@ -86,7 +96,11 @@ function mergeTransitionStyle(
   zIndex: number
 ): React.CSSProperties {
   const base = getClipCssStyle(clip, layerStyle.opacity !== undefined ? Number(layerStyle.opacity) : fallbackOpacity);
-  const combinedTransform = [layerStyle.transform, base.transform]
+  const baseXform =
+    layerStyle.transform && base.transform === "translateZ(0)"
+      ? undefined
+      : base.transform;
+  const combinedTransform = [layerStyle.transform, baseXform]
     .filter(Boolean)
     .join(" ");
   const combinedFilter = [layerStyle.filter, base.filter]
@@ -95,6 +109,7 @@ function mergeTransitionStyle(
   return {
     ...base,
     ...layerStyle,
+    willChange: "transform, opacity",
     transform: combinedTransform || undefined,
     filter: combinedFilter || undefined,
     zIndex,
@@ -311,6 +326,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     A: null,
     B: null,
   });
+  const standbyPreparedKeyRef = useRef<string>("");
 
   const activeRawVideo = useMemo(
     () => rawVideos.find((v) => v.id === activeRawPreviewId) ?? null,
@@ -349,28 +365,46 @@ export const CenterPreviewPlayer: React.FC = () => {
     return rawTargetPath ? convertFileSrc(rawTargetPath) : "";
   }, [rawTargetPath]);
 
-  const boundaryTransition = useMemo(() => {
+  const nextBoundaryMeta = useMemo(() => {
     if (previewMode !== "timeline" || !activeClip || !nextClip) {
-      return { id: "cut", progress: 0 };
+      return { transId: "cut", dur: 0, preRollTimeline: 0 };
     }
-    const transId = getTransitionSpec(nextClip.transitionIn ?? transitionMode).id;
-    if (transId === "cut") {
-      return { id: "cut", progress: 0 };
+    const nextSpeed = nextClip.speed ?? 1;
+    const spec = getTransitionSpec(nextClip.transitionIn ?? transitionMode);
+    if (spec.id === "cut") {
+      const cutPreRoll = nextClip.sourceStart >= 0.06 * nextSpeed ? 0.06 : 0;
+      return { transId: "cut", dur: 0, preRollTimeline: cutPreRoll };
     }
     const maxSafe = Math.min(activeClip.duration, nextClip.duration) * 0.45;
     if (maxSafe < 0.12) {
-      return { id: "cut", progress: 0 };
+      const cutPreRoll = nextClip.sourceStart >= 0.06 * nextSpeed ? 0.06 : 0;
+      return { transId: "cut", dur: 0, preRollTimeline: cutPreRoll };
     }
     const dur = Math.max(0.12, Math.min(maxSafe, nextClip.transitionDuration ?? 0.35));
+    const maxSourcePreRoll = Math.max(0, nextClip.sourceStart / nextSpeed);
+    const preRollTimeline = maxSourcePreRoll >= dur ? dur : 0;
+    return { transId: spec.id, dur, preRollTimeline };
+  }, [previewMode, transitionMode, activeClip, nextClip]);
+
+  const boundaryTransition = useMemo(() => {
+    if (
+      previewMode !== "timeline" ||
+      !activeClip ||
+      !nextClip ||
+      nextBoundaryMeta.transId === "cut" ||
+      nextBoundaryMeta.dur <= 0
+    ) {
+      return { id: "cut", progress: 0 };
+    }
     const remaining = activeClip.timelineEnd - currentTime;
-    if (remaining >= 0 && remaining < dur) {
+    if (remaining >= 0 && remaining < nextBoundaryMeta.dur) {
       return {
-        id: transId,
-        progress: Math.min(1, Math.max(0, (dur - remaining) / dur)),
+        id: nextBoundaryMeta.transId,
+        progress: Math.min(1, Math.max(0, (nextBoundaryMeta.dur - remaining) / nextBoundaryMeta.dur)),
       };
     }
-    return { id: transId, progress: 0 };
-  }, [previewMode, transitionMode, activeClip, nextClip, currentTime]);
+    return { id: nextBoundaryMeta.transId, progress: 0 };
+  }, [previewMode, activeClip, nextClip, nextBoundaryMeta, currentTime]);
 
   const transFrame = useMemo(
     () => computeTransitionPreviewFrame(boundaryTransition.id, boundaryTransition.progress),
@@ -571,18 +605,22 @@ export const CenterPreviewPlayer: React.FC = () => {
   const syncElementSource = (
     el: HTMLVideoElement,
     mediaPath: string,
-    targetSeek: number
+    targetSeek: number,
+    allowAutoPlay: boolean
   ): boolean => {
+    el.setAttribute("data-target-seek", String(Math.max(0, targetSeek)));
+    el.setAttribute("data-auto-play", allowAutoPlay ? "1" : "0");
     if (el.getAttribute("data-src") === mediaPath && el.src) {
       return false;
     }
     el.setAttribute("data-src", mediaPath);
     el.src = convertFileSrc(mediaPath);
     el.onloadedmetadata = () => {
-      if (Number.isFinite(targetSeek) && Math.abs(el.currentTime - targetSeek) > 0.04) {
-        el.currentTime = Math.max(0, targetSeek);
+      const savedSeek = Number(el.getAttribute("data-target-seek") ?? "0");
+      if (Number.isFinite(savedSeek) && Math.abs(el.currentTime - savedSeek) > 0.04) {
+        el.currentTime = Math.max(0, savedSeek);
       }
-      if (useEditorStore.getState().isPlaying) {
+      if (useEditorStore.getState().isPlaying && el.getAttribute("data-auto-play") === "1") {
         void el.play().catch(() => {});
       }
     };
@@ -596,6 +634,7 @@ export const CenterPreviewPlayer: React.FC = () => {
 
   useEffect(() => {
     slotClipIdRef.current = { A: null, B: null };
+    standbyPreparedKeyRef.current = "";
     setConvertingPreviewLabel(null);
   }, [previewMode, hasActiveVideoEl]);
 
@@ -608,7 +647,7 @@ export const CenterPreviewPlayer: React.FC = () => {
       setActiveSlot("A");
     }
     vidB?.pause();
-    syncElementSource(vidA, rawTargetPath, currentTime);
+    syncElementSource(vidA, rawTargetPath, currentTime, true);
   }, [previewMode, rawTargetPath, activeSlot]);
 
   useEffect(() => {
@@ -642,18 +681,23 @@ export const CenterPreviewPlayer: React.FC = () => {
       activeClip.sourcePath,
       rawVideos
     );
-    syncElementSource(activeEl, previewPath, targetOffset);
+    syncElementSource(activeEl, previewPath, targetOffset, true);
 
     if (Math.abs(activeEl.playbackRate - activeSpeed) > 0.01) {
       activeEl.playbackRate = activeSpeed;
     }
     const clipMuted = activeClip.muted ?? true;
-    activeEl.muted = clipMuted;
+    if (activeEl.muted !== clipMuted) {
+      activeEl.muted = clipMuted;
+    }
     if (!clipMuted) {
-      activeEl.volume = Math.min(1, activeClip.volume ?? 1);
+      const nextVol = Math.min(1, activeClip.volume ?? 1);
+      if (Math.abs(activeEl.volume - nextVol) > 0.01) {
+        activeEl.volume = nextVol;
+      }
     }
 
-    const threshold = isPlaying ? 0.14 : 0.04;
+    const threshold = isPlaying ? 0.20 : 0.04;
     if (
       activeEl.readyState >= 1 &&
       !activeEl.seeking &&
@@ -667,21 +711,34 @@ export const CenterPreviewPlayer: React.FC = () => {
       if (Math.abs(standbyEl.playbackRate - nextSpeed) > 0.01) {
         standbyEl.playbackRate = nextSpeed;
       }
-      standbyEl.muted = true;
+      if (!standbyEl.muted) {
+        standbyEl.muted = true;
+      }
       const nextPreviewPath = resolvePreviewMediaPath(
         nextClip.videoId,
         nextClip.sourcePath,
         rawVideos
       );
+      const standbySeekTarget = Math.max(
+        0,
+        nextClip.sourceStart - nextBoundaryMeta.preRollTimeline * nextSpeed
+      );
+      const prepKey = `${standbySlot}:${nextClip.id}:${nextPreviewPath}:${standbySeekTarget.toFixed(3)}`;
       slotClipIdRef.current[standbySlot] = nextClip.id;
-      const changed = syncElementSource(standbyEl, nextPreviewPath, nextClip.sourceStart);
-      if (!changed && standbyEl.readyState >= 1 && !isPlaying) {
-        if (Math.abs(standbyEl.currentTime - nextClip.sourceStart) > 0.05) {
-          standbyEl.currentTime = nextClip.sourceStart;
-        }
+      const changed = syncElementSource(standbyEl, nextPreviewPath, standbySeekTarget, false);
+      const shouldSeekStandby =
+        !changed &&
+        standbyEl.readyState >= 1 &&
+        !standbyEl.seeking &&
+        (standbyPreparedKeyRef.current !== prepKey || !isPlaying);
+      if (shouldSeekStandby && Math.abs(standbyEl.currentTime - standbySeekTarget) > 0.04) {
+        standbyEl.currentTime = standbySeekTarget;
       }
+      standbyPreparedKeyRef.current = prepKey;
+    } else {
+      standbyPreparedKeyRef.current = "";
     }
-  }, [activeClip, nextClip, currentTime, previewMode, isPlaying, activeSlot, rawVideos]);
+  }, [activeClip, nextClip, nextBoundaryMeta, currentTime, previewMode, isPlaying, activeSlot, rawVideos]);
 
   useEffect(() => {
     const vidA = videoARef.current;
@@ -707,17 +764,26 @@ export const CenterPreviewPlayer: React.FC = () => {
 
     if (isPlaying) {
       if (activeEl && activeClip) {
-        void activeEl.play().catch(() => {});
+        activeEl.setAttribute("data-auto-play", "1");
+        if (activeEl.paused) {
+          void activeEl.play().catch(() => {});
+        }
       }
-      if (
-        standbyEl &&
-        nextClip &&
-        boundaryTransition.id !== "cut" &&
-        boundaryTransition.progress > 0
-      ) {
-        void standbyEl.play().catch(() => {});
-      } else {
-        standbyEl?.pause();
+      const remaining = activeClip ? activeClip.timelineEnd - currentTime : 999;
+      const wakeWindow =
+        nextBoundaryMeta.preRollTimeline > 0
+          ? nextBoundaryMeta.preRollTimeline + 0.015
+          : 0.035;
+      if (standbyEl && nextClip && remaining >= 0 && remaining <= wakeWindow) {
+        standbyEl.setAttribute("data-auto-play", "1");
+        if (standbyEl.paused && standbyEl.readyState >= 2) {
+          void standbyEl.play().catch(() => {});
+        }
+      } else if (standbyEl) {
+        standbyEl.setAttribute("data-auto-play", "0");
+        if (!standbyEl.paused) {
+          standbyEl.pause();
+        }
       }
     } else {
       vidA?.pause();
@@ -729,8 +795,9 @@ export const CenterPreviewPlayer: React.FC = () => {
     activeSlot,
     activeClip,
     nextClip,
+    nextBoundaryMeta,
     rawVideoSrc,
-    boundaryTransition,
+    currentTime,
   ]);
 
   useEffect(() => {

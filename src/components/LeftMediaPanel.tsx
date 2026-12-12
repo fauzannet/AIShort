@@ -69,6 +69,15 @@ function getExt(filePath: string): string {
   return parts.length > 1 ? parts[parts.length - 1].toLowerCase() : "";
 }
 
+const LivePlayheadBadge: React.FC = () => {
+  const t = useEditorStore((s) => s.currentTime);
+  return (
+    <span className="font-mono text-[10px] text-[#8dbec7]">
+      @{t.toFixed(1)}s
+    </span>
+  );
+};
+
 function foldAccentsLower(raw: string): string {
   return raw
     .normalize("NFD")
@@ -249,7 +258,6 @@ export const LeftMediaPanel: React.FC = () => {
     deleteSubtitleCue,
     setSelectedSubtitleId,
     addTextClip,
-    currentTime,
     setCurrentTime,
     setModelManagerOpen,
     visualCues,
@@ -328,7 +336,6 @@ export const LeftMediaPanel: React.FC = () => {
       deleteSubtitleCue: s.deleteSubtitleCue,
       setSelectedSubtitleId: s.setSelectedSubtitleId,
       addTextClip: s.addTextClip,
-      currentTime: s.currentTime,
       setCurrentTime: s.setCurrentTime,
       setModelManagerOpen: s.setModelManagerOpen,
       visualCues: s.visualCues,
@@ -1541,7 +1548,7 @@ export const LeftMediaPanel: React.FC = () => {
 
             <div className="grid grid-cols-2 gap-1.5">
               <button
-                onClick={() => addTextClip("Teks Baru", currentTime)}
+                onClick={() => addTextClip("Teks Baru", useEditorStore.getState().currentTime)}
                 className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#2c2c32] bg-[#1b1b20] px-2.5 py-2 text-[11px] font-medium text-emerald-300 hover:border-emerald-500/50 transition"
               >
                 <Type className="h-3.5 w-3.5" />
@@ -1677,9 +1684,7 @@ export const LeftMediaPanel: React.FC = () => {
                 <span className="text-[11px] font-semibold text-zinc-200">
                   Tambah Gambar Manual (Cari Otomatis)
                 </span>
-                <span className="font-mono text-[10px] text-[#8dbec7]">
-                  @{currentTime.toFixed(1)}s
-                </span>
+                <LivePlayheadBadge />
               </div>
               <p className="text-[10px] text-zinc-400 leading-relaxed">
                 Ketik konteks atau nama objek/tempat, gambar referensi langsung dicarikan dan dipasang di posisi playhead.

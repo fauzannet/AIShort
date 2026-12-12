@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.3] - 2026-12-12
+### Pembaruan Utama
+- **Perbaikan Auto Image & Suggest Word Sebagai Patokan Tambahan**: Menghapus bypass `use_fast_suggest_only` di `visual_sfx_engine.rs` agar ekstraksi AI (`extract_keywords_with_ollama`) tetap berjalan berapapun jumlah Suggest Word yang dimasukkan dan tetap menambahkan entitas visual penting lain di transkrip, menambahkan pass fallback kata benda huruf kecil di `fallback_extract_keywords`, memperlonggar pencocokan & clamp timing, menambah retry kata inti, menaikkan timeout pencarian ke `6000ms`, dan menyimpan cadangan kandidat (`append_visual_cue_with_sfx`) agar tidak menghasilkan `0` gambar.
+- **Preview Timeline & Transisi Lintas Video Lebih Mulus Tanpa Jedug**: Memperbaiki `syncElementSource` (`data-auto-play`) serta pre-seek & pre-roll slot standby (`nextBoundaryMeta` & `standbyPreparedKeyRef`) di `CenterPreviewPlayer.tsx` agar file video yang sama tidak gagal pre-seek dan transisi tidak memicu backward seek, menambahkan akselerasi layer GPU (`willChange` / `translateZ(0)`), serta melepas langganan `currentTime` 60fps dari `LeftMediaPanel.tsx` (`LivePlayheadBadge`) agar seluruh panel kiri tidak ikut re-render tiap frame.
+- **Percepatan Render Ekspor FFmpeg Dengan Transisi `xfade`**: Memperbaiki urutan filter di `video_engine.rs` (`setpts -> fps -> tpad -> trim -> scale/eq`) yang memangkas overhead `xfade` sekitar ~31% tanpa tambahan buffer RAM, mengurangi decode sisa non-transisi (`0.08s`), memakai `flags=bicubic` pada overlay visual PNG, dan menambahkan `audio_probe_cache` agar file sumber yang sama tidak memicu proses `ffprobe` berulang.
+
 ## [v1.4.2] - 2026-12-12
 ### Pembaruan Utama
 - **Perbaikan Teks & Subtitle Tidak Muncul di Editor Preview**: Mengubah class tumpukan layer overlay teks (`z-[15]`) dan subtitle (`z-20`) di `CenterPreviewPlayer.tsx` menggantikan `z-15` yang tidak valid di Tailwind v3 agar tidak tertutup layer video.

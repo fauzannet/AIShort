@@ -739,14 +739,14 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                             ("object".to_string(), format!("{phrase} photo"))
                         };
 
-                        seen_kw.insert(norm_phrase);
+                        seen_kw.insert(norm_phrase.clone());
                         seen_kw.insert(next_trimmed.to_lowercase());
                         plans.push(KeywordPlanItem {
                             cue_index: idx,
-                            keyword: phrase,
+                            keyword: phrase.clone(),
                             context_sentence: cue.text.trim().to_string(),
                             search_query: query,
-                            fallback_query: None,
+                            fallback_query: Some(next_country.map(str::to_string).unwrap_or(phrase)),
                             category: cat,
                             sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
                             importance: if plans.is_empty() { 8.5 } else { 7.5 },
@@ -794,7 +794,7 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                 keyword: trimmed.to_string(),
                 context_sentence: cue.text.trim().to_string(),
                 search_query,
-                fallback_query: None,
+                fallback_query: Some(trimmed.to_string()),
                 category,
                 sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
                 importance: if country_en.is_some() { 8.5 } else { 7.5 },
@@ -805,6 +805,43 @@ fn fallback_extract_keywords(cues: &[SubtitleCue], min_start_sec: f64) -> Vec<Ke
                 return plans;
             }
             word_pos += 1;
+        }
+    }
+
+    if plans.len() < 5 {
+        for (idx, cue) in cues.iter().enumerate() {
+            if cue.timeline_start < min_start_sec {
+                continue;
+            }
+            for raw_tok in cue.text.split_whitespace() {
+                let trimmed = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+                if trimmed.chars().count() < 5 || is_non_visual_keyword(trimmed) {
+                    continue;
+                }
+                let norm = trimmed.to_lowercase();
+                if !seen_kw.insert(norm) {
+                    continue;
+                }
+                let (cat, search_query, fb) = if let Some(en) = map_country_to_english(trimmed) {
+                    ("map".to_string(), format!("{en} map location"), Some(en.to_string()))
+                } else {
+                    ("object".to_string(), trimmed.to_string(), None)
+                };
+                plans.push(KeywordPlanItem {
+                    cue_index: idx,
+                    keyword: trimmed.to_string(),
+                    context_sentence: cue.text.trim().to_string(),
+                    search_query,
+                    fallback_query: fb,
+                    category: cat,
+                    sfx_type: sfx_cycle[plans.len() % sfx_cycle.len()].to_string(),
+                    importance: 7.0,
+                    is_user_suggested: false,
+                });
+                if plans.len() >= 8 {
+                    return plans;
+                }
+            }
         }
     }
 
@@ -1021,7 +1058,13 @@ fn build_suggested_query_and_category(raw: &str) -> (String, Option<String>, Str
     if let Some(rest) = folded.strip_prefix("jamur ") {
         return (format!("{rest} mushroom"), Some(trimmed.to_string()), "food".to_string());
     }
-    (trimmed.to_string(), None, "object".to_string())
+    let fb = trimmed
+        .split_whitespace()
+        .map(clean_token)
+        .filter(|t| t.chars().count() >= 4 && !is_stopword(t) && !is_generic_everyday_word(t))
+        .max_by_key(|t| t.len())
+        .filter(|t| !t.eq_ignore_ascii_case(trimmed));
+    (trimmed.to_string(), fb, "object".to_string())
 }
 
 fn find_best_cue_index_for_keyword(cues: &[SubtitleCue], kw: &str, min_start_sec: f64) -> Option<(usize, String)> {
@@ -1145,7 +1188,7 @@ async fn extract_keywords_with_ollama(
         String::new()
     } else {
         format!(
-            "\nDAFTAR SUGGEST WORD WAJIB DARI USER (setiap kata berikut yang muncul pada waktu >= {min_start_sec:.1}s WAJIB dimasukkan ke items dengan cueIndex persis, keyword sama/persis di cue, dan searchQuery Bahasa Inggris akurat): {}",
+            "\nDAFTAR SUGGEST WORD PATOKAN TAMBAHAN USER: {}\nATURAN PATOKAN: Masukkan Suggest Word di atas jika muncul di transkrip pada waktu >= {min_start_sec:.1}s (dengan searchQuery Bahasa Inggris akurat), DAN TETAP WAJIB EKSTRAK entitas penting lainnya di luar daftar suggest tersebut agar gambar konteks tetap lengkap dan bervariasi!",
             clean_suggested.join(", ")
         )
     };
@@ -1158,9 +1201,10 @@ async fn extract_keywords_with_ollama(
     };
     let scene_block = build_scene_context_block(video_clips);
     let active_span = (max_tl_end - min_start_sec).max(6.0);
+    let extra_target = clean_suggested.len().saturating_add(4);
     let max_suggestions = ((active_span / 3.8).round() as usize)
-        .clamp(4, 12)
-        .max(clean_suggested.len().min(16));
+        .clamp(5, 12)
+        .max(extra_target.min(16));
     let time_rule = if min_start_sec > 0.5 {
         format!(
             "DILARANG KERAS memilih segmen di {min_start_sec:.0} detik pertama (< {min_start_sec:.1}s / zona INTRO). HANYA pilih anchor pada detik >= {min_start_sec:.1}s sampai {max_tl_end:.1}s!"
@@ -1281,7 +1325,7 @@ async fn extract_keywords_with_ollama(
                 client,
                 &body,
                 model_name,
-                30,
+                55,
                 cancel,
                 live_ctx,
             )
@@ -1432,7 +1476,7 @@ async fn extract_keywords_with_ollama(
             .unwrap_or(6.5)
             .clamp(1.0, 10.0);
         let importance = if is_user_suggested { raw_imp.max(9.8) } else { raw_imp };
-        if !is_user_suggested && importance < 6.4 {
+        if !is_user_suggested && importance < 5.5 {
             continue;
         }
 
@@ -1596,10 +1640,16 @@ fn resolve_precise_word_timing(
         return Some((s, e));
     }
 
-    let sig_tokens: Vec<&String> = kw_tokens
+    let mut sig_tokens: Vec<&String> = kw_tokens
         .iter()
         .filter(|t| t.chars().count() >= 4 && !is_stopword(t) && !is_generic_everyday_word(t))
         .collect();
+    if sig_tokens.is_empty() {
+        sig_tokens = kw_tokens
+            .iter()
+            .filter(|t| t.chars().count() >= 3 && !is_stopword(t))
+            .collect();
+    }
     if let Some(primary_tok) = sig_tokens.iter().copied().max_by_key(|t| t.len()) {
         let mut single_hits: Vec<(usize, f64, f64, usize, usize)> = Vec::new();
         for wi in 0..flat_words.len() {
@@ -1610,18 +1660,16 @@ fn resolve_precise_word_timing(
                 let match_ci = flat_words[wi].0;
                 let overlap = ctx_overlap_for_cue(match_ci);
                 let dist = match_ci.abs_diff(cue_idx);
-                if overlap > 0 || dist <= 2 || kw_tokens.len() == 1 {
-                    let s = flat_words[wi].1;
-                    let mut e = flat_words[wi].2;
-                    for look in (wi + 1)..flat_words.len().min(wi + kw_tokens.len() + 1) {
-                        if flat_words[look].1 - e <= 0.8
-                            && kw_tokens.iter().any(|kt| tokens_match(&flat_words[look].3, kt))
-                        {
-                            e = flat_words[look].2;
-                        }
+                let s = flat_words[wi].1;
+                let mut e = flat_words[wi].2;
+                for look in (wi + 1)..flat_words.len().min(wi + kw_tokens.len() + 1) {
+                    if flat_words[look].1 - e <= 0.8
+                        && kw_tokens.iter().any(|kt| tokens_match(&flat_words[look].3, kt))
+                    {
+                        e = flat_words[look].2;
                     }
-                    single_hits.push((match_ci, s, e, overlap, dist));
                 }
+                single_hits.push((match_ci, s, e, overlap, dist));
             }
         }
         if !single_hits.is_empty() {
@@ -2942,7 +2990,7 @@ async fn search_candidates_for_query(
         .enumerate()
         .map(|(rank_idx, hit)| async move {
             let res = tokio::time::timeout(
-                Duration::from_millis(3600),
+                Duration::from_millis(4200),
                 download_and_normalize_image(client, ffmpeg_bin, visual_cache_dir, hit),
             )
             .await
@@ -2953,7 +3001,7 @@ async fn search_candidates_for_query(
         .collect();
 
     let mut collected: Vec<(usize, VisualCandidate)> = Vec::with_capacity(limit);
-    let dl_deadline = tokio::time::sleep(Duration::from_millis(4500));
+    let dl_deadline = tokio::time::sleep(Duration::from_millis(6000));
     tokio::pin!(dl_deadline);
     loop {
         if collected.len() >= limit {
@@ -3787,6 +3835,89 @@ pub async fn search_visual_candidates(
     Ok(candidates)
 }
 
+fn append_visual_cue_with_sfx(
+    idx: usize,
+    plan: &MatchedVisualPlan,
+    start: f64,
+    end: f64,
+    max_tl_end: f64,
+    cands: Vec<VisualCandidate>,
+    sfx_pack: &[SfxPackItem],
+    used_urls: &mut HashSet<String>,
+    sfx_clips: &mut Vec<GeneratedSfxClip>,
+    visual_cues: &mut Vec<VisualOverlayCue>,
+) {
+    if cands.is_empty() {
+        return;
+    }
+    used_urls.insert(cands[0].image_url.clone());
+    let active_path = cands[0].local_path.clone();
+    let visual_id = Uuid::new_v4().to_string();
+    let mut linked_sfx_id = None;
+
+    if let Some(sfx_item) = sfx_pack
+        .iter()
+        .find(|s| s.sfx_type == plan.sfx_type)
+        .or_else(|| sfx_pack.first())
+    {
+        let sfx_id = Uuid::new_v4().to_string();
+        let sfx_end = (start + sfx_item.duration).min(max_tl_end);
+        sfx_clips.push(GeneratedSfxClip {
+            id: sfx_id.clone(),
+            track: "sfx".to_string(),
+            name: format!("{} • {}", sfx_item.label, plan.keyword),
+            path: sfx_item.path.clone(),
+            source_start: 0.0,
+            duration: (sfx_end - start).max(0.12),
+            max_duration: sfx_item.duration,
+            timeline_start: (start * 1000.0).round() / 1000.0,
+            timeline_end: (sfx_end * 1000.0).round() / 1000.0,
+            volume: 0.90,
+            muted: false,
+            waveform_peaks: sfx_item.waveform_peaks.clone(),
+        });
+        linked_sfx_id = Some(sfx_id);
+    }
+
+    let top_w = cands[0].width.max(1) as f64;
+    let top_h = cands[0].height.max(1) as f64;
+    let top_aspect = top_w / top_h;
+    let (adaptive_width, adaptive_y) = if top_aspect < 0.85 {
+        (58.0, 36.0)
+    } else if top_aspect <= 1.25 {
+        (68.0, 36.0)
+    } else {
+        (84.0, 34.0)
+    };
+    let adaptive_anim = match plan.sfx_type.as_str() {
+        "swing" | "whoosh" => "slide",
+        "ding" => "fade",
+        _ => {
+            if idx % 2 == 0 {
+                "pop"
+            } else {
+                "slide"
+            }
+        }
+    };
+
+    visual_cues.push(VisualOverlayCue {
+        id: visual_id,
+        keyword: plan.keyword.clone(),
+        query: plan.search_query.clone(),
+        timeline_start: (start * 1000.0).round() / 1000.0,
+        timeline_end: (end * 1000.0).round() / 1000.0,
+        x_pct: 50.0,
+        y_pct: adaptive_y,
+        width_pct: adaptive_width,
+        anim_mode: adaptive_anim.to_string(),
+        sfx_type: plan.sfx_type.clone(),
+        sfx_clip_id: linked_sfx_id,
+        active_path,
+        candidates: cands,
+    });
+}
+
 #[tauri::command]
 pub async fn generate_visual_sfx_overlays(
     app: AppHandle,
@@ -3885,7 +4016,7 @@ pub async fn generate_visual_sfx_overlays(
     let unsplash_key = request.unsplash_access_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let allow_ai_img_fallback = request.ai_image_gen_fallback.unwrap_or(false) && use_openai;
 
-    let mut model_used_label = "Suggest Word Direct".to_string();
+    let mut model_used_label;
     let mut topic_summary = request.director_rules.as_deref().unwrap_or("").trim().to_string();
     let mut ai_judged = false;
     let suggested_list: Vec<String> = request
@@ -3896,17 +4027,7 @@ pub async fn generate_visual_sfx_overlays(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let use_fast_suggest_only = suggested_list.len() >= 3;
-    let mut plans = if use_fast_suggest_only {
-        emit_visual_progress(
-            &app,
-            21,
-            &format!("Memetakan {} Suggest Word langsung ke timestamp VO & caption...", suggested_list.len()),
-            false,
-            None,
-        );
-        Vec::new()
-    } else if let Some(ref model_name) = chosen_model {
+    let mut plans = if let Some(ref model_name) = chosen_model {
         model_used_label = "Smart Keyword Analyzer".to_string();
         if !use_openai {
             prepare_gpu_vram_for_model(model_name).await;
@@ -3976,12 +4097,30 @@ pub async fn generate_visual_sfx_overlays(
         return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
     }
 
-    if !use_fast_suggest_only && !ai_judged && plans.is_empty() {
+    if !ai_judged && plans.is_empty() {
         plans = fallback_extract_keywords(&request.cues, min_start_sec);
     }
     merge_suggested_keyword_plans(&request.cues, &suggested_list, &mut plans, min_start_sec);
-    if use_fast_suggest_only && plans.is_empty() {
-        plans = fallback_extract_keywords(&request.cues, min_start_sec);
+    let non_suggested_count = plans.iter().filter(|p| !p.is_user_suggested).count();
+    if plans.is_empty() || non_suggested_count < 2 {
+        let extra_fb = fallback_extract_keywords(&request.cues, min_start_sec);
+        for fb in extra_fb {
+            let fb_fold = fold_latin_accents(&fb.keyword).to_lowercase();
+            let fb_toks = concept_tokens(&fb.keyword);
+            let dup = plans.iter().any(|p| {
+                let p_fold = fold_latin_accents(&p.keyword).to_lowercase();
+                if p_fold == fb_fold {
+                    return true;
+                }
+                let pt = concept_tokens(&p.keyword);
+                !fb_toks.is_empty()
+                    && !pt.is_empty()
+                    && (fb_toks == pt || fb_toks.is_subset(&pt) || pt.is_subset(&fb_toks))
+            });
+            if !dup {
+                plans.push(fb);
+            }
+        }
     }
 
     let mut raw_matched: Vec<MatchedVisualPlan> = Vec::new();
@@ -3990,10 +4129,18 @@ pub async fn generate_visual_sfx_overlays(
         if kw_norm.is_empty() {
             continue;
         }
-        let Some((start, spoken_end)) = resolve_precise_word_timing(&request.cues, plan, min_start_sec) else {
+        let Some((mut start, mut spoken_end)) = resolve_precise_word_timing(&request.cues, plan, min_start_sec) else {
             continue;
         };
-        if start < min_start_sec || start >= max_tl_end - 0.45 {
+        if start >= max_tl_end - 0.45 {
+            if plan.is_user_suggested && max_tl_end - min_start_sec >= 1.2 {
+                start = (max_tl_end - 1.25).max(min_start_sec);
+                spoken_end = max_tl_end;
+            } else {
+                continue;
+            }
+        }
+        if start < min_start_sec {
             continue;
         }
         raw_matched.push(MatchedVisualPlan {
@@ -4023,7 +4170,7 @@ pub async fn generate_visual_sfx_overlays(
         if !seen_keywords.insert(kw_norm.clone()) {
             continue;
         }
-        if !q_norm.is_empty() && !seen_queries.insert(q_norm) {
+        if !q_norm.is_empty() && !seen_queries.insert(q_norm) && !item.is_user_suggested {
             continue;
         }
 
@@ -4077,7 +4224,8 @@ pub async fn generate_visual_sfx_overlays(
 
     let active_span = (max_tl_end - min_start_sec).max(4.0);
     let user_sug_count = matched.iter().filter(|m| m.is_user_suggested).count();
-    let max_items = (((active_span / 4.0).round() as usize).clamp(4, 14)).max(user_sug_count);
+    let base_cap = ((active_span / 3.8).round() as usize).clamp(5, 14);
+    let max_items = base_cap.max((user_sug_count + 4).min(18));
     if matched.len() > max_items {
         matched.sort_by(|a, b| {
             b.is_user_suggested
@@ -4183,8 +4331,9 @@ pub async fn generate_visual_sfx_overlays(
     let mut used_urls = HashSet::new();
     let mut vision_verified_any = false;
     let mut vision_failures = 0usize;
-    let text_ai_alive = use_openai || ai_judged || use_fast_suggest_only;
+    let text_ai_alive = use_openai || ai_judged;
     let mut text_failures = 0usize;
+    let mut reserve_candidate: Option<(f64, usize, MatchedVisualPlan, f64, f64, Vec<VisualCandidate>)> = None;
 
     for (idx, plan, start, end, initial_cands) in prefetched_windows.into_iter() {
         if cancel_tok.is_cancelled() {
@@ -4259,6 +4408,39 @@ pub async fn generate_visual_sfx_overlays(
             };
             cands.extend(extra);
             cands.truncate(cand_limit);
+        }
+        if cands.is_empty() {
+            let core_tok = plan
+                .search_query
+                .split_whitespace()
+                .chain(plan.keyword.split_whitespace())
+                .map(clean_token)
+                .filter(|t| t.chars().count() >= 4 && !is_query_fluff_word(t) && !is_indonesian_query_wrapper(t))
+                .max_by_key(|t| t.len())
+                .unwrap_or_default();
+            if !core_tok.is_empty()
+                && !core_tok.eq_ignore_ascii_case(&plan.search_query)
+                && !core_tok.eq_ignore_ascii_case(&plan.keyword)
+            {
+                let extra = tokio::select! {
+                    _ = cancel_tok.cancelled() => {
+                        return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
+                    }
+                    c = search_candidates_for_query(
+                        &client,
+                        &ffmpeg_bin,
+                        &visual_cache_dir,
+                        &core_tok,
+                        &plan.category,
+                        cand_limit,
+                        Some(&used_urls),
+                        pexels_key,
+                        unsplash_key,
+                    ) => c,
+                };
+                cands.extend(extra);
+                cands.truncate(cand_limit);
+            }
         }
         if cands.is_empty() {
             if allow_ai_img_fallback {
@@ -4402,6 +4584,14 @@ pub async fn generate_visual_sfx_overlays(
             }
 
             if eval_ok && !plan.is_user_suggested && !final_best_rel && final_best_score < 2.5 {
+                if !cands.is_empty()
+                    && reserve_candidate
+                        .as_ref()
+                        .map(|r| final_best_score > r.0)
+                        .unwrap_or(true)
+                {
+                    reserve_candidate = Some((final_best_score, idx, plan, start, end, cands));
+                }
                 continue;
             }
         } else if let Some(text_m) = chosen_model
@@ -4480,76 +4670,47 @@ pub async fn generate_visual_sfx_overlays(
             }
 
             if eval_ok && !plan.is_user_suggested && !final_best_rel && final_best_score < 2.8 {
+                if !cands.is_empty()
+                    && reserve_candidate
+                        .as_ref()
+                        .map(|r| final_best_score > r.0)
+                        .unwrap_or(true)
+                {
+                    reserve_candidate = Some((final_best_score, idx, plan, start, end, cands));
+                }
                 continue;
             }
         }
 
-        used_urls.insert(cands[0].image_url.clone());
-        let active_path = cands[0].local_path.clone();
-        let visual_id = Uuid::new_v4().to_string();
-        let mut linked_sfx_id = None;
+        append_visual_cue_with_sfx(
+            idx,
+            &plan,
+            start,
+            end,
+            max_tl_end,
+            cands,
+            &sfx_pack,
+            &mut used_urls,
+            &mut sfx_clips,
+            &mut visual_cues,
+        );
+    }
 
-        if let Some(sfx_item) = sfx_pack
-            .iter()
-            .find(|s| s.sfx_type == plan.sfx_type)
-            .or_else(|| sfx_pack.first())
-        {
-            let sfx_id = Uuid::new_v4().to_string();
-            let sfx_end = (start + sfx_item.duration).min(max_tl_end);
-            sfx_clips.push(GeneratedSfxClip {
-                id: sfx_id.clone(),
-                track: "sfx".to_string(),
-                name: format!("{} • {}", sfx_item.label, plan.keyword),
-                path: sfx_item.path.clone(),
-                source_start: 0.0,
-                duration: (sfx_end - start).max(0.12),
-                max_duration: sfx_item.duration,
-                timeline_start: (start * 1000.0).round() / 1000.0,
-                timeline_end: (sfx_end * 1000.0).round() / 1000.0,
-                volume: 0.90,
-                muted: false,
-                waveform_peaks: sfx_item.waveform_peaks.clone(),
-            });
-            linked_sfx_id = Some(sfx_id);
+    if visual_cues.is_empty() {
+        if let Some((_, r_idx, r_plan, r_start, r_end, r_cands)) = reserve_candidate {
+            append_visual_cue_with_sfx(
+                r_idx,
+                &r_plan,
+                r_start,
+                r_end,
+                max_tl_end,
+                r_cands,
+                &sfx_pack,
+                &mut used_urls,
+                &mut sfx_clips,
+                &mut visual_cues,
+            );
         }
-
-        let top_w = cands[0].width.max(1) as f64;
-        let top_h = cands[0].height.max(1) as f64;
-        let top_aspect = top_w / top_h;
-        let (adaptive_width, adaptive_y) = if top_aspect < 0.85 {
-            (58.0, 36.0)
-        } else if top_aspect <= 1.25 {
-            (68.0, 36.0)
-        } else {
-            (84.0, 34.0)
-        };
-        let adaptive_anim = match plan.sfx_type.as_str() {
-            "swing" | "whoosh" => "slide",
-            "ding" => "fade",
-            _ => {
-                if idx % 2 == 0 {
-                    "pop"
-                } else {
-                    "slide"
-                }
-            }
-        };
-
-        visual_cues.push(VisualOverlayCue {
-            id: visual_id,
-            keyword: plan.keyword.clone(),
-            query: plan.search_query.clone(),
-            timeline_start: (start * 1000.0).round() / 1000.0,
-            timeline_end: (end * 1000.0).round() / 1000.0,
-            x_pct: 50.0,
-            y_pct: adaptive_y,
-            width_pct: adaptive_width,
-            anim_mode: adaptive_anim.to_string(),
-            sfx_type: plan.sfx_type.clone(),
-            sfx_clip_id: linked_sfx_id,
-            active_path,
-            candidates: cands,
-        });
     }
 
     if let Some(whoosh_item) = sfx_pack.iter().find(|s| s.sfx_type == "whoosh") {

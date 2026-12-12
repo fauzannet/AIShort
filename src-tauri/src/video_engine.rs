@@ -3508,6 +3508,8 @@ async fn run_ffmpeg_export_attempt(
 
     let hwaccel_backend = resolve_hwaccel_for_encoder(encoder);
     let mut video_has_audio = Vec::with_capacity(request.clips.len());
+    let mut audio_probe_cache: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     for (i, clip) in request.clips.iter().enumerate() {
         if use_hw_decode && encoder != "libx264" {
             cmd.arg("-hwaccel").arg(hwaccel_backend);
@@ -3518,7 +3520,11 @@ async fn run_ffmpeg_export_attempt(
         } else {
             0.0
         };
-        let extra = next_fade + 0.25;
+        let extra = if next_fade > 0.0 {
+            next_fade + 0.15
+        } else {
+            0.08
+        };
         let input_dur = (clip.duration + extra) * speed;
         cmd.arg("-ss")
             .arg(format!("{:.4}", clip.source_start))
@@ -3530,7 +3536,13 @@ async fn run_ffmpeg_export_attempt(
         let want_clip_audio =
             !clip.muted.unwrap_or(true) && clip.volume.unwrap_or(1.0) > 0.01;
         let has_aud = if want_clip_audio {
-            has_audio_stream(ffprobe_bin, Path::new(&clip.source_path))
+            if let Some(&cached) = audio_probe_cache.get(&clip.source_path) {
+                cached
+            } else {
+                let probed = has_audio_stream(ffprobe_bin, Path::new(&clip.source_path));
+                audio_probe_cache.insert(clip.source_path.clone(), probed);
+                probed
+            }
         } else {
             false
         };
@@ -3668,8 +3680,13 @@ async fn run_ffmpeg_export_attempt(
         } else {
             String::new()
         };
+        let pts_prefix = if (speed - 1.0).abs() <= 0.005 {
+            "setpts=PTS-STARTPTS".to_string()
+        } else {
+            format!("setpts=(PTS-STARTPTS)/{speed:.4}")
+        };
         filter_parts.push(format!(
-            "[{i}:v]setpts=(PTS-STARTPTS)/{speed:.4}{pad_tail},trim=duration={clip_trim:.4},setpts=PTS-STARTPTS,{xform_chain},fps={target_fps},setsar=1,format=yuv420p[v{i}]"
+            "[{i}:v]{pts_prefix},fps={target_fps}{pad_tail},trim=duration={clip_trim:.4},setpts=PTS-STARTPTS,{xform_chain},setsar=1,format=yuv420p[v{i}]"
         ));
     }
 
@@ -3770,11 +3787,11 @@ async fn run_ffmpeg_export_attempt(
 
             if anim == "none" {
                 filter_parts.push(format!(
-                    "[{in_idx}:v]scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba{scaled_label}"
+                    "[{in_idx}:v]scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba{scaled_label}"
                 ));
             } else {
                 filter_parts.push(format!(
-                    "[{in_idx}:v]scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,loop=loop=-1:size=1:start=0,fps={target_fps},trim=duration={vis_dur:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d={fade_d:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}:alpha=1,setpts=PTS+{ts:.4}/TB{scaled_label}"
+                    "[{in_idx}:v]scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba,loop=loop=-1:size=1:start=0,fps={target_fps},trim=duration={vis_dur:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d={fade_d:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}:alpha=1,setpts=PTS+{ts:.4}/TB{scaled_label}"
                 ));
             }
 
