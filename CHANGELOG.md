@@ -2,6 +2,13 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.1] - 2026-12-12
+### Pembaruan Utama
+- **Perbaikan Auto-Cut Anti-Freeze & Pemanfaatan 100% Video Referensi**: Memperbaiki kasus klip pendek yang dipaksa meregang hingga `12s–18.5s` dan membeku di frame terakhir (`source_duration` + `clip_source_limit` di `video_engine.rs` & `recalculateTimeline` di `useEditorStore.ts`), menskalakan jumlah cut agar bertambah mengikuti banyaknya video referensi (`variety_target`, maks `48` slot), memastikan setiap video referensi pasti terpakai (termasuk promosi fallback di `auto_generate_cut` & sisipan di `refine_picks_with_vibe`), serta membersihkan kebocoran teks `<think>` (seperti `"think Okay let"`) di `ollama_manager.rs` + memperbarui versi cache Vision (`|v4`).
+- **40 Transisi Video FFmpeg `xfade` + Preview Animasi Langsung**: Menambahkan tab galeri **Transisi** (`src/lib/transitions.ts` & `TransitionMiniPreview.tsx`) lengkap dengan ilustrasi preview animasi (`Live: ON`), drag-and-drop maupun klik pada batas antarklip timeline, panel **Pengaturan Transisi**, rendering preview dua-slot di `CenterPreviewPlayer.tsx`, ekspor FFmpeg `xfade`, serta tampilan nama klip yang lebih ringkas dan rapi di bagian atas klip timeline.
+- **Music Backsound On-Demand dari GitHub & Pemutar Preview**: Memindahkan paket 6 trek `assets/default-bgm/` keluar dari bundel installer agar ukuran rilis lebih ringan (pengguna dapat mengunduh per-trek atau semua trek ke folder data aplikasi lewat tombol unduh), lengkap dengan tombol **Play/Pause** untuk mendengarkan preview musik sebelum dimasukkan ke timeline.
+- **Persistensi Pilihan Model AI**: Menyimpan pilihan provider serta model Vision/Director ke `localStorage` sehingga tidak berubah kembali ke default saat aplikasi dibuka ulang.
+
 ## [v1.4.0] - 2026-12-11
 ### Pembaruan Utama
 - **Rilis v1.4.0 (Paket Musik Backsound Default, Grid Kandidat 3×3 & Auto Image Cepat)**: Mengonsolidasikan bundel **6 track Music Backsound default** (`Medieval.m4a`, `Arabian Oud.m4a`, `Chill Ambient.m4a`, `Acoustic Story.m4a`, `European Folk.m4a`, `Oriental Guzheng.m4a`) untuk installer maupun versi portabel, pencarian gambar **Grid 3×3 penuh (`9/9`)** yang lebih luwes terhadap variasi konteks serta cadangan URL CDN, percepatan pipeline Auto Image (`FuturesUnordered` + *circuit breaker* AI), serta perbaikan stabilitas ekspor `-fps_mode` FFmpeg dan build TypeScript `useEditorStore.ts`.

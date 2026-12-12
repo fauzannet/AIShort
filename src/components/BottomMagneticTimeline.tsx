@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   Activity,
+  ArrowLeftRight,
   Captions,
   ChevronDown,
   Copy,
@@ -38,6 +39,7 @@ import {
   getTimelineTotalDuration,
   useEditorStore,
 } from "../store/useEditorStore";
+import { getTransitionSpec } from "../lib/transitions";
 import type {
   AudioTimelineClip,
   SubtitleCue,
@@ -243,11 +245,16 @@ export const BottomMagneticTimeline: React.FC = () => {
     selectedTextClipIds,
     selectedSubtitleId,
     selectedSubtitleIds,
+    selectedTransitionClipId,
+    draggedTransitionId,
     setSelectedClipId,
     setSelectedAudioClipId,
     setSelectedVisualId,
     setSelectedTextClipId,
     setSelectedSubtitleId,
+    selectTransitionBoundary,
+    setDraggedTransitionId,
+    setClipTransition,
     selectTimelineItem,
     clearTimelineSelection,
     setReplaceTargetClipId,
@@ -341,11 +348,16 @@ export const BottomMagneticTimeline: React.FC = () => {
       selectedTextClipIds: s.selectedTextClipIds,
       selectedSubtitleId: s.selectedSubtitleId,
       selectedSubtitleIds: s.selectedSubtitleIds,
+      selectedTransitionClipId: s.selectedTransitionClipId,
+      draggedTransitionId: s.draggedTransitionId,
       setSelectedClipId: s.setSelectedClipId,
       setSelectedAudioClipId: s.setSelectedAudioClipId,
       setSelectedVisualId: s.setSelectedVisualId,
       setSelectedTextClipId: s.setSelectedTextClipId,
       setSelectedSubtitleId: s.setSelectedSubtitleId,
+      selectTransitionBoundary: s.selectTransitionBoundary,
+      setDraggedTransitionId: s.setDraggedTransitionId,
+      setClipTransition: s.setClipTransition,
       selectTimelineItem: s.selectTimelineItem,
       clearTimelineSelection: s.clearTimelineSelection,
       setReplaceTargetClipId: s.setReplaceTargetClipId,
@@ -424,6 +436,9 @@ export const BottomMagneticTimeline: React.FC = () => {
       moveSelectedTimelineItemsByDelta: s.moveSelectedTimelineItemsByDelta,
     }))
   );
+
+  const transitionMode = useEditorStore((s) => s.transitionMode);
+  const [dropTransitionBoundaryId, setDropTransitionBoundaryId] = useState<string | null>(null);
 
   const totalSelectedCount =
     selectedClipIds.length +
@@ -2705,49 +2720,65 @@ export const BottomMagneticTimeline: React.FC = () => {
                           />
                         )}
 
-                        <div className="relative z-10 flex h-full flex-col justify-between p-1.5">
-                          <div className="flex items-center justify-between gap-1">
-                            <span
-                              className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold ${badgeClass}`}
-                            >
-                              <GripVertical className="h-2.5 w-2.5" />
-                              {clip.role}
-                              {(clip.speed ?? 1) !== 1 ? ` ${clip.speed}x` : ""}
-                            </span>
+                        <div className="relative z-10 flex h-full flex-col justify-between">
+                          <div className="flex items-center justify-between gap-1 bg-black/55 px-1.5 py-0.5 backdrop-blur-[1px]">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <GripVertical className="h-2.5 w-2.5 shrink-0 text-zinc-400" />
+                              <span
+                                className={`rounded px-1 text-[8px] font-bold leading-tight shrink-0 ${badgeClass}`}
+                              >
+                                {clip.role}
+                              </span>
+                              <span
+                                title={clip.label}
+                                className="truncate text-[9px] font-medium text-zinc-100 leading-tight"
+                              >
+                                {slipActiveId === clip.id
+                                  ? `Slip: ${clip.sourceStart.toFixed(2)}s`
+                                  : clip.label}
+                              </span>
+                            </div>
 
-                            {!lockedTracks.video && (
-                              <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition">
-                                <button
-                                  onMouseDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setReplaceTargetClipId(clip.id);
-                                  }}
-                                  title="Ganti klip dengan adegan lain"
-                                  className="rounded bg-black/70 p-0.5 text-zinc-200 hover:text-[#74a8b3] transition"
-                                >
-                                  <RefreshCw className="h-3 w-3" />
-                                </button>
-                                <button
-                                  onMouseDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    deleteClip(clip.id);
-                                  }}
-                                  title="Hapus klip"
-                                  className="rounded bg-black/70 p-0.5 text-zinc-300 hover:text-rose-400 transition"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                </button>
-                              </div>
-                            )}
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <span className="font-mono text-[8px] text-zinc-300 mr-0.5">
+                                {clip.duration.toFixed(1)}s
+                              </span>
+                              {!lockedTracks.video && (
+                                <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition">
+                                  <button
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setReplaceTargetClipId(clip.id);
+                                    }}
+                                    title="Ganti klip dengan adegan lain"
+                                    className="rounded bg-black/70 p-0.5 text-zinc-200 hover:text-[#74a8b3] transition"
+                                  >
+                                    <RefreshCw className="h-2.5 w-2.5" />
+                                  </button>
+                                  <button
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      deleteClip(clip.id);
+                                    }}
+                                    title="Hapus klip"
+                                    className="rounded bg-black/70 p-0.5 text-zinc-300 hover:text-rose-400 transition"
+                                  >
+                                    <Trash2 className="h-2.5 w-2.5" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           </div>
 
-                          <div className="truncate text-[10px] font-medium text-white">
-                            {slipActiveId === clip.id
-                              ? `Slip: ${clip.sourceStart.toFixed(2)}s`
-                              : `[${clip.role}] ${clip.label} - ${clip.duration.toFixed(1)}s`}
-                          </div>
+                          {(clip.speed ?? 1) !== 1 && (
+                            <div className="px-1.5 pb-1">
+                              <span className="rounded bg-black/60 px-1 text-[8px] font-mono text-[#8dbec7]">
+                                {clip.speed}x
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         <div
@@ -2771,6 +2802,75 @@ export const BottomMagneticTimeline: React.FC = () => {
                           }`}
                         />
                       </div>
+                    );
+                  })}
+                  {timelineClips.slice(1).map((clip) => {
+                    const seamPx = clip.timelineStart * pxPerSecond;
+                    const effTrans = getTransitionSpec(clip.transitionIn ?? transitionMode);
+                    const hasTrans = effTrans.id !== "cut";
+                    const isTransSelected = selectedTransitionClipId === clip.id;
+                    const isDropHot = dropTransitionBoundaryId === clip.id;
+                    const showDropTarget = Boolean(draggedTransitionId);
+                    return (
+                      <button
+                        key={`tr-${clip.id}`}
+                        type="button"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          selectTransitionBoundary(clip.id);
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect = "copy";
+                          if (dropTransitionBoundaryId !== clip.id) {
+                            setDropTransitionBoundaryId(clip.id);
+                          }
+                        }}
+                        onDragLeave={() => {
+                          setDropTransitionBoundaryId((cur) => (cur === clip.id ? null : cur));
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const droppedId =
+                            e.dataTransfer.getData("application/x-transition") || draggedTransitionId;
+                          setDropTransitionBoundaryId(null);
+                          setDraggedTransitionId(null);
+                          if (droppedId) {
+                            const spec = getTransitionSpec(droppedId);
+                            setClipTransition(clip.id, spec.id, spec.id === "cut" ? 0 : (spec.defaultDuration || 0.35));
+                            selectTransitionBoundary(clip.id);
+                          }
+                        }}
+                        style={{ left: `${seamPx}px` }}
+                        title={
+                          hasTrans
+                            ? `Transisi: ${effTrans.name} (${(clip.transitionDuration ?? 0.35).toFixed(2)}s) • Klik untuk atur atau seret transisi baru`
+                            : "Klik atau seret transisi dari panel kiri ke celah ini"
+                        }
+                        className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 z-30 flex items-center justify-center rounded border transition ${
+                          isDropHot
+                            ? "h-8 w-8 border-2 border-[#74a8b3] bg-[#163138] text-white scale-110 shadow-lg"
+                            : showDropTarget
+                              ? "h-7 w-7 border-dashed border-[#74a8b3] bg-[#17262b]/95 text-[#8dbec7] animate-pulse"
+                              : isTransSelected
+                                ? "h-5 px-1.5 border-[#74a8b3] bg-[#1c353d] text-[#a7e0eb] ring-1 ring-[#74a8b3]"
+                                : hasTrans
+                                  ? "h-5 px-1 border-[#467782] bg-[#18292e]/95 text-[#8dbec7] hover:border-[#74a8b3]"
+                                  : "h-4 w-4 border-[#3a3a45] bg-[#18181d]/90 text-zinc-400 hover:border-[#74a8b3] hover:text-white"
+                        }`}
+                      >
+                        {hasTrans ? (
+                          <span className="flex items-center gap-0.5 text-[8px] font-bold leading-none whitespace-nowrap">
+                            <ArrowLeftRight className="h-2.5 w-2.5 shrink-0" />
+                            {effTrans.name.split(" ")[0]}
+                          </span>
+                        ) : (
+                          <Plus className="h-2.5 w-2.5" />
+                        )}
+                      </button>
                     );
                   })}
                 </div>

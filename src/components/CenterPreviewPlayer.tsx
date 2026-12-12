@@ -15,6 +15,11 @@ import { useShallow } from "zustand/react/shallow";
 import { getTimelineTotalDuration, useEditorStore, type SafeZoneMode, type TransitionMode } from "../store/useEditorStore";
 import { formatTimecode } from "../lib/formatters";
 import { ensureVideoProxy } from "../lib/tauriApi";
+import {
+  computeTransitionPreviewFrame,
+  getTransitionSpec,
+  TRANSITION_CATALOG,
+} from "../lib/transitions";
 
 const SAFE_ZONE_CONFIG: Record<
   Exclude<SafeZoneMode, "none">,
@@ -71,6 +76,28 @@ function getClipCssStyle(
       2
     )}%) scale(${zoom.toFixed(2)}) scaleX(${flipX}) rotate(${rot}deg)`,
     filter: filterMap[preset],
+  };
+}
+
+function mergeTransitionStyle(
+  clip: TimelineClip | null,
+  layerStyle: React.CSSProperties,
+  fallbackOpacity: number,
+  zIndex: number
+): React.CSSProperties {
+  const base = getClipCssStyle(clip, layerStyle.opacity !== undefined ? Number(layerStyle.opacity) : fallbackOpacity);
+  const combinedTransform = [layerStyle.transform, base.transform]
+    .filter(Boolean)
+    .join(" ");
+  const combinedFilter = [layerStyle.filter, base.filter]
+    .filter(Boolean)
+    .join(" ");
+  return {
+    ...base,
+    ...layerStyle,
+    transform: combinedTransform || undefined,
+    filter: combinedFilter || undefined,
+    zIndex,
   };
 }
 
@@ -322,22 +349,33 @@ export const CenterPreviewPlayer: React.FC = () => {
     return rawTargetPath ? convertFileSrc(rawTargetPath) : "";
   }, [rawTargetPath]);
 
-  const fadeAlpha = useMemo(() => {
-    if (
-      previewMode !== "timeline" ||
-      transitionMode !== "fade" ||
-      !activeClip ||
-      !nextClip
-    ) {
-      return 0;
+  const boundaryTransition = useMemo(() => {
+    if (previewMode !== "timeline" || !activeClip || !nextClip) {
+      return { id: "cut", progress: 0 };
     }
+    const transId = getTransitionSpec(nextClip.transitionIn ?? transitionMode).id;
+    if (transId === "cut") {
+      return { id: "cut", progress: 0 };
+    }
+    const maxSafe = Math.min(activeClip.duration, nextClip.duration) * 0.45;
+    if (maxSafe < 0.12) {
+      return { id: "cut", progress: 0 };
+    }
+    const dur = Math.max(0.12, Math.min(maxSafe, nextClip.transitionDuration ?? 0.35));
     const remaining = activeClip.timelineEnd - currentTime;
-    const fadeWindow = 0.16;
-    if (remaining >= 0 && remaining < fadeWindow) {
-      return Math.min(1, Math.max(0, (fadeWindow - remaining) / fadeWindow));
+    if (remaining >= 0 && remaining < dur) {
+      return {
+        id: transId,
+        progress: Math.min(1, Math.max(0, (dur - remaining) / dur)),
+      };
     }
-    return 0;
+    return { id: transId, progress: 0 };
   }, [previewMode, transitionMode, activeClip, nextClip, currentTime]);
+
+  const transFrame = useMemo(
+    () => computeTransitionPreviewFrame(boundaryTransition.id, boundaryTransition.progress),
+    [boundaryTransition]
+  );
 
   useEffect(() => {
     const pool = audioPoolRef.current;
@@ -671,7 +709,12 @@ export const CenterPreviewPlayer: React.FC = () => {
       if (activeEl && activeClip) {
         void activeEl.play().catch(() => {});
       }
-      if (standbyEl && nextClip && transitionMode === "fade" && fadeAlpha > 0) {
+      if (
+        standbyEl &&
+        nextClip &&
+        boundaryTransition.id !== "cut" &&
+        boundaryTransition.progress > 0
+      ) {
         void standbyEl.play().catch(() => {});
       } else {
         standbyEl?.pause();
@@ -687,8 +730,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     activeClip,
     nextClip,
     rawVideoSrc,
-    transitionMode,
-    fadeAlpha,
+    boundaryTransition,
   ]);
 
   useEffect(() => {
@@ -817,19 +859,6 @@ export const CenterPreviewPlayer: React.FC = () => {
 
   const mediaFitClass =
     scaleMode === "crop" ? "object-cover object-center" : "object-contain";
-
-  const activeOpacityA =
-    previewMode === "raw"
-      ? 1
-      : activeSlot === "A"
-      ? 1 - fadeAlpha
-      : fadeAlpha;
-  const activeOpacityB =
-    previewMode === "raw"
-      ? 0
-      : activeSlot === "B"
-      ? 1 - fadeAlpha
-      : fadeAlpha;
 
   const handleTextOverlayDrag = (
     e: React.MouseEvent,
@@ -1059,6 +1088,31 @@ export const CenterPreviewPlayer: React.FC = () => {
         ? activeClip
         : nextClip
       : null;
+  const slotAIsActive = previewMode === "raw" || activeSlot === "A";
+  const slotBIsActive = previewMode !== "raw" && activeSlot === "B";
+  const inTransition = previewMode === "timeline" && boundaryTransition.progress > 0;
+  const styleSlotA =
+    previewMode === "raw"
+      ? getClipCssStyle(clipForSlotA, 1)
+      : slotAIsActive
+        ? mergeTransitionStyle(clipForSlotA, inTransition ? transFrame.outgoing : { opacity: 1 }, 1, 1)
+        : mergeTransitionStyle(
+            clipForSlotA,
+            inTransition ? transFrame.incoming : { opacity: 0 },
+            inTransition ? 1 : 0,
+            inTransition ? 2 : 0
+          );
+  const styleSlotB =
+    previewMode === "raw"
+      ? getClipCssStyle(clipForSlotB, 0)
+      : slotBIsActive
+        ? mergeTransitionStyle(clipForSlotB, inTransition ? transFrame.outgoing : { opacity: 1 }, 1, 1)
+        : mergeTransitionStyle(
+            clipForSlotB,
+            inTransition ? transFrame.incoming : { opacity: 0 },
+            inTransition ? 1 : 0,
+            inTransition ? 2 : 0
+          );
 
   return (
     <section
@@ -1127,14 +1181,14 @@ export const CenterPreviewPlayer: React.FC = () => {
             <select
               value={transitionMode}
               onChange={(e) => setTransitionMode(e.target.value as TransitionMode)}
-              title="Efek transisi antar klip saat export"
-              className="bg-transparent text-[10px] font-medium text-[#8dbec7] focus:outline-none cursor-pointer"
+              title="Efek transisi default antar klip saat export"
+              className="bg-transparent text-[10px] font-medium text-[#8dbec7] focus:outline-none cursor-pointer max-w-[100px]"
             >
-              <option value="cut" className="bg-[#1b1b1e]">Cut</option>
-              <option value="fade" className="bg-[#1b1b1e]">Fade</option>
-              <option value="dissolve" className="bg-[#1b1b1e]">Dissolve</option>
-              <option value="slide" className="bg-[#1b1b1e]">Slide</option>
-              <option value="zoom" className="bg-[#1b1b1e]">Fade Black</option>
+              {TRANSITION_CATALOG.map((t) => (
+                <option key={t.id} value={t.id} className="bg-[#1b1b1e]">
+                  {t.name}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -1260,7 +1314,7 @@ export const CenterPreviewPlayer: React.FC = () => {
                 preload="auto"
                 onLoadedData={() => setConvertingPreviewLabel(null)}
                 onError={() => handleVideoDecodeError("A")}
-                style={getClipCssStyle(clipForSlotA, activeOpacityA)}
+                style={styleSlotA}
                 className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
               />
               <video
@@ -1270,9 +1324,18 @@ export const CenterPreviewPlayer: React.FC = () => {
                 preload="auto"
                 onLoadedData={() => setConvertingPreviewLabel(null)}
                 onError={() => handleVideoDecodeError("B")}
-                style={getClipCssStyle(clipForSlotB, activeOpacityB)}
+                style={styleSlotB}
                 className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
               />
+              {inTransition && transFrame.overlayOpacity !== undefined && transFrame.overlayOpacity > 0.01 && (
+                <div
+                  style={{
+                    backgroundColor: transFrame.overlayColor ?? "#000000",
+                    opacity: transFrame.overlayOpacity,
+                  }}
+                  className="pointer-events-none absolute inset-0 z-[4]"
+                />
+              )}
               {convertingPreviewLabel && (
                 <div className="pointer-events-none absolute inset-x-3 bottom-12 z-20 flex justify-center">
                   <span className="rounded bg-black/80 border border-[#5a9ca8]/40 px-2.5 py-1 text-[10px] text-[#8dbec7]">

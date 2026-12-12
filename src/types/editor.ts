@@ -156,6 +156,23 @@ export interface MasterAudioAsset {
   beatTimes: number[];
 }
 
+export interface DefaultBgmCatalogItem {
+  id: string;
+  name: string;
+  label: string;
+  durationSec: number;
+  sizeLabel: string;
+  downloaded: boolean;
+  localPath: string | null;
+}
+
+export interface DefaultBgmProgressEvent {
+  pct: number;
+  message: string;
+  currentId: string | null;
+  done: boolean;
+}
+
 export type ClipRole = "HOOK" | "BODY" | "OUTRO";
 export type ColorPreset = "none" | "vibrant" | "warm" | "crisp" | "cool";
 export type TextBgStyle = "pill" | "outline" | "clean";
@@ -247,6 +264,7 @@ export interface TimelineClip {
   signalTags?: string[];
   vibeTag?: string;
   sourceStart: number;
+  sourceDuration?: number;
   duration: number;
   maxDuration: number;
   timelineStart: number;
@@ -260,6 +278,8 @@ export interface TimelineClip {
   panX?: number;
   panY?: number;
   colorPreset?: ColorPreset;
+  transitionIn?: string;
+  transitionDuration?: number;
 }
 
 export interface CandidateScene {
@@ -452,7 +472,7 @@ export interface SavedProjectPayload {
   scaleMode: "crop" | "fit";
   aspectRatio?: AspectRatioMode;
   exportFps: 30 | 60;
-  transitionMode: "fade" | "cut" | "dissolve" | "slide" | "zoom";
+  transitionMode: string;
   beatSyncEnabled: boolean;
   lockedTracks?: Partial<LockedTracksState>;
   customSubtitlePresets?: SubtitleStylePreset[];

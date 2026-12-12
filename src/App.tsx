@@ -38,6 +38,7 @@ import type {
   AiSpeedTelemetryEvent,
   AppUpdateProgressEvent,
   AutoCutProgressEvent,
+  DefaultBgmProgressEvent,
   ExportProgressEvent,
   ModelPullProgressEvent,
   SetupProgressEvent,
@@ -86,6 +87,7 @@ export function App() {
     setExportProgress,
     setSubtitleProgress,
     setVisualSfxProgress,
+    setDefaultBgmProgress,
     setUpdateProgress,
     pushAiSpeedTelemetry,
     setVideoProxyPath,
@@ -131,6 +133,7 @@ export function App() {
       setExportProgress: s.setExportProgress,
       setSubtitleProgress: s.setSubtitleProgress,
       setVisualSfxProgress: s.setVisualSfxProgress,
+      setDefaultBgmProgress: s.setDefaultBgmProgress,
       setUpdateProgress: s.setUpdateProgress,
       pushAiSpeedTelemetry: s.pushAiSpeedTelemetry,
       setVideoProxyPath: s.setVideoProxyPath,
@@ -256,6 +259,12 @@ export function App() {
       "visual-sfx-progress",
       (e) => {
         setVisualSfxProgress(e.payload);
+      }
+    );
+    const unlistenDefaultBgm = listen<DefaultBgmProgressEvent>(
+      "default-bgm-progress",
+      (e) => {
+        setDefaultBgmProgress(e.payload);
       }
     );
     const unlistenUpdate = listen<AppUpdateProgressEvent>(
@@ -411,6 +420,7 @@ export function App() {
       void unlistenExport.then((fn) => fn());
       void unlistenSubtitle.then((fn) => fn());
       void unlistenVisualSfx.then((fn) => fn());
+      void unlistenDefaultBgm.then((fn) => fn());
       void unlistenUpdate.then((fn) => fn());
       void unlistenTelemetry.then((fn) => fn());
       void unlistenProxy.then((fn) => fn());
@@ -425,6 +435,7 @@ export function App() {
     setExportProgress,
     setSubtitleProgress,
     setVisualSfxProgress,
+    setDefaultBgmProgress,
     setUpdateProgress,
     pushAiSpeedTelemetry,
     setVideoProxyPath,

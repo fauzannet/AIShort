@@ -118,6 +118,8 @@ pub struct TimelineClip {
     #[serde(default)]
     pub vibe_tag: String,
     pub source_start: f64,
+    #[serde(default)]
+    pub source_duration: f64,
     pub duration: f64,
     pub max_duration: f64,
     pub timeline_start: f64,
@@ -140,6 +142,10 @@ pub struct TimelineClip {
     pub pan_y: Option<f64>,
     #[serde(default)]
     pub color_preset: Option<String>,
+    #[serde(default)]
+    pub transition_in: Option<String>,
+    #[serde(default)]
+    pub transition_duration: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1031,37 +1037,115 @@ fn resolve_default_bgm_dir(app: &AppHandle, storage_root: &Path) -> Option<PathB
         }
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
-        for cand in [cwd.join("default-bgm"), cwd.join("src-tauri").join("default-bgm")] {
-            if dir_has_audio_files(&cand) {
-                return Some(cand);
-            }
-        }
-    }
-
-    let manifest_bgm = Path::new(env!("CARGO_MANIFEST_DIR")).join("default-bgm");
-    if dir_has_audio_files(&manifest_bgm) {
-        return Some(manifest_bgm);
-    }
-
     None
 }
 
-#[tauri::command]
-pub async fn list_default_bgm_assets(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Vec<MasterAudioAsset>, String> {
-    let storage_root = get_storage_root(&app, &state)?;
-    let Some(bgm_dir) = resolve_default_bgm_dir(&app, &storage_root) else {
-        return Ok(Vec::new());
-    };
-    let Ok((ffmpeg_bin, ffprobe_bin)) = get_ffmpeg_and_ffprobe(&app, &state) else {
-        return Ok(Vec::new());
-    };
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultBgmCatalogItem {
+    pub id: String,
+    pub name: String,
+    pub label: String,
+    pub duration_sec: f64,
+    pub size_label: String,
+    pub downloaded: bool,
+    pub local_path: Option<String>,
+}
 
-    let Ok(rd) = fs::read_dir(&bgm_dir) else {
-        return Ok(Vec::new());
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DefaultBgmProgressEvent {
+    pct: u32,
+    message: String,
+    current_id: Option<String>,
+    done: bool,
+}
+
+struct DefaultBgmSpec {
+    id: &'static str,
+    label: &'static str,
+    file_name: &'static str,
+    duration_sec: f64,
+    size_label: &'static str,
+}
+
+const DEFAULT_BGM_CATALOG: &[DefaultBgmSpec] = &[
+    DefaultBgmSpec {
+        id: "medieval",
+        label: "Medieval",
+        file_name: "Medieval.m4a",
+        duration_sec: 215.1,
+        size_label: "~3.3 MB",
+    },
+    DefaultBgmSpec {
+        id: "acoustic-story",
+        label: "Acoustic Story",
+        file_name: "Acoustic Story.m4a",
+        duration_sec: 192.5,
+        size_label: "~3.0 MB",
+    },
+    DefaultBgmSpec {
+        id: "arabian-oud",
+        label: "Arabian Oud",
+        file_name: "Arabian Oud.m4a",
+        duration_sec: 164.0,
+        size_label: "~2.5 MB",
+    },
+    DefaultBgmSpec {
+        id: "chill-ambient",
+        label: "Chill Ambient",
+        file_name: "Chill Ambient.m4a",
+        duration_sec: 164.6,
+        size_label: "~2.5 MB",
+    },
+    DefaultBgmSpec {
+        id: "european-folk",
+        label: "European Folk",
+        file_name: "European Folk.m4a",
+        duration_sec: 204.1,
+        size_label: "~3.2 MB",
+    },
+    DefaultBgmSpec {
+        id: "oriental-guzheng",
+        label: "Oriental Guzheng",
+        file_name: "Oriental Guzheng.m4a",
+        duration_sec: 268.1,
+        size_label: "~4.1 MB",
+    },
+];
+
+fn build_default_bgm_catalog_list(storage_root: &Path) -> Vec<DefaultBgmCatalogItem> {
+    let target_dir = storage_root.join("default-bgm");
+    DEFAULT_BGM_CATALOG
+        .iter()
+        .map(|spec| {
+            let p = target_dir.join(spec.file_name);
+            let exists = p.is_file() && fs::metadata(&p).map(|m| m.len() > 10_000).unwrap_or(false);
+            DefaultBgmCatalogItem {
+                id: spec.id.to_string(),
+                name: spec.file_name.to_string(),
+                label: spec.label.to_string(),
+                duration_sec: spec.duration_sec,
+                size_label: spec.size_label.to_string(),
+                downloaded: exists,
+                local_path: if exists {
+                    Some(p.to_string_lossy().to_string())
+                } else {
+                    None
+                },
+            }
+        })
+        .collect()
+}
+
+async fn load_bgm_dir_assets(
+    bgm_dir: &Path,
+    storage_root: &Path,
+    ffmpeg_bin: &Path,
+    ffprobe_bin: &Path,
+) -> Vec<MasterAudioAsset> {
+    let Ok(rd) = fs::read_dir(bgm_dir) else {
+        return Vec::new();
     };
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
     for entry in rd.flatten() {
@@ -1076,7 +1160,7 @@ pub async fn list_default_bgm_assets(
         files.push((name, p, size));
     }
     if files.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
     files.sort_by(|a, b| {
@@ -1118,8 +1202,8 @@ pub async fn list_default_bgm_assets(
 
     if !to_probe.is_empty() {
         let tasks = to_probe.into_iter().map(|(name, p, size)| {
-            let ff = ffmpeg_bin.clone();
-            let fp = ffprobe_bin.clone();
+            let ff = ffmpeg_bin.to_path_buf();
+            let fp = ffprobe_bin.to_path_buf();
             async move {
                 tokio::task::spawn_blocking(move || {
                     let info = probe_media(&fp, &p).ok()?;
@@ -1167,11 +1251,150 @@ pub async fn list_default_bgm_assets(
         }
     }
 
-    let out = files
+    files
         .into_iter()
         .filter_map(|(name, _, _)| ready_by_name.remove(&name))
+        .collect()
+}
+
+#[tauri::command]
+pub async fn list_default_bgm_assets(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<MasterAudioAsset>, String> {
+    let storage_root = get_storage_root(&app, &state)?;
+    let Some(bgm_dir) = resolve_default_bgm_dir(&app, &storage_root) else {
+        return Ok(Vec::new());
+    };
+    let Ok((ffmpeg_bin, ffprobe_bin)) = get_ffmpeg_and_ffprobe(&app, &state) else {
+        return Ok(Vec::new());
+    };
+    Ok(load_bgm_dir_assets(&bgm_dir, &storage_root, &ffmpeg_bin, &ffprobe_bin).await)
+}
+
+#[tauri::command]
+pub async fn list_default_bgm_catalog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DefaultBgmCatalogItem>, String> {
+    let storage_root = get_storage_root(&app, &state)?;
+    Ok(build_default_bgm_catalog_list(&storage_root))
+}
+
+#[tauri::command]
+pub async fn download_default_bgm_tracks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<Vec<MasterAudioAsset>, String> {
+    let storage_root = get_storage_root(&app, &state)?;
+    let target_dir = storage_root.join("default-bgm");
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Gagal membuat folder default-bgm: {e}"))?;
+    let (ffmpeg_bin, ffprobe_bin) = get_ffmpeg_and_ffprobe(&app, &state)?;
+
+    let wanted_ids: Option<HashSet<String>> = ids.and_then(|v| {
+        let s: HashSet<String> = v.into_iter().map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
+
+    let targets: Vec<&DefaultBgmSpec> = DEFAULT_BGM_CATALOG
+        .iter()
+        .filter(|spec| match &wanted_ids {
+            Some(set) => set.contains(spec.id),
+            None => !target_dir.join(spec.file_name).is_file(),
+        })
         .collect();
-    Ok(out)
+
+    if targets.is_empty() {
+        return Ok(load_bgm_dir_assets(&target_dir, &storage_root, &ffmpeg_bin, &ffprobe_bin).await);
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .tcp_nodelay(true)
+        .user_agent("AIShort-BgmFetcher/1.4")
+        .build()
+        .map_err(|e| format!("Gagal membuat HTTP client BGM: {e}"))?;
+
+    let total = targets.len();
+    for (idx, spec) in targets.iter().enumerate() {
+        let dest = target_dir.join(spec.file_name);
+        if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 10_000).unwrap_or(false) {
+            continue;
+        }
+        let pct = ((idx * 100) / total.max(1)) as u32;
+        let _ = app.emit(
+            "default-bgm-progress",
+            DefaultBgmProgressEvent {
+                pct,
+                message: format!("Mengunduh {} ({}/{})...", spec.label, idx + 1, total),
+                current_id: Some(spec.id.to_string()),
+                done: false,
+            },
+        );
+
+        let encoded_name = spec.file_name.replace(' ', "%20");
+        let urls = [
+            format!("https://raw.githubusercontent.com/fauzannet/AIShort/main/assets/default-bgm/{encoded_name}"),
+            format!("https://cdn.jsdelivr.net/gh/fauzannet/AIShort@main/assets/default-bgm/{encoded_name}"),
+        ];
+
+        let mut downloaded_bytes: Option<Vec<u8>> = None;
+        for u in &urls {
+            if let Ok(resp) = client.get(u).send().await {
+                if resp.status().is_success() {
+                    if let Ok(b) = resp.bytes().await {
+                        if b.len() > 10_000 {
+                            downloaded_bytes = Some(b.to_vec());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(bytes) = downloaded_bytes else {
+            return Err(format!("Gagal mengunduh musik \"{}\" dari server GitHub.", spec.label));
+        };
+
+        let tmp = target_dir.join(format!("{}.part", spec.file_name));
+        fs::write(&tmp, &bytes).map_err(|e| format!("Gagal menyimpan {}: {e}", spec.file_name))?;
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&tmp, &dest).map_err(|e| format!("Gagal memindahkan {}: {e}", spec.file_name))?;
+    }
+
+    let _ = app.emit(
+        "default-bgm-progress",
+        DefaultBgmProgressEvent {
+            pct: 100,
+            message: "Musik backsound selesai diunduh!".to_string(),
+            current_id: None,
+            done: true,
+        },
+    );
+
+    Ok(load_bgm_dir_assets(&target_dir, &storage_root, &ffmpeg_bin, &ffprobe_bin).await)
+}
+
+#[tauri::command]
+pub async fn delete_default_bgm_track(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<DefaultBgmCatalogItem>, String> {
+    let storage_root = get_storage_root(&app, &state)?;
+    let target_dir = storage_root.join("default-bgm");
+    if let Some(spec) = DEFAULT_BGM_CATALOG.iter().find(|s| s.id.eq_ignore_ascii_case(id.trim())) {
+        let p = target_dir.join(spec.file_name);
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    Ok(build_default_bgm_catalog_list(&storage_root))
 }
 
 fn analyze_audio_vibe(
@@ -1364,11 +1587,21 @@ fn analyze_audio_vibe(
     let min_slot_dur = 0.85_f64;
     let max_slots_by_dur = (dur / min_slot_dur).floor() as usize;
     let min_needed = source_video_count.max(3).min(max_slots_by_dur.max(1));
-    let nominal = ((dur / base_cut_dur).round() as usize).max(min_needed);
+    let target_cuts_per_video = if dur >= 35.0 {
+        2.5
+    } else if dur >= 18.0 {
+        2.0
+    } else {
+        1.4
+    };
+    let variety_target = ((source_video_count as f64) * target_cuts_per_video).round() as usize;
+    let nominal = ((dur / base_cut_dur).round() as usize)
+        .max(variety_target)
+        .max(min_needed);
     let max_slots = max_candidates
         .max(min_needed)
         .min(max_slots_by_dur.max(min_needed))
-        .min(36);
+        .min(48);
     let recommended_clips = nominal.clamp(min_needed, max_slots.max(min_needed));
 
     let min_slot_step = (dur / recommended_clips.max(1) as f64 * 0.55).clamp(0.70, 1.0);
@@ -1519,14 +1752,15 @@ fn detect_video_scenes(
     };
 
     let shot_end_from_cuts = |s_t: f64| -> f64 {
+        let hard_end = (video.duration - 0.05).max(s_t + 0.40).min(video.duration);
         let next_cut = raw_scene_cuts
             .iter()
             .copied()
             .find(|&ct| ct > s_t + 0.65)
-            .unwrap_or(video.duration);
-        (next_cut - 0.14)
-            .min(video.duration - 0.12)
-            .max(s_t + 0.85)
+            .unwrap_or(hard_end);
+        (next_cut - 0.12)
+            .min(hard_end)
+            .max((s_t + 0.75).min(hard_end))
     };
 
     let mut clean_times: Vec<f64> = Vec::new();
@@ -1649,9 +1883,17 @@ fn detect_video_scenes(
         if cancel.is_cancelled() {
             return Err("Proses Auto-Generate dibatalkan.".to_string());
         }
+        let real_avail = (video.duration - start_t - 0.04).max(0.0);
+        if real_avail < 0.75 && video.duration >= 1.2 {
+            continue;
+        }
         let shot_end = shot_end_from_cuts(start_t);
-        let available = (shot_end - start_t).max(0.85);
-        let max_duration = available.clamp(0.85, 12.0);
+        let raw_span = (shot_end - start_t).min(real_avail);
+        let max_duration = if real_avail < 0.85 {
+            real_avail.clamp(0.40, 0.85)
+        } else {
+            raw_span.clamp(0.85, 12.0).min(real_avail)
+        };
         let end_t = (start_t + max_duration).min(video.duration);
 
         let (aud_j, _) = if timelines.audio.has_audio {
@@ -1723,9 +1965,10 @@ fn detect_video_scenes(
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(sec, _)| sec as f64)
             .unwrap_or(video.duration * 0.35);
-        let start_t = best_sec.clamp(0.1, (video.duration - 0.6).max(0.1));
+        let start_t = best_sec.clamp(0.05, (video.duration - 0.75).max(0.0));
+        let real_avail = (video.duration - start_t - 0.04).max(0.35);
         let shot_end = shot_end_from_cuts(start_t);
-        let max_duration = (shot_end - start_t).clamp(0.85, 12.0);
+        let max_duration = (shot_end - start_t).min(real_avail).clamp(0.35, 12.0);
         let frame_path = scene_dir.join("seg_00.jpg");
         if generate_vision_frame(ffmpeg_bin, &video_path, start_t, &frame_path).is_ok()
             && frame_path.exists()
@@ -1753,6 +1996,14 @@ fn detect_video_scenes(
     Ok(scenes)
 }
 
+fn clip_source_limit(clip: &TimelineClip) -> f64 {
+    if clip.source_duration > 0.1 {
+        (clip.source_duration - clip.source_start - 0.04).max(0.45)
+    } else {
+        clip.max_duration.max(0.45)
+    }
+}
+
 fn lock_clip_timeline_positions(clips: &mut [TimelineClip], audio_duration: f64) {
     if clips.is_empty() {
         return;
@@ -1777,6 +2028,62 @@ fn lock_clip_timeline_positions(clips: &mut [TimelineClip], audio_duration: f64)
     }
 }
 
+fn make_timeline_clip_from_scene(
+    a: &AnalyzedScene,
+    role: String,
+    label: String,
+    source_start: f64,
+    target_duration: f64,
+) -> TimelineClip {
+    let clamped_start = if a.scene.source_duration > 0.8 {
+        source_start.clamp(0.0, (a.scene.source_duration - 0.5).max(0.0))
+    } else {
+        source_start.max(0.0)
+    };
+    let hard_avail = if a.scene.source_duration > 0.1 {
+        (a.scene.source_duration - clamped_start - 0.04).max(0.45)
+    } else {
+        a.scene.max_duration.max(0.45)
+    };
+    let max_dur = a.scene.max_duration.min(hard_avail).max(0.45);
+    let min_clip = 0.8_f64.min(max_dur);
+    let auto_pan_x =
+        ((((a.focus_x_pct - 50.0) / 50.0).clamp(-0.75, 0.75)) * 100.0).round() / 100.0;
+    TimelineClip {
+        id: Uuid::new_v4().to_string(),
+        video_id: a.scene.video_id.clone(),
+        video_name: a.scene.video_name.clone(),
+        source_path: a.scene.source_path.clone(),
+        thumbnail_path: a.scene.frame_path.to_string_lossy().to_string(),
+        role,
+        label,
+        action_description: a.action_description.clone(),
+        visual_score: a.visual_score,
+        hook_potential: a.hook_potential,
+        energy_score: a.energy_score,
+        clip_score: a.clip_score,
+        signal_tags: a.signal_tags.clone(),
+        vibe_tag: a.vibe_tag.clone(),
+        source_start: (clamped_start * 1000.0).round() / 1000.0,
+        source_duration: a.scene.source_duration,
+        duration: target_duration.clamp(min_clip, max_dur),
+        max_duration: max_dur,
+        timeline_start: 0.0,
+        timeline_end: 0.0,
+        speed: Some(1.0),
+        volume: Some(1.0),
+        muted: Some(true),
+        flip_h: Some(false),
+        rotation: Some(0),
+        zoom: Some(1.0),
+        pan_x: Some(auto_pan_x),
+        pan_y: Some(0.0),
+        color_preset: Some("none".to_string()),
+        transition_in: None,
+        transition_duration: None,
+    }
+}
+
 fn sync_clips_to_audio_duration(
     picks: &[crate::ollama_manager::StorylineClipPick],
     analyzed_map: &HashMap<String, &AnalyzedScene>,
@@ -1787,128 +2094,231 @@ fn sync_clips_to_audio_duration(
     let mut selected: Vec<TimelineClip> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
 
+    let ideal_avg = (audio_duration / vibe_profile.recommended_clips.max(1) as f64).max(1.2);
+    let soft_pick_cap = (ideal_avg * 1.85).clamp(3.8, 7.5);
     for pick in picks {
         if let Some(a) = analyzed_map.get(&pick.segment_id) {
             used_ids.insert(pick.segment_id.clone());
-            let max_dur = a.scene.max_duration.max(0.8);
-            let auto_pan_x = ((((a.focus_x_pct - 50.0) / 50.0).clamp(-0.75, 0.75)) * 100.0).round() / 100.0;
-            selected.push(TimelineClip {
-                id: Uuid::new_v4().to_string(),
-                video_id: a.scene.video_id.clone(),
-                video_name: a.scene.video_name.clone(),
-                source_path: a.scene.source_path.clone(),
-                thumbnail_path: a.scene.frame_path.to_string_lossy().to_string(),
-                role: pick.role.clone(),
-                label: pick.label.clone(),
-                action_description: a.action_description.clone(),
-                visual_score: a.visual_score,
-                hook_potential: a.hook_potential,
-                energy_score: a.energy_score,
-                clip_score: a.clip_score,
-                signal_tags: a.signal_tags.clone(),
-                vibe_tag: a.vibe_tag.clone(),
-                source_start: a.scene.source_start,
-                duration: pick.target_duration.clamp(0.8, max_dur),
-                max_duration: max_dur,
-                timeline_start: 0.0,
-                timeline_end: 0.0,
-                speed: Some(1.0),
-                volume: Some(1.0),
-                muted: Some(true),
-                flip_h: Some(false),
-                rotation: Some(0),
-                zoom: Some(1.0),
-                pan_x: Some(auto_pan_x),
-                pan_y: Some(0.0),
-                color_preset: Some("none".to_string()),
-            });
+            selected.push(make_timeline_clip_from_scene(
+                a,
+                pick.role.clone(),
+                pick.label.clone(),
+                a.scene.source_start,
+                pick.target_duration.min(soft_pick_cap),
+            ));
         }
     }
 
-    let mut capacity: f64 = selected.iter().map(|c| c.max_duration).sum();
-    if capacity + 0.05 < audio_duration {
-        let mut extras: Vec<&AnalyzedScene> = all_analyzed
+    let mut all_video_ids: Vec<String> = Vec::new();
+    for a in all_analyzed {
+        if !all_video_ids.contains(&a.scene.video_id) {
+            all_video_ids.push(a.scene.video_id.clone());
+        }
+    }
+
+    for vid in &all_video_ids {
+        if selected.iter().any(|c| &c.video_id == vid) {
+            continue;
+        }
+        let Some(best_scene) = all_analyzed
             .iter()
-            .filter(|a| !used_ids.contains(&a.scene.segment_id))
-            .collect();
-        shuffle_slice(&mut extras);
-
-        while capacity < audio_duration && !extras.is_empty() {
-            let slot_idx = selected.len().min(vibe_profile.slots.len().saturating_sub(1));
-            let target_e = vibe_profile
-                .slots
-                .get(slot_idx)
-                .map(|s| s.target_energy_score)
-                .unwrap_or(6.0);
-            let prev_vid = selected.last().map(|c| c.video_id.as_str());
-            let mut vid_counts: HashMap<&str, usize> = HashMap::new();
-            for c in &selected {
-                *vid_counts.entry(c.video_id.as_str()).or_insert(0) += 1;
-            }
-
-            let mut best_idx = 0usize;
-            let mut best_score = f64::NEG_INFINITY;
-            for (ei, cand) in extras.iter().enumerate() {
-                let vibe_fit = 10.0 - (cand.energy_score - target_e).abs() * 1.1;
-                let vc = vid_counts.get(cand.scene.video_id.as_str()).copied().unwrap_or(0);
-                let usage_bias = if vc == 0 { 24.0 } else { -(vc as f64) * 7.5 };
-                let same_penalty = if prev_vid == Some(cand.scene.video_id.as_str()) {
-                    -16.0
-                } else {
-                    2.5
-                };
-                let jitter = (next_random_unit() - 0.5) * 0.6;
-                let s = vibe_fit + cand.clip_score * 0.12 + cand.visual_score * 0.35 + usage_bias + same_penalty + jitter;
-                if s > best_score {
-                    best_score = s;
-                    best_idx = ei;
+            .filter(|a| &a.scene.video_id == vid)
+            .max_by(|a, b| {
+                a.clip_score
+                    .partial_cmp(&b.clip_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        else {
+            continue;
+        };
+        let mut vid_counts: HashMap<String, usize> = HashMap::new();
+        for c in &selected {
+            *vid_counts.entry(c.video_id.clone()).or_insert(0) += 1;
+        }
+        let mut replace_idx: Option<usize> = None;
+        let mut best_prio = f64::NEG_INFINITY;
+        for (idx, c) in selected.iter().enumerate() {
+            let cnt = vid_counts.get(&c.video_id).copied().unwrap_or(1);
+            if cnt >= 2 {
+                let mid_bonus = if idx > 0 && idx + 1 < selected.len() { 40.0 } else { 0.0 };
+                let prio = (cnt as f64) * 18.0 + mid_bonus - c.clip_score;
+                if prio > best_prio {
+                    best_prio = prio;
+                    replace_idx = Some(idx);
                 }
             }
-
-            let extra = extras.remove(best_idx);
-            let max_dur = extra.scene.max_duration.max(0.8);
-            capacity += max_dur;
-            let slot_dur = vibe_profile
-                .slots
-                .get(slot_idx)
-                .map(|s| s.duration)
-                .unwrap_or(2.8);
-            let insert_pos = if selected.len() >= 2 { selected.len() - 1 } else { selected.len() };
-            let auto_pan_x = ((((extra.focus_x_pct - 50.0) / 50.0).clamp(-0.75, 0.75)) * 100.0).round() / 100.0;
+        }
+        used_ids.insert(best_scene.scene.segment_id.clone());
+        if let Some(ri) = replace_idx {
+            let role = selected[ri].role.clone();
+            let slot_dur = selected[ri].duration;
+            selected[ri] = make_timeline_clip_from_scene(
+                best_scene,
+                role,
+                best_scene.short_tag.clone(),
+                best_scene.scene.source_start,
+                slot_dur,
+            );
+        } else {
+            let insert_pos = if selected.len() >= 2 {
+                selected.len() - 1
+            } else {
+                selected.len()
+            };
             selected.insert(
                 insert_pos,
-                TimelineClip {
-                    id: Uuid::new_v4().to_string(),
-                    video_id: extra.scene.video_id.clone(),
-                    video_name: extra.scene.video_name.clone(),
-                    source_path: extra.scene.source_path.clone(),
-                    thumbnail_path: extra.scene.frame_path.to_string_lossy().to_string(),
-                    role: "BODY".to_string(),
-                    label: extra.short_tag.clone(),
-                    action_description: extra.action_description.clone(),
-                    visual_score: extra.visual_score,
-                    hook_potential: extra.hook_potential,
-                    energy_score: extra.energy_score,
-                    clip_score: extra.clip_score,
-                    signal_tags: extra.signal_tags.clone(),
-                    vibe_tag: extra.vibe_tag.clone(),
-                    source_start: extra.scene.source_start,
-                    duration: slot_dur.clamp(1.0, max_dur),
-                    max_duration: max_dur,
-                    timeline_start: 0.0,
-                    timeline_end: 0.0,
-                    speed: Some(1.0),
-                    volume: Some(1.0),
-                    muted: Some(true),
-                    flip_h: Some(false),
-                    rotation: Some(0),
-                    zoom: Some(1.0),
-                    pan_x: Some(auto_pan_x),
-                    pan_y: Some(0.0),
-                    color_preset: Some("none".to_string()),
-                },
+                make_timeline_clip_from_scene(
+                    best_scene,
+                    "BODY".to_string(),
+                    best_scene.short_tag.clone(),
+                    best_scene.scene.source_start,
+                    2.4,
+                ),
             );
         }
+    }
+
+    let mut extras: Vec<&AnalyzedScene> = all_analyzed
+        .iter()
+        .filter(|a| !used_ids.contains(&a.scene.segment_id))
+        .collect();
+    shuffle_slice(&mut extras);
+
+    let mut capacity: f64 = selected.iter().map(|c| c.max_duration).sum();
+    let target_clip_floor = vibe_profile.recommended_clips.min(all_analyzed.len()).min(48);
+
+    while (capacity + 0.05 < audio_duration || selected.len() < target_clip_floor)
+        && !extras.is_empty()
+        && selected.len() < 48
+    {
+        let slot_idx = selected.len().min(vibe_profile.slots.len().saturating_sub(1));
+        let target_e = vibe_profile
+            .slots
+            .get(slot_idx)
+            .map(|s| s.target_energy_score)
+            .unwrap_or(6.0);
+        let insert_pos = if selected.len() >= 2 {
+            selected.len() - 1
+        } else {
+            selected.len()
+        };
+        let prev_vid = if insert_pos > 0 {
+            selected.get(insert_pos - 1).map(|c| c.video_id.as_str())
+        } else {
+            None
+        };
+        let next_vid = selected.get(insert_pos).map(|c| c.video_id.as_str());
+        let mut vid_counts: HashMap<&str, usize> = HashMap::new();
+        for c in &selected {
+            *vid_counts.entry(c.video_id.as_str()).or_insert(0) += 1;
+        }
+
+        let mut best_idx = 0usize;
+        let mut best_score = f64::NEG_INFINITY;
+        for (ei, cand) in extras.iter().enumerate() {
+            let vibe_fit = 10.0 - (cand.energy_score - target_e).abs() * 1.1;
+            let vc = vid_counts.get(cand.scene.video_id.as_str()).copied().unwrap_or(0);
+            let usage_bias = if vc == 0 { 28.0 } else { -(vc as f64) * 7.5 };
+            let same_adj = prev_vid == Some(cand.scene.video_id.as_str())
+                || next_vid == Some(cand.scene.video_id.as_str());
+            let same_penalty = if same_adj { -18.0 } else { 3.0 };
+            let jitter = (next_random_unit() - 0.5) * 0.6;
+            let s = vibe_fit
+                + cand.clip_score * 0.12
+                + cand.visual_score * 0.35
+                + usage_bias
+                + same_penalty
+                + jitter;
+            if s > best_score {
+                best_score = s;
+                best_idx = ei;
+            }
+        }
+
+        let extra = extras.remove(best_idx);
+        let slot_dur = vibe_profile
+            .slots
+            .get(slot_idx)
+            .map(|s| s.duration)
+            .unwrap_or(2.6);
+        let clip = make_timeline_clip_from_scene(
+            extra,
+            "BODY".to_string(),
+            extra.short_tag.clone(),
+            extra.scene.source_start,
+            slot_dur,
+        );
+        capacity += clip.max_duration;
+        selected.insert(insert_pos, clip);
+    }
+
+    let mut cycle_guard = 0usize;
+    while capacity + 0.05 < audio_duration
+        && !all_analyzed.is_empty()
+        && selected.len() < 64
+        && cycle_guard < 48
+    {
+        cycle_guard += 1;
+        let insert_pos = if selected.len() >= 2 {
+            selected.len() - 1
+        } else {
+            selected.len()
+        };
+        let prev_vid = if insert_pos > 0 {
+            selected.get(insert_pos - 1).map(|c| c.video_id.as_str())
+        } else {
+            None
+        };
+        let next_vid = selected.get(insert_pos).map(|c| c.video_id.as_str());
+        let mut vid_counts: HashMap<&str, usize> = HashMap::new();
+        for c in &selected {
+            *vid_counts.entry(c.video_id.as_str()).or_insert(0) += 1;
+        }
+
+        let mut best_cand: Option<&AnalyzedScene> = None;
+        let mut best_score = f64::NEG_INFINITY;
+        for cand in all_analyzed {
+            let vc = vid_counts.get(cand.scene.video_id.as_str()).copied().unwrap_or(0);
+            let same_adj = prev_vid == Some(cand.scene.video_id.as_str())
+                || next_vid == Some(cand.scene.video_id.as_str());
+            let adj_pen = if same_adj && all_video_ids.len() >= 2 {
+                -24.0
+            } else {
+                2.0
+            };
+            let len_bonus = cand.scene.source_duration.min(10.0) * 0.35;
+            let jitter = (next_random_unit() - 0.5) * 0.8;
+            let s = cand.clip_score * 0.14 + len_bonus - (vc as f64) * 9.0 + adj_pen + jitter;
+            if s > best_score {
+                best_score = s;
+                best_cand = Some(cand);
+            }
+        }
+
+        let Some(chosen) = best_cand else {
+            break;
+        };
+        let existing_same = selected
+            .iter()
+            .filter(|c| c.video_id == chosen.scene.video_id)
+            .count();
+        let shift_step = 1.45 * ((existing_same as f64) % 4.0);
+        let alt_start = if chosen.scene.source_duration > chosen.scene.source_start + shift_step + 1.4 {
+            chosen.scene.source_start + shift_step
+        } else if chosen.scene.source_duration > 2.6 && shift_step > 0.2 {
+            (shift_step * 0.7).min((chosen.scene.source_duration - 1.3).max(0.0))
+        } else {
+            chosen.scene.source_start
+        };
+        let clip = make_timeline_clip_from_scene(
+            chosen,
+            "BODY".to_string(),
+            chosen.short_tag.clone(),
+            alt_start,
+            2.4,
+        );
+        capacity += clip.max_duration;
+        selected.insert(insert_pos, clip);
     }
 
     if selected.is_empty() {
@@ -1919,12 +2329,14 @@ fn sync_clips_to_audio_duration(
     if current_sum > 0.0 {
         let ratio = audio_duration / current_sum;
         for clip in &mut selected {
+            let cap = clip.max_duration.min(clip_source_limit(clip));
+            let min_dur = 0.8_f64.min(cap);
             let scaled = clip.duration * ratio;
-            clip.duration = scaled.clamp(0.8, clip.max_duration);
+            clip.duration = scaled.clamp(min_dur, cap);
         }
     }
 
-    for _ in 0..8 {
+    for _ in 0..10 {
         let sum: f64 = selected.iter().map(|c| c.duration).sum();
         let diff = audio_duration - sum;
         if diff.abs() < 0.002 {
@@ -1933,33 +2345,48 @@ fn sync_clips_to_audio_duration(
         if diff > 0.0 {
             let slack: f64 = selected
                 .iter()
-                .map(|c| (c.max_duration - c.duration).max(0.0))
+                .map(|c| {
+                    let cap = c.max_duration.min(clip_source_limit(c));
+                    (cap - c.duration).max(0.0)
+                })
                 .sum();
-            if slack <= 0.001 {
-                if let Some(last) = selected.last_mut() {
-                    last.max_duration += diff;
-                    last.duration += diff;
+            if slack > 0.001 {
+                for clip in &mut selected {
+                    let cap = clip.max_duration.min(clip_source_limit(clip));
+                    let avail = (cap - clip.duration).max(0.0);
+                    clip.duration += diff * (avail / slack);
                 }
-                break;
+                continue;
             }
-            for clip in &mut selected {
-                let avail = (clip.max_duration - clip.duration).max(0.0);
-                clip.duration += diff * (avail / slack);
+            let raw_slack: f64 = selected
+                .iter()
+                .map(|c| (clip_source_limit(c) - c.duration).max(0.0))
+                .sum();
+            if raw_slack > 0.001 {
+                for clip in &mut selected {
+                    let raw_cap = clip_source_limit(clip);
+                    let avail = (raw_cap - clip.duration).max(0.0);
+                    let add = diff * (avail / raw_slack);
+                    clip.duration += add;
+                    clip.max_duration = clip.max_duration.max(clip.duration).min(raw_cap);
+                }
+                continue;
             }
+            break;
         } else {
             let reducible: f64 = selected
                 .iter()
-                .map(|c| (c.duration - 0.8).max(0.0))
+                .map(|c| (c.duration - 0.75).max(0.0))
                 .sum();
             if reducible <= 0.001 {
-                let factor = audio_duration / sum;
+                let factor = audio_duration / sum.max(0.1);
                 for clip in &mut selected {
                     clip.duration *= factor;
                 }
                 break;
             }
             for clip in &mut selected {
-                let avail = (clip.duration - 0.8).max(0.0);
+                let avail = (clip.duration - 0.75).max(0.0);
                 clip.duration += diff * (avail / reducible);
             }
         }
@@ -1968,6 +2395,12 @@ fn sync_clips_to_audio_duration(
     if selected.len() >= 3 {
         if let Some(first) = selected.first_mut() {
             first.role = "HOOK".to_string();
+        }
+        let slen = selected.len();
+        for (idx, clip) in selected.iter_mut().enumerate() {
+            if idx > 0 && idx + 1 < slen {
+                clip.role = "BODY".to_string();
+            }
         }
         if let Some(last) = selected.last_mut() {
             last.role = "OUTRO".to_string();
@@ -1996,9 +2429,11 @@ fn apply_beat_sync(
         0.75
     };
     for i in 0..count - 1 {
+        let cap_i = clips[i].max_duration.min(clip_source_limit(&clips[i]));
+        let cap_next = clips[i + 1].max_duration.min(clip_source_limit(&clips[i + 1]));
         let nominal_end = cursor + clips[i].duration;
-        let min_delta = (min_dur - clips[i].duration).max(clips[i + 1].duration - clips[i + 1].max_duration);
-        let max_delta = (clips[i].max_duration - clips[i].duration).min(clips[i + 1].duration - min_dur);
+        let min_delta = (min_dur - clips[i].duration).max(clips[i + 1].duration - cap_next);
+        let max_delta = (cap_i - clips[i].duration).min(clips[i + 1].duration - min_dur);
         let min_end = (cursor + clips[i].duration + min_delta).max(cursor + min_dur);
         let max_end = (cursor + clips[i].duration + max_delta).min(audio_duration - (count - 1 - i) as f64 * min_dur);
 
@@ -2016,14 +2451,55 @@ fn apply_beat_sync(
             }
             best_beat.unwrap_or(nominal_end).clamp(min_end, max_end)
         } else {
-            nominal_end.clamp(cursor + 0.5, (cursor + clips[i].max_duration).min(audio_duration - (count - 1 - i) as f64 * 0.5))
+            let safe_lo = (cursor + clips[i].duration + clips[i + 1].duration - cap_next)
+                .max(cursor + 0.5);
+            let safe_hi = (cursor + cap_i).min(audio_duration - (count - 1 - i) as f64 * 0.5);
+            if safe_lo <= safe_hi {
+                nominal_end.clamp(safe_lo, safe_hi)
+            } else {
+                nominal_end.clamp(cursor + 0.5, safe_hi.max(cursor + 0.5))
+            }
         };
 
-        let new_dur = (snapped_end - cursor).max(0.5);
+        let new_dur = (snapped_end - cursor).max(0.5).min(cap_i);
         let delta = new_dur - clips[i].duration;
         clips[i].duration = new_dur;
-        clips[i + 1].duration = (clips[i + 1].duration - delta).max(0.5);
+        clips[i + 1].duration = (clips[i + 1].duration - delta).max(0.5).min(cap_next);
         cursor += new_dur;
+    }
+
+    for _ in 0..6 {
+        let sum: f64 = clips.iter().map(|c| c.duration).sum();
+        let diff = audio_duration - sum;
+        if diff.abs() <= 0.002 {
+            break;
+        }
+        if diff > 0.0 {
+            let slack: f64 = clips
+                .iter()
+                .map(|c| {
+                    let cap = c.max_duration.min(clip_source_limit(c));
+                    (cap - c.duration).max(0.0)
+                })
+                .sum();
+            if slack <= 0.001 {
+                break;
+            }
+            for c in clips.iter_mut() {
+                let cap = c.max_duration.min(clip_source_limit(c));
+                let avail = (cap - c.duration).max(0.0);
+                c.duration += diff * (avail / slack);
+            }
+        } else {
+            let reducible: f64 = clips.iter().map(|c| (c.duration - 0.5).max(0.0)).sum();
+            if reducible <= 0.001 {
+                break;
+            }
+            for c in clips.iter_mut() {
+                let avail = (c.duration - 0.5).max(0.0);
+                c.duration += diff * (avail / reducible);
+            }
+        }
     }
 
     lock_clip_timeline_positions(clips, audio_duration);
@@ -2062,20 +2538,46 @@ pub fn rebalance_timeline_clips(
     }
 
     if audio_duration > 0.0 {
-        let sum: f64 = clips.iter().map(|c| c.duration.max(0.5)).sum();
-        let diff = audio_duration - sum;
-        if diff.abs() > 0.002 {
-            if let Some(last) = clips.last_mut() {
-                let candidate = last.duration + diff;
-                if candidate >= 0.6 && candidate <= last.max_duration + 0.5 {
-                    last.duration = candidate;
-                    last.max_duration = last.max_duration.max(candidate);
-                } else {
-                    let ratio = audio_duration / sum.max(0.1);
+        for _ in 0..6 {
+            let sum: f64 = clips.iter().map(|c| c.duration.max(0.5)).sum();
+            let diff = audio_duration - sum;
+            if diff.abs() <= 0.002 {
+                break;
+            }
+            if diff > 0.0 {
+                let slack: f64 = clips
+                    .iter()
+                    .map(|c| {
+                        let cap = c.max_duration.min(clip_source_limit(c));
+                        (cap - c.duration).max(0.0)
+                    })
+                    .sum();
+                if slack > 0.002 {
+                    for clip in &mut clips {
+                        let cap = clip.max_duration.min(clip_source_limit(clip));
+                        let avail = (cap - clip.duration).max(0.0);
+                        clip.duration += diff * (avail / slack);
+                    }
+                } else if sum > 0.0 {
+                    let ratio = audio_duration / sum;
                     for clip in &mut clips {
                         clip.duration = (clip.duration * ratio).max(0.5);
-                        clip.max_duration = clip.max_duration.max(clip.duration);
                     }
+                    break;
+                }
+            } else {
+                let reducible: f64 = clips.iter().map(|c| (c.duration - 0.5).max(0.0)).sum();
+                if reducible > 0.002 {
+                    for clip in &mut clips {
+                        let avail = (clip.duration - 0.5).max(0.0);
+                        clip.duration += diff * (avail / reducible);
+                    }
+                } else if sum > 0.0 {
+                    let ratio = audio_duration / sum;
+                    for clip in &mut clips {
+                        clip.duration = (clip.duration * ratio).max(0.4);
+                    }
+                    break;
                 }
             }
         }
@@ -2104,7 +2606,7 @@ fn vision_cache_hash(
         })
         .unwrap_or((0, 0));
     let key_str = format!(
-        "{source_path}|{file_len}|{mod_ms}|{:.1}|{provider_scope}|{vision_model}|{director_rules}|v3",
+        "{source_path}|{file_len}|{mod_ms}|{:.1}|{provider_scope}|{vision_model}|{director_rules}|v4",
         source_start
     );
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -2168,8 +2670,10 @@ pub async fn auto_generate_cut(
     );
 
     let max_scenes_per_video = if request.videos.len() <= 2 {
-        7
+        8
     } else if request.videos.len() <= 4 {
+        5
+    } else if request.videos.len() <= 8 {
         4
     } else {
         3
@@ -2489,6 +2993,28 @@ pub async fn auto_generate_cut(
     if success_count == 0 {
         if let Some(err) = last_error {
             return Err(err);
+        }
+    }
+    if !fallback_scenes.is_empty() {
+        let mut usable_vids: HashSet<String> =
+            analyzed.iter().map(|a| a.scene.video_id.clone()).collect();
+        let mut missing_fb: Vec<AnalyzedScene> = Vec::new();
+        for fb in &fallback_scenes {
+            if !usable_vids.contains(&fb.scene.video_id) {
+                missing_fb.push(fb.clone());
+            }
+        }
+        if !missing_fb.is_empty() {
+            missing_fb.sort_by(|a, b| {
+                let sa = a.visual_score + a.scene.clarity_v * 3.0;
+                let sb = b.visual_score + b.scene.clarity_v * 3.0;
+                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for item in missing_fb {
+                if usable_vids.insert(item.scene.video_id.clone()) {
+                    analyzed.push(item);
+                }
+            }
         }
     }
     if analyzed.is_empty() && !fallback_scenes.is_empty() {
@@ -2854,13 +3380,94 @@ fn resolve_export_dimensions(aspect_ratio: Option<&str>) -> (u32, u32) {
 }
 
 fn resolve_xfade_name(transition_mode: Option<&str>) -> Option<&'static str> {
-    match transition_mode.unwrap_or("cut").trim() {
+    match transition_mode.unwrap_or("cut").trim().to_lowercase().as_str() {
         "fade" => Some("fade"),
+        "fadefast" => Some("fadefast"),
+        "fadeslow" => Some("fadeslow"),
+        "fadeblack" => Some("fadeblack"),
+        "fadewhite" => Some("fadewhite"),
+        "fadegrays" => Some("fadegrays"),
         "dissolve" => Some("dissolve"),
-        "slide" => Some("slideleft"),
-        "zoom" => Some("fadeblack"),
+        "slide" | "slideleft" => Some("slideleft"),
+        "slideright" => Some("slideright"),
+        "slideup" => Some("slideup"),
+        "slidedown" => Some("slidedown"),
+        "smoothleft" => Some("smoothleft"),
+        "smoothright" => Some("smoothright"),
+        "smoothup" => Some("smoothup"),
+        "smoothdown" => Some("smoothdown"),
+        "coverleft" => Some("coverleft"),
+        "coverright" => Some("coverright"),
+        "coverup" => Some("coverup"),
+        "coverdown" => Some("coverdown"),
+        "revealleft" => Some("revealleft"),
+        "revealright" => Some("revealright"),
+        "revealup" => Some("revealup"),
+        "revealdown" => Some("revealdown"),
+        "wipeleft" => Some("wipeleft"),
+        "wiperight" => Some("wiperight"),
+        "wipeup" => Some("wipeup"),
+        "wipedown" => Some("wipedown"),
+        "wipetl" => Some("wipetl"),
+        "wipetr" => Some("wipetr"),
+        "wipebl" => Some("wipebl"),
+        "wipebr" => Some("wipebr"),
+        "diagtl" => Some("diagtl"),
+        "diagtr" => Some("diagtr"),
+        "diagbl" => Some("diagbl"),
+        "diagbr" => Some("diagbr"),
+        "hlslice" => Some("hlslice"),
+        "hrslice" => Some("hrslice"),
+        "vuslice" => Some("vuslice"),
+        "vdslice" => Some("vdslice"),
+        "zoom" | "zoomin" => Some("zoomin"),
+        "circleopen" => Some("circleopen"),
+        "circleclose" => Some("circleclose"),
+        "circlecrop" => Some("circlecrop"),
+        "rectcrop" => Some("rectcrop"),
+        "distance" => Some("distance"),
+        "radial" => Some("radial"),
+        "horzopen" => Some("horzopen"),
+        "horzclose" => Some("horzclose"),
+        "vertopen" => Some("vertopen"),
+        "vertclose" => Some("vertclose"),
+        "hblur" => Some("hblur"),
+        "pixelize" => Some("pixelize"),
+        "squeezeh" => Some("squeezeh"),
+        "squeezev" => Some("squeezev"),
+        "hlwind" => Some("hlwind"),
+        "hrwind" => Some("hrwind"),
+        "vuwind" => Some("vuwind"),
+        "vdwind" => Some("vdwind"),
         _ => None,
     }
+}
+
+fn resolve_boundary_transitions(
+    clips: &[TimelineClip],
+    global_mode: Option<&str>,
+) -> Vec<Option<(&'static str, f64)>> {
+    let mut out = Vec::with_capacity(clips.len());
+    for (i, clip) in clips.iter().enumerate() {
+        if i == 0 {
+            out.push(None);
+            continue;
+        }
+        let prev = &clips[i - 1];
+        let mode_ref = clip.transition_in.as_deref().or(global_mode);
+        let max_safe = (prev.duration.min(clip.duration) * 0.45).max(0.0);
+        if max_safe < 0.12 {
+            out.push(None);
+            continue;
+        }
+        if let Some(xf) = resolve_xfade_name(mode_ref) {
+            let dur = clip.transition_duration.unwrap_or(0.35).clamp(0.12, max_safe);
+            out.push(Some((xf, dur)));
+        } else {
+            out.push(None);
+        }
+    }
+    out
 }
 
 fn resolve_hwaccel_for_encoder(encoder: &str) -> &'static str {
@@ -2889,12 +3496,8 @@ async fn run_ffmpeg_export_attempt(
     cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
 
     let (out_w, out_h) = resolve_export_dimensions(request.aspect_ratio.as_deref());
-    let xfade_name = resolve_xfade_name(request.transition_mode.as_deref());
-    let use_fade = xfade_name.is_some()
-        && request.clips.len() >= 2
-        && request.clips.iter().all(|c| c.duration >= 0.6);
-
-    let fade_dur = if use_fade { 0.18_f64 } else { 0.0 };
+    let boundary_transitions =
+        resolve_boundary_transitions(&request.clips, request.transition_mode.as_deref());
 
     let hwaccel_backend = resolve_hwaccel_for_encoder(encoder);
     let mut video_has_audio = Vec::with_capacity(request.clips.len());
@@ -2903,11 +3506,12 @@ async fn run_ffmpeg_export_attempt(
             cmd.arg("-hwaccel").arg(hwaccel_backend);
         }
         let speed = clip.speed.unwrap_or(1.0).clamp(0.5, 2.0);
-        let extra = if use_fade && i + 1 < request.clips.len() {
-            fade_dur + 0.2
+        let next_fade = if i + 1 < request.clips.len() {
+            boundary_transitions[i + 1].map(|(_, d)| d).unwrap_or(0.0)
         } else {
-            0.2
+            0.0
         };
+        let extra = next_fade + 0.25;
         let input_dur = (clip.duration + extra) * speed;
         cmd.arg("-ss")
             .arg(format!("{:.4}", clip.source_start))
@@ -3045,14 +3649,20 @@ async fn run_ffmpeg_export_attempt(
             _ => {}
         }
 
-        let clip_trim = if use_fade && i + 1 < request.clips.len() {
-            clip.duration + fade_dur
+        let next_fade = if i + 1 < request.clips.len() {
+            boundary_transitions[i + 1].map(|(_, d)| d).unwrap_or(0.0)
         } else {
-            clip.duration
+            0.0
         };
+        let clip_trim = clip.duration + next_fade;
         let xform_chain = xforms.join(",");
+        let pad_tail = if next_fade > 0.0 {
+            format!(",tpad=stop_mode=clone:stop_duration={:.3}", next_fade + 0.05)
+        } else {
+            String::new()
+        };
         filter_parts.push(format!(
-            "[{i}:v]setpts=(PTS-STARTPTS)/{speed:.4},trim=duration={clip_trim:.4},setpts=PTS-STARTPTS,fps={target_fps},{xform_chain},setsar=1,format=yuv420p[v{i}]"
+            "[{i}:v]setpts=(PTS-STARTPTS)/{speed:.4}{pad_tail},trim=duration={clip_trim:.4},setpts=PTS-STARTPTS,fps={target_fps},{xform_chain},setsar=1,format=yuv420p[v{i}]"
         ));
     }
 
@@ -3072,26 +3682,56 @@ async fn run_ffmpeg_export_attempt(
         "[vbase]"
     };
 
-    if let (true, Some(xf_name)) = (use_fade && request.clips.len() >= 2, xfade_name) {
-        let mut prev_label = "[v0]".to_string();
-        let mut offset = request.clips[0].duration;
+    let has_any_xfade = boundary_transitions.iter().any(|t| t.is_some());
+    if has_any_xfade && request.clips.len() >= 2 {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut run_start = 0usize;
         for i in 1..request.clips.len() {
-            let is_last = i + 1 == request.clips.len();
-            let out_label = if is_last {
-                "[vpre]".to_string()
-            } else {
-                format!("[xf{i}]")
-            };
-            filter_parts.push(format!(
-                "{prev_label}[v{i}]xfade=transition={xf_name}:duration={fade_dur:.3}:offset={offset:.4}{out_label}"
-            ));
-            prev_label = out_label;
-            offset += request.clips[i].duration;
+            if boundary_transitions[i].is_none() {
+                runs.push((run_start, i - 1));
+                run_start = i;
+            }
         }
-        filter_parts.push(format!(
-            "[vpre]trim=duration={:.6},setpts=PTS-STARTPTS,fps={target_fps}{v_base_label}",
-            request.audio_duration
-        ));
+        runs.push((run_start, request.clips.len() - 1));
+
+        let mut run_labels: Vec<String> = Vec::with_capacity(runs.len());
+        for (run_idx, (s_idx, e_idx)) in runs.iter().copied().enumerate() {
+            if s_idx == e_idx {
+                run_labels.push(format!("[v{s_idx}]"));
+                continue;
+            }
+            let mut prev_label = format!("[v{s_idx}]");
+            let mut offset = request.clips[s_idx].duration;
+            for i in (s_idx + 1)..=e_idx {
+                let (xf_name, d) = boundary_transitions[i].unwrap();
+                let out_label = if i == e_idx {
+                    format!("[run{run_idx}]")
+                } else {
+                    format!("[xf{run_idx}_{i}]")
+                };
+                filter_parts.push(format!(
+                    "{prev_label}[v{i}]xfade=transition={xf_name}:duration={d:.3}:offset={offset:.4}{out_label}"
+                ));
+                prev_label = out_label;
+                offset += request.clips[i].duration;
+            }
+            run_labels.push(format!("[run{run_idx}]"));
+        }
+
+        if run_labels.len() == 1 {
+            let lbl = &run_labels[0];
+            filter_parts.push(format!(
+                "{lbl}trim=duration={:.6},setpts=PTS-STARTPTS,fps={target_fps}{v_base_label}",
+                request.audio_duration
+            ));
+        } else {
+            let joined_runs = run_labels.concat();
+            filter_parts.push(format!(
+                "{joined_runs}concat=n={}:v=1:a=0,trim=duration={:.6},setpts=PTS-STARTPTS,fps={target_fps}{v_base_label}",
+                run_labels.len(),
+                request.audio_duration
+            ));
+        }
     } else {
         let mut concat_inputs = String::new();
         for i in 0..request.clips.len() {

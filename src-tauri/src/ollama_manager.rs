@@ -1141,16 +1141,62 @@ pub async fn benchmark_ollama_model(model_name: String) -> Result<ModelBenchmark
     })
 }
 
+fn is_thinking_monologue(text: &str) -> bool {
+    let trimmed = text.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.starts_with("<think")
+        || trimmed.starts_with("think ")
+        || trimmed.starts_with("okay, let")
+        || trimmed.starts_with("okay let")
+        || trimmed.starts_with("let's analyze")
+        || trimmed.starts_with("let's look")
+        || trimmed.starts_with("let's see")
+        || trimmed.starts_with("alright, let")
+        || trimmed.starts_with("first, let")
+}
+
+fn strip_thinking_artifacts(raw: &str) -> String {
+    let mut s = raw.to_string();
+    loop {
+        if let Some(start) = s.find("<think>") {
+            if let Some(rel_end) = s[start + 7..].find("</think>") {
+                let end = start + 7 + rel_end + 8;
+                s.replace_range(start..end, " ");
+                continue;
+            }
+            s.truncate(start);
+            break;
+        }
+        break;
+    }
+    if let Some(end_tag) = s.rfind("</think>") {
+        s = s[end_tag + 8..].to_string();
+    }
+    let cleaned = s.trim().to_string();
+    if is_thinking_monologue(&cleaned) {
+        String::new()
+    } else {
+        cleaned
+    }
+}
+
 fn extract_json_block(raw: &str) -> Option<&str> {
     let after_think = if let Some(end_think) = raw.rfind("</think>") {
         &raw[end_think + 8..]
     } else {
         raw
     };
-    let start = after_think.find('{')?;
-    let end = after_think.rfind('}')?;
+    let clean_slice = if let Some(open_think) = after_think.find("<think>") {
+        &after_think[..open_think]
+    } else {
+        after_think
+    };
+    let start = clean_slice.find('{')?;
+    let end = clean_slice.rfind('}')?;
     if end >= start {
-        Some(&after_think[start..=end])
+        Some(&clean_slice[start..=end])
     } else {
         None
     }
@@ -1190,7 +1236,8 @@ fn is_logo_or_dark_text(text: &str) -> bool {
 }
 
 fn parse_vision_fallback(raw: &str) -> VisionAnalysisResult {
-    let clean = raw.trim();
+    let clean_owned = strip_thinking_artifacts(raw);
+    let clean = clean_owned.trim();
     let low = clean.to_lowercase();
 
     let mut visual_score: f64 = 6.5;
@@ -1245,17 +1292,23 @@ fn parse_vision_fallback(raw: &str) -> VisionAnalysisResult {
     let first_words: Vec<&str> = clean
         .split(|c: char| !c.is_alphanumeric() && c != ' ')
         .flat_map(|s| s.split_whitespace())
-        .filter(|w| w.len() > 2)
+        .filter(|w| {
+            w.len() > 2
+                && !matches!(
+                    w.to_lowercase().as_str(),
+                    "think" | "okay" | "json" | "true" | "false" | "null" | "let"
+                )
+        })
         .take(3)
         .collect();
     let short_tag = if first_words.is_empty() {
-        "Visual Clip".to_string()
+        "Visual Scene".to_string()
     } else {
         first_words.join(" ")
     };
 
-    let desc = if clean.is_empty() {
-        "Visual frame captured".to_string()
+    let desc = if clean.is_empty() || is_thinking_monologue(clean) {
+        "Visual scene detected".to_string()
     } else {
         clean.chars().take(160).collect()
     };
@@ -1598,8 +1651,10 @@ async fn run_ollama_generate_streaming_with_metrics(
     .await?;
     let chosen = if !content.trim().is_empty() {
         content
-    } else {
+    } else if thinking.contains('{') && thinking.contains('}') {
         thinking
+    } else {
+        String::new()
     };
     Ok((chosen, metrics))
 }
@@ -2418,6 +2473,12 @@ pub async fn analyze_frame_vision(
         let low_model = model.to_lowercase();
         let is_moondream = low_model.contains("moondream");
         let is_thinking_vision = low_model.contains("qwen3") || low_model.contains("deepseek-r1");
+        let prompt_for_ollama = if is_thinking_vision {
+            format!("{prompt}\n/no_think")
+        } else {
+            prompt.clone()
+        };
+        let vision_predict = if is_thinking_vision { 360 } else { 220 };
 
         let keep_alive_val = if unload_after {
             serde_json::json!(0)
@@ -2428,14 +2489,14 @@ pub async fn analyze_frame_vision(
         let mut payload = serde_json::json!({
             "model": model,
             "system": system_prompt,
-            "prompt": prompt,
+            "prompt": prompt_for_ollama,
             "images": [encoded_image],
             "stream": true,
             "keep_alive": keep_alive_val,
             "options": {
                 "temperature": 0.15,
                 "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
-                "num_predict": 170
+                "num_predict": vision_predict
             }
         });
 
@@ -2504,7 +2565,7 @@ pub async fn analyze_frame_vision(
             let action_description = v
                 .get("action_description")
                 .and_then(|x| x.as_str())
-                .map(|s| s.trim().to_string())
+                .map(strip_thinking_artifacts)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Scene detected".to_string());
             let role_raw = v
@@ -2519,9 +2580,9 @@ pub async fn analyze_frame_vision(
             let short_tag = v
                 .get("short_tag")
                 .and_then(|x| x.as_str())
-                .map(|s| s.trim().to_string())
+                .map(strip_thinking_artifacts)
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Scene Clip".to_string());
+                .unwrap_or_else(|| "Visual Scene".to_string());
             let flagged_usable = v
                 .get("is_usable")
                 .and_then(|x| x.as_bool())
@@ -2977,8 +3038,30 @@ fn refine_picks_with_vibe(
                     "BODY".to_string()
                 },
                 label: best_cand.short_tag.clone(),
-                target_duration: slot_dur.clamp(0.9, best_cand.max_duration.max(0.9)),
+                target_duration: slot_dur.clamp(0.85, best_cand.max_duration.max(0.85)),
             };
+        } else if (picks.len() + 1) as f64 * 0.85 <= vibe_profile.audio_duration {
+            let insert_pos = if picks.len() >= 2 {
+                picks.len() / 2
+            } else {
+                picks.len()
+            };
+            let slot_dur = vibe_profile
+                .slots
+                .get(insert_pos.min(vibe_profile.slots.len().saturating_sub(1)))
+                .map(|s| s.duration)
+                .unwrap_or(2.2);
+            used.insert(best_cand.segment_id.clone());
+            *video_counts.entry(missing_vk.clone()).or_insert(0) += 1;
+            picks.insert(
+                insert_pos,
+                StorylineClipPick {
+                    segment_id: best_cand.segment_id.clone(),
+                    role: "BODY".to_string(),
+                    label: best_cand.short_tag.clone(),
+                    target_duration: slot_dur.clamp(0.85, best_cand.max_duration.max(0.85)),
+                },
+            );
         }
     }
 
@@ -3071,12 +3154,13 @@ pub async fn generate_storyline_json(
                 .partial_cmp(&a.clip_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        for item in list.iter().take(2) {
+        for item in list.iter().take(3) {
             if picked_seg_ids.insert(item.segment_id.clone()) {
                 ranked_candidates.push(item.clone());
             }
         }
     }
+    let candidate_cap = (by_video.len() * 4).clamp(44, 68);
     let mut rest: Vec<SceneCandidateForDirector> = candidates
         .iter()
         .filter(|c| !picked_seg_ids.contains(&c.segment_id))
@@ -3088,7 +3172,7 @@ pub async fn generate_storyline_json(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     for item in rest {
-        if ranked_candidates.len() >= 40 {
+        if ranked_candidates.len() >= candidate_cap {
             break;
         }
         ranked_candidates.push(item);
@@ -3147,10 +3231,10 @@ pub async fn generate_storyline_json(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let recommended_clips = vibe_profile.recommended_clips.clamp(3, candidates.len().min(36));
+    let recommended_clips = vibe_profile.recommended_clips.clamp(3, candidates.len().min(48));
     let audio_duration = vibe_profile.audio_duration;
 
-    let system_prompt = "You are a senior Head Editor AI for 9:16 vertical shorts. Return ONLY valid JSON with key \"storyline_summary\" (concise Indonesian summary) and array \"clips\" containing objects {\"segment_id\",\"role\":\"HOOK|BODY|OUTRO\",\"label\":\"2-3 words\",\"target_duration\":number}. Rules: include at least ONE clip from EVERY distinct source \"vid\" so no source video is wasted, NEVER place two consecutive clips from the same \"vid\", vary consecutive \"shot\" framing (CLOSEUP/MEDIUM/WIDE/ACTION) for visual rhythm, match each slot \"VO\" narration topic to candidate \"kw\"/\"desc\", prioritize high \"score\" (0-100) and \"signals\", Slot 1 MUST be HOOK, final slot OUTRO, middle slots BODY.";
+    let system_prompt = "You are a senior Head Editor AI for 9:16 vertical shorts. Return ONLY valid JSON with key \"storyline_summary\" (concise Indonesian summary) and array \"clips\" containing objects {\"segment_id\",\"role\":\"HOOK|BODY|OUTRO\",\"label\":\"2-3 words\",\"target_duration\":number}. Rules: supply clips matching ALL requested Slots 1..N so no single clip has to stretch past its \"dur\" or freeze, include at least ONE clip from EVERY distinct source \"vid\" so no source video is wasted, NEVER place two consecutive clips from the same \"vid\", vary consecutive \"shot\" framing (CLOSEUP/MEDIUM/WIDE/ACTION) for visual rhythm, match each slot \"VO\" narration topic to candidate \"kw\"/\"desc\", prioritize high \"score\" (0-100) and \"signals\", Slot 1 MUST be HOOK, final slot OUTRO, middle slots BODY.";
 
     let prompt = format!(
         "Target duration: {audio_duration:.2}s. Overall Audio Vibe: {} (~{:.0} BPM, {}).\n\
@@ -3221,9 +3305,9 @@ pub async fn generate_storyline_json(
         let low_dir = model.to_lowercase();
         let is_thinking_dir = low_dir.contains("deepseek-r1") || low_dir.contains("qwen3");
         let dir_predict = if is_thinking_dir {
-            ((recommended_clips as u64) * 24 + 900).clamp(1350, 1800)
+            ((recommended_clips as u64) * 36 + 1400).clamp(1800, 2800)
         } else {
-            ((recommended_clips as u64) * 28 + 300).clamp(850, 1200)
+            ((recommended_clips as u64) * 32 + 360).clamp(950, 1500)
         };
 
         let payload = serde_json::json!({
@@ -3283,7 +3367,7 @@ pub async fn generate_storyline_json(
     let summary = v
         .get("storyline_summary")
         .and_then(|s| s.as_str())
-        .map(|s| s.trim().to_string())
+        .map(strip_thinking_artifacts)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             format!(
@@ -3332,8 +3416,8 @@ pub async fn generate_storyline_json(
             let label = item
                 .get("label")
                 .and_then(|s| s.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .map(strip_thinking_artifacts)
+                .filter(|s| !s.is_empty() && s.len() <= 48)
                 .unwrap_or_else(|| cand.short_tag.clone());
             let target_duration = item
                 .get("target_duration")
@@ -3345,7 +3429,7 @@ pub async fn generate_storyline_json(
                         .map(|s| s.duration)
                         .unwrap_or(2.8),
                 )
-                .clamp(1.0, cand.max_duration.max(1.0));
+                .clamp(0.85, cand.max_duration.max(0.85));
 
             valid_picks.push(StorylineClipPick {
                 segment_id: cand.segment_id.clone(),

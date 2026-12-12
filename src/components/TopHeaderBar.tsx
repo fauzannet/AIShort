@@ -583,17 +583,23 @@ export const TopHeaderBar: React.FC = () => {
                     <select
                       value={selectedVisionModel}
                       onChange={(e) => setSelectedVisionModel(e.target.value)}
-                      disabled={visionChoices.length === 0 || isGeneratingCut}
+                      disabled={(visionChoices.length === 0 && !selectedVisionModel) || isGeneratingCut}
                       className="w-full rounded-md border border-[#2f2f38] bg-[#131316] px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:border-[#5a9ca8] focus:outline-none cursor-pointer disabled:opacity-50"
                     >
-                      {visionChoices.length === 0 ? (
+                      {visionChoices.length === 0 && !selectedVisionModel ? (
                         <option value="">Belum ada model</option>
                       ) : (
-                        visionChoices.map((m) => (
-                          <option key={m.name} value={m.name}>
-                            {m.name} ({m.sizeLabel})
-                          </option>
-                        ))
+                        <>
+                          {selectedVisionModel &&
+                            !visionChoices.some((m) => m.name === selectedVisionModel) && (
+                              <option value={selectedVisionModel}>{selectedVisionModel}</option>
+                            )}
+                          {visionChoices.map((m) => (
+                            <option key={m.name} value={m.name}>
+                              {m.name} ({m.sizeLabel})
+                            </option>
+                          ))}
+                        </>
                       )}
                     </select>
                   </div>
@@ -606,17 +612,23 @@ export const TopHeaderBar: React.FC = () => {
                     <select
                       value={selectedDirectorModel}
                       onChange={(e) => setSelectedDirectorModel(e.target.value)}
-                      disabled={directorChoices.length === 0 || isGeneratingCut}
+                      disabled={(directorChoices.length === 0 && !selectedDirectorModel) || isGeneratingCut}
                       className="w-full rounded-md border border-[#2f2f38] bg-[#131316] px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:border-[#5a9ca8] focus:outline-none cursor-pointer disabled:opacity-50"
                     >
-                      {directorChoices.length === 0 ? (
+                      {directorChoices.length === 0 && !selectedDirectorModel ? (
                         <option value="">Belum ada model</option>
                       ) : (
-                        directorChoices.map((m) => (
-                          <option key={m.name} value={m.name}>
-                            {m.name} ({m.sizeLabel})
-                          </option>
-                        ))
+                        <>
+                          {selectedDirectorModel &&
+                            !directorChoices.some((m) => m.name === selectedDirectorModel) && (
+                              <option value={selectedDirectorModel}>{selectedDirectorModel}</option>
+                            )}
+                          {directorChoices.map((m) => (
+                            <option key={m.name} value={m.name}>
+                              {m.name} ({m.sizeLabel})
+                            </option>
+                          ))}
+                        </>
                       )}
                     </select>
                   </div>

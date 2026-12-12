@@ -9,6 +9,8 @@ import type {
   AudioTrackKind,
   AutoCutProgressEvent,
   CandidateScene,
+  DefaultBgmCatalogItem,
+  DefaultBgmProgressEvent,
   EnvironmentStatus,
   ExportProgressEvent,
   ExportVideoResult,
@@ -56,9 +58,11 @@ import {
   clearCache,
   clearDownloadCache,
   deleteModel,
+  deleteDefaultBgmTrack,
   deleteWhisperModel,
   detectSpeechSegments,
   downloadAndInstallUpdate,
+  downloadDefaultBgmTracks,
   downloadWhisperModel,
   exportVerticalVideo,
   generateAutoSubtitles,
@@ -70,6 +74,7 @@ import {
   importRawVideos,
   installMissingEngines,
   listDefaultBgmAssets,
+  listDefaultBgmCatalog,
   listInstalledModels,
   listOpenAiModels,
   listWhisperModels,
@@ -83,11 +88,11 @@ import {
   snapTimelineToBeats,
 } from "../lib/tauriApi";
 
-export type LeftTab = "videos" | "audio" | "captions" | "visuals" | "rules";
+export type LeftTab = "videos" | "audio" | "captions" | "visuals" | "transitions" | "rules";
 export type ModelManagerTab = "ollama" | "openai" | "whisper";
 export type ScaleMode = "crop" | "fit";
 export type PreviewMode = "timeline" | "raw";
-export type TransitionMode = "fade" | "cut" | "dissolve" | "slide" | "zoom";
+export type TransitionMode = string;
 export type TimelineTool = "select" | "blade" | "slip";
 export type SafeZoneMode = "none" | "tiktok" | "reels" | "shorts";
 
@@ -165,6 +170,9 @@ interface EditorState {
   rawVideos: RawVideoAsset[];
   masterAudio: MasterAudioAsset | null;
   bgmLibrary: MasterAudioAsset[];
+  defaultBgmCatalog: DefaultBgmCatalogItem[];
+  isDownloadingDefaultBgm: boolean;
+  defaultBgmProgress: DefaultBgmProgressEvent | null;
   directorRules: string;
   suggestedVisualWords: string[];
   storylineSummary: string;
@@ -204,6 +212,8 @@ interface EditorState {
   selectedTextClipIds: string[];
   selectedSubtitleId: string | null;
   selectedSubtitleIds: string[];
+  selectedTransitionClipId: string | null;
+  draggedTransitionId: string | null;
   selectedRawVideoIds: string[];
   lastSelectedRawVideoId: string | null;
   masterTrackVolume: number;
@@ -253,6 +263,7 @@ interface EditorState {
   updateError: string | null;
 
   setSetupWizardOpen: (open: boolean) => void;
+  setDefaultBgmProgress: (evt: DefaultBgmProgressEvent | null) => void;
   setUpdateModalOpen: (open: boolean) => void;
   setUpdateProgress: (evt: AppUpdateProgressEvent | null) => void;
   checkForUpdates: (silent?: boolean) => Promise<void>;
@@ -294,6 +305,16 @@ interface EditorState {
   setSelectedVisualId: (id: string | null) => void;
   setSelectedTextClipId: (id: string | null) => void;
   setSelectedSubtitleId: (id: string | null) => void;
+  selectTransitionBoundary: (clipId: string | null) => void;
+  setDraggedTransitionId: (id: string | null) => void;
+  setClipTransition: (
+    clipId: string,
+    transitionIn: string,
+    duration?: number,
+    recordHistory?: boolean
+  ) => void;
+  applyTransitionToAllClips: (transitionIn: string, duration?: number) => void;
+  previewTransitionBoundary: (clipId: string) => void;
   selectTimelineItem: (
     kind: "video" | "audio" | "visual" | "text" | "subtitle",
     id: string,
@@ -404,6 +425,9 @@ interface EditorState {
   clearMasterAudio: () => void;
   addBgmAudioFiles: (paths: string[]) => Promise<void>;
   loadDefaultBgmLibrary: () => Promise<void>;
+  refreshDefaultBgmCatalog: () => Promise<void>;
+  downloadDefaultBgm: (ids?: string[]) => Promise<void>;
+  deleteDefaultBgmTrackFromDisk: (id: string, localPath: string | null) => Promise<void>;
   removeBgmFromLibrary: (path: string) => void;
   addAudioClipToTrack: (asset: MasterAudioAsset, track: AudioTrackKind) => void;
 
@@ -575,6 +599,8 @@ interface SavedAiProviderSettings {
   openaiApiKey: string;
   openaiVisionModel: string;
   openaiDirectorModel: string;
+  ollamaVisionModel: string;
+  ollamaDirectorModel: string;
   openaiModels: OpenAiModelInfo[];
   pexelsApiKey: string;
   unsplashAccessKey: string;
@@ -591,6 +617,8 @@ const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
   openaiApiKey: "",
   openaiVisionModel: "",
   openaiDirectorModel: "",
+  ollamaVisionModel: "",
+  ollamaDirectorModel: "",
   openaiModels: [],
   pexelsApiKey: "",
   unsplashAccessKey: "",
@@ -651,6 +679,8 @@ function loadSavedAiProviderSettings(): SavedAiProviderSettings {
       openaiApiKey: typeof parsed.openaiApiKey === "string" ? parsed.openaiApiKey : "",
       openaiVisionModel: typeof parsed.openaiVisionModel === "string" ? parsed.openaiVisionModel : "",
       openaiDirectorModel: typeof parsed.openaiDirectorModel === "string" ? parsed.openaiDirectorModel : "",
+      ollamaVisionModel: typeof parsed.ollamaVisionModel === "string" ? parsed.ollamaVisionModel : "",
+      ollamaDirectorModel: typeof parsed.ollamaDirectorModel === "string" ? parsed.ollamaDirectorModel : "",
       openaiModels: Array.isArray(parsed.openaiModels)
         ? parsed.openaiModels.filter((m) => m && typeof m.id === "string")
         : [],
@@ -794,22 +824,55 @@ function recalculateTimeline(
   if (clips.length === 0) {
     return [];
   }
-  const cloned = clips.map((c) => ({ ...c }));
+  const cloned = clips.map((c) => {
+    const hardLimit =
+      c.sourceDuration && c.sourceDuration > 0.1
+        ? Math.max(0.5, c.sourceDuration - c.sourceStart - 0.04)
+        : Math.max(0.5, c.maxDuration);
+    return {
+      ...c,
+      maxDuration: Math.min(c.maxDuration, hardLimit),
+    };
+  });
 
   if (lockToAudio && audioDuration > 0) {
-    const sum = cloned.reduce((acc, c) => acc + c.duration, 0);
-    const diff = audioDuration - sum;
-    if (Math.abs(diff) > 0.002) {
-      const last = cloned[cloned.length - 1];
-      const candidate = last.duration + diff;
-      if (candidate >= 0.6 && candidate <= last.maxDuration + 0.5) {
-        last.duration = candidate;
-        last.maxDuration = Math.max(last.maxDuration, candidate);
-      } else if (sum > 0) {
-        const ratio = audioDuration / sum;
-        for (const item of cloned) {
-          item.duration = Math.max(0.5, item.duration * ratio);
-          item.maxDuration = Math.max(item.maxDuration, item.duration);
+    for (let pass = 0; pass < 6; pass++) {
+      const sum = cloned.reduce((acc, c) => acc + c.duration, 0);
+      const diff = audioDuration - sum;
+      if (Math.abs(diff) <= 0.002) break;
+      if (diff > 0) {
+        const slack = cloned.reduce(
+          (acc, c) => acc + Math.max(0, c.maxDuration - c.duration),
+          0
+        );
+        if (slack > 0.002) {
+          for (const item of cloned) {
+            const avail = Math.max(0, item.maxDuration - item.duration);
+            item.duration += diff * (avail / slack);
+          }
+        } else if (sum > 0) {
+          const factor = audioDuration / sum;
+          for (const item of cloned) {
+            item.duration = Math.max(0.5, item.duration * factor);
+          }
+          break;
+        }
+      } else {
+        const reducible = cloned.reduce(
+          (acc, c) => acc + Math.max(0, c.duration - 0.5),
+          0
+        );
+        if (reducible > 0.002) {
+          for (const item of cloned) {
+            const avail = Math.max(0, item.duration - 0.5);
+            item.duration += diff * (avail / reducible);
+          }
+        } else if (sum > 0) {
+          const factor = audioDuration / sum;
+          for (const item of cloned) {
+            item.duration = Math.max(0.4, item.duration * factor);
+          }
+          break;
         }
       }
     }
@@ -938,14 +1001,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   openaiModels: initialAiSettings.openaiModels,
   openaiVisionModel: initialAiSettings.openaiVisionModel,
   openaiDirectorModel: initialAiSettings.openaiDirectorModel,
-  ollamaVisionModel: "",
-  ollamaDirectorModel: "",
+  ollamaVisionModel: initialAiSettings.ollamaVisionModel,
+  ollamaDirectorModel: initialAiSettings.ollamaDirectorModel,
   isLoadingOpenAiModels: false,
   openaiError: null,
   selectedVisionModel:
-    initialAiSettings.aiProvider === "openai" ? initialAiSettings.openaiVisionModel : "",
+    initialAiSettings.aiProvider === "openai"
+      ? initialAiSettings.openaiVisionModel
+      : initialAiSettings.ollamaVisionModel,
   selectedDirectorModel:
-    initialAiSettings.aiProvider === "openai" ? initialAiSettings.openaiDirectorModel : "",
+    initialAiSettings.aiProvider === "openai"
+      ? initialAiSettings.openaiDirectorModel
+      : initialAiSettings.ollamaDirectorModel,
   pullingModels: {},
   modelError: null,
 
@@ -953,6 +1020,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   rawVideos: [],
   masterAudio: null,
   bgmLibrary: [],
+  defaultBgmCatalog: [],
+  isDownloadingDefaultBgm: false,
+  defaultBgmProgress: null,
   directorRules:
     "Fokus pada adegan memasak yang menggugah selera, jadikan hasil akhir makanan atau momen paling dramatis sebagai Hook 3 detik pertama, lanjutkan dengan proses persiapan hingga penyajian secara dinamis.",
   suggestedVisualWords: [],
@@ -1002,6 +1072,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   selectedTextClipIds: [],
   selectedSubtitleId: null,
   selectedSubtitleIds: [],
+  selectedTransitionClipId: null,
+  draggedTransitionId: null,
   selectedRawVideoIds: [],
   lastSelectedRawVideoId: null,
   masterTrackVolume: 1.0,
@@ -1059,6 +1131,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   updateError: null,
 
   setSetupWizardOpen: (open) => set({ setupWizardOpen: open }),
+  setDefaultBgmProgress: (evt) => set({ defaultBgmProgress: evt }),
   setUpdateModalOpen: (open) =>
     set({
       updateModalOpen: open,
@@ -1159,6 +1232,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         });
         return { selectedVisionModel: model, openaiVisionModel: model };
       }
+      persistAiProviderSettings({
+        aiProvider: state.aiProvider,
+        ollamaVisionModel: model,
+      });
       return { selectedVisionModel: model, ollamaVisionModel: model };
     }),
   setSelectedDirectorModel: (model) =>
@@ -1174,6 +1251,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         });
         return { selectedDirectorModel: model, openaiDirectorModel: model };
       }
+      persistAiProviderSettings({
+        aiProvider: state.aiProvider,
+        ollamaDirectorModel: model,
+      });
       return { selectedDirectorModel: model, ollamaDirectorModel: model };
     }),
   setAiProvider: (provider) => {
@@ -1197,6 +1278,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       openaiApiKey: state.openaiApiKey,
       openaiVisionModel: savedOpenaiVision,
       openaiDirectorModel: savedOpenaiDirector,
+      ollamaVisionModel: savedOllamaVision,
+      ollamaDirectorModel: savedOllamaDirector,
       openaiModels: state.openaiModels,
     });
 
@@ -1374,6 +1457,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedTextClipIds: id ? [] : get().selectedTextClipIds,
       selectedSubtitleId: id ? null : get().selectedSubtitleId,
       selectedSubtitleIds: id ? [] : get().selectedSubtitleIds,
+      selectedTransitionClipId: id ? null : get().selectedTransitionClipId,
       previewMode: "timeline",
     }),
   setSelectedAudioClipId: (id) =>
@@ -1388,6 +1472,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedTextClipIds: id ? [] : get().selectedTextClipIds,
       selectedSubtitleId: id ? null : get().selectedSubtitleId,
       selectedSubtitleIds: id ? [] : get().selectedSubtitleIds,
+      selectedTransitionClipId: id ? null : get().selectedTransitionClipId,
       previewMode: "timeline",
     }),
   setSelectedVisualId: (id) =>
@@ -1402,6 +1487,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedTextClipIds: id ? [] : get().selectedTextClipIds,
       selectedSubtitleId: id ? null : get().selectedSubtitleId,
       selectedSubtitleIds: id ? [] : get().selectedSubtitleIds,
+      selectedTransitionClipId: id ? null : get().selectedTransitionClipId,
       previewMode: "timeline",
     }),
   setSelectedTextClipId: (id) =>
@@ -1416,6 +1502,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedVisualIds: id ? [] : get().selectedVisualIds,
       selectedSubtitleId: id ? null : get().selectedSubtitleId,
       selectedSubtitleIds: id ? [] : get().selectedSubtitleIds,
+      selectedTransitionClipId: id ? null : get().selectedTransitionClipId,
       previewMode: "timeline",
     }),
   setSelectedSubtitleId: (id) =>
@@ -1430,8 +1517,78 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedVisualIds: id ? [] : get().selectedVisualIds,
       selectedTextClipId: id ? null : get().selectedTextClipId,
       selectedTextClipIds: id ? [] : get().selectedTextClipIds,
+      selectedTransitionClipId: id ? null : get().selectedTransitionClipId,
       previewMode: "timeline",
     }),
+  selectTransitionBoundary: (clipId) =>
+    set({
+      selectedTransitionClipId: clipId,
+      selectedClipId: null,
+      selectedClipIds: [],
+      selectedAudioClipId: null,
+      selectedAudioClipIds: [],
+      selectedVisualId: null,
+      selectedVisualIds: [],
+      selectedTextClipId: null,
+      selectedTextClipIds: [],
+      selectedSubtitleId: null,
+      selectedSubtitleIds: [],
+      previewMode: "timeline",
+    }),
+  setDraggedTransitionId: (id) => set({ draggedTransitionId: id }),
+  setClipTransition: (clipId, transitionIn, duration, recordHistory = true) => {
+    const state = get();
+    if (state.lockedTracks.video) return;
+    if (recordHistory) get().pushUndoSnapshot();
+    const cleanType = transitionIn.trim() || "cut";
+    set((curr) => ({
+      timelineClips: curr.timelineClips.map((c) => {
+        if (c.id !== clipId) return c;
+        const nextDur =
+          duration !== undefined
+            ? Math.max(0.15, Math.min(1.5, duration))
+            : c.transitionDuration ?? 0.35;
+        return {
+          ...c,
+          transitionIn: cleanType,
+          transitionDuration: cleanType === "cut" ? 0 : nextDur,
+        };
+      }),
+    }));
+  },
+  applyTransitionToAllClips: (transitionIn, duration) => {
+    const state = get();
+    if (state.lockedTracks.video) return;
+    get().pushUndoSnapshot();
+    const cleanType = transitionIn.trim() || "cut";
+    const nextDur =
+      duration !== undefined ? Math.max(0.15, Math.min(1.5, duration)) : 0.35;
+    set((curr) => ({
+      transitionMode: cleanType,
+      timelineClips: curr.timelineClips.map((c, idx) =>
+        idx === 0
+          ? c
+          : {
+              ...c,
+              transitionIn: cleanType,
+              transitionDuration: cleanType === "cut" ? 0 : nextDur,
+            }
+      ),
+    }));
+  },
+  previewTransitionBoundary: (clipId) => {
+    const state = get();
+    const idx = state.timelineClips.findIndex((c) => c.id === clipId);
+    if (idx <= 0) return;
+    const clip = state.timelineClips[idx];
+    const dur = Math.max(0.25, clip.transitionDuration ?? 0.35);
+    const seekTime = Math.max(0, clip.timelineStart - Math.min(0.65, dur + 0.3));
+    set({
+      previewMode: "timeline",
+      currentTime: seekTime,
+      isPlaying: true,
+    });
+  },
   selectTimelineItem: (kind, id, opts) => {
     const state = get();
     const isShift = Boolean(opts?.shiftKey);
@@ -1535,6 +1692,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedTextClipIds: [],
       selectedSubtitleId: null,
       selectedSubtitleIds: [],
+      selectedTransitionClipId: null,
     }),
   setSfxTrackVolume: (vol) =>
     set({ sfxTrackVolume: Math.max(0, Math.min(2, vol)) }),
@@ -1791,15 +1949,42 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           : [hw?.recommendedDirectorModel ?? "qwen2.5:7b", "qwen2.5:7b", "gemma2:9b", "llama3.2:3b", "qwen2.5vl:3b"];
 
       let nextOllamaVision =
-        state.aiProvider === "ollama" ? state.selectedVisionModel : state.ollamaVisionModel;
-      if (!inv.installed.some((m) => m.name === nextOllamaVision)) {
-        nextOllamaVision = pickBestModel(inv.installed, visionOrder, (m) => m.isVision);
+        (state.aiProvider === "ollama" ? state.selectedVisionModel : state.ollamaVisionModel) ||
+        initialAiSettings.ollamaVisionModel;
+      if (inv.installed.length > 0) {
+        const matchedV = nextOllamaVision
+          ? findMatchingInstalled(nextOllamaVision, inv.installed)
+          : null;
+        if (matchedV) {
+          nextOllamaVision = matchedV;
+        } else {
+          nextOllamaVision = pickBestModel(inv.installed, visionOrder, (m) => m.isVision);
+        }
       }
 
       let nextOllamaDirector =
-        state.aiProvider === "ollama" ? state.selectedDirectorModel : state.ollamaDirectorModel;
-      if (!inv.installed.some((m) => m.name === nextOllamaDirector)) {
-        nextOllamaDirector = pickBestModel(inv.installed, directorOrder, (m) => m.isDirector);
+        (state.aiProvider === "ollama" ? state.selectedDirectorModel : state.ollamaDirectorModel) ||
+        initialAiSettings.ollamaDirectorModel;
+      if (inv.installed.length > 0) {
+        const matchedD = nextOllamaDirector
+          ? findMatchingInstalled(nextOllamaDirector, inv.installed)
+          : null;
+        if (matchedD) {
+          nextOllamaDirector = matchedD;
+        } else {
+          nextOllamaDirector = pickBestModel(inv.installed, directorOrder, (m) => m.isDirector);
+        }
+      }
+
+      if (
+        inv.installed.length > 0 &&
+        ((nextOllamaVision && nextOllamaVision !== state.ollamaVisionModel) ||
+          (nextOllamaDirector && nextOllamaDirector !== state.ollamaDirectorModel))
+      ) {
+        persistAiProviderSettings({
+          ollamaVisionModel: nextOllamaVision,
+          ollamaDirectorModel: nextOllamaDirector,
+        });
       }
 
       set((curr) => ({
@@ -1855,6 +2040,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const bestDirector = pickBestModel(state.installedModels, directorOrder, (m) => m.isDirector);
     const nextV = bestVision || state.selectedVisionModel;
     const nextD = bestDirector || state.selectedDirectorModel;
+    persistAiProviderSettings({
+      ollamaVisionModel: nextV,
+      ollamaDirectorModel: nextD,
+    });
     set({
       ollamaVisionModel: nextV,
       ollamaDirectorModel: nextD,
@@ -2423,11 +2612,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }));
   },
 
+  refreshDefaultBgmCatalog: async () => {
+    try {
+      const items = await listDefaultBgmCatalog();
+      set({ defaultBgmCatalog: items });
+    } catch {
+    }
+  },
+
   loadDefaultBgmLibrary: async () => {
     try {
-      const defaults = await listDefaultBgmAssets();
-      if (!defaults || defaults.length === 0) return;
+      const [defaults, catalog] = await Promise.all([
+        listDefaultBgmAssets(),
+        listDefaultBgmCatalog().catch(() => [] as DefaultBgmCatalogItem[]),
+      ]);
       set((state) => {
+        const nextCatalog = catalog.length > 0 ? catalog : state.defaultBgmCatalog;
+        if (!defaults || defaults.length === 0) {
+          return { defaultBgmCatalog: nextCatalog };
+        }
         const existingPaths = new Set(state.bgmLibrary.map((b) => b.path));
         const existingNames = new Set(
           state.bgmLibrary.map((b) => b.name.toLowerCase())
@@ -2437,11 +2640,75 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             !existingPaths.has(item.path) &&
             !existingNames.has(item.name.toLowerCase())
         );
-        if (toAdd.length === 0) return state;
         return {
-          bgmLibrary: [...state.bgmLibrary, ...toAdd],
+          defaultBgmCatalog: nextCatalog,
+          bgmLibrary: toAdd.length > 0 ? [...state.bgmLibrary, ...toAdd] : state.bgmLibrary,
         };
       });
+    } catch {
+    }
+  },
+
+  downloadDefaultBgm: async (ids) => {
+    if (get().isDownloadingDefaultBgm) return;
+    set({
+      isDownloadingDefaultBgm: true,
+      defaultBgmProgress: {
+        pct: 5,
+        message: "Menghubungkan ke server GitHub...",
+        currentId: ids && ids.length === 1 ? ids[0] : null,
+        done: false,
+      },
+    });
+    try {
+      const assets = await downloadDefaultBgmTracks(ids);
+      const catalog = await listDefaultBgmCatalog().catch(() => [] as DefaultBgmCatalogItem[]);
+      set((state) => {
+        const existingPaths = new Set(state.bgmLibrary.map((b) => b.path));
+        const existingNames = new Set(
+          state.bgmLibrary.map((b) => b.name.toLowerCase())
+        );
+        const toAdd = assets.filter(
+          (item) =>
+            !existingPaths.has(item.path) &&
+            !existingNames.has(item.name.toLowerCase())
+        );
+        return {
+          isDownloadingDefaultBgm: false,
+          defaultBgmProgress: null,
+          defaultBgmCatalog: catalog.length > 0 ? catalog : state.defaultBgmCatalog,
+          bgmLibrary: toAdd.length > 0 ? [...state.bgmLibrary, ...toAdd] : state.bgmLibrary,
+          notifications: appendNotification(
+            state.notifications,
+            "success",
+            ids && ids.length === 1
+              ? "Musik backsound berhasil diunduh ke folder aplikasi."
+              : `${assets.length} musik backsound siap digunakan.`
+          ),
+        };
+      });
+    } catch (err) {
+      set((state) => ({
+        isDownloadingDefaultBgm: false,
+        defaultBgmProgress: null,
+        notifications: appendNotification(
+          state.notifications,
+          "error",
+          `Gagal mengunduh musik default: ${String(err)}`
+        ),
+      }));
+    }
+  },
+
+  deleteDefaultBgmTrackFromDisk: async (id, localPath) => {
+    try {
+      const catalog = await deleteDefaultBgmTrack(id);
+      set((state) => ({
+        defaultBgmCatalog: catalog,
+        bgmLibrary: localPath
+          ? state.bgmLibrary.filter((b) => b.path !== localPath)
+          : state.bgmLibrary,
+      }));
     } catch {
     }
   },
@@ -4040,7 +4307,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       timelineClips: state.timelineClips.map((c) => {
         if (c.id !== clipId) return c;
         const parent = rawVideos.find((v) => v.id === c.videoId);
-        const totalRawDur = parent?.duration ?? c.sourceStart + c.maxDuration;
+        const totalRawDur =
+          parent?.duration ??
+          (c.sourceDuration && c.sourceDuration > 0.1
+            ? c.sourceDuration
+            : c.sourceStart + c.maxDuration);
         const maxStart = Math.max(0, totalRawDur - c.duration);
         const clamped = Math.max(0, Math.min(maxStart, newSourceStart));
         const roundedStart = Math.round(clamped * 1000) / 1000;
@@ -4657,6 +4928,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedTextClipIds: [],
       selectedSubtitleId: null,
       selectedSubtitleIds: [],
+      selectedTransitionClipId: null,
       replaceTargetClipId: null,
       activeRawPreviewId: null,
       previewMode: "timeline",

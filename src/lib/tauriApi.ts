@@ -4,6 +4,7 @@ import type {
   AspectRatioMode,
   AudioTimelineClip,
   AutoCutResponse,
+  DefaultBgmCatalogItem,
   EnvironmentStatus,
   ExportVideoResult,
   GenerateSubtitlesResponse,
@@ -135,6 +136,24 @@ export async function importMasterAudio(path: string): Promise<MasterAudioAsset>
 
 export async function listDefaultBgmAssets(): Promise<MasterAudioAsset[]> {
   return invoke<MasterAudioAsset[]>("list_default_bgm_assets");
+}
+
+export async function listDefaultBgmCatalog(): Promise<DefaultBgmCatalogItem[]> {
+  return invoke<DefaultBgmCatalogItem[]>("list_default_bgm_catalog");
+}
+
+export async function downloadDefaultBgmTracks(
+  ids?: string[]
+): Promise<MasterAudioAsset[]> {
+  return invoke<MasterAudioAsset[]>("download_default_bgm_tracks", {
+    ids: ids && ids.length > 0 ? ids : undefined,
+  });
+}
+
+export async function deleteDefaultBgmTrack(
+  id: string
+): Promise<DefaultBgmCatalogItem[]> {
+  return invoke<DefaultBgmCatalogItem[]>("delete_default_bgm_track", { id });
 }
 
 export async function autoGenerateCut(payload: {
@@ -287,7 +306,7 @@ export async function exportVerticalVideo(payload: {
   scaleMode: "crop" | "fit";
   aspectRatio?: AspectRatioMode;
   targetFps: 30 | 60;
-  transitionMode: "fade" | "cut" | "dissolve" | "slide" | "zoom";
+  transitionMode: string;
   audioClips: Omit<AudioTimelineClip, "waveformPeaks">[];
   masterVolume: number;
   masterMuted: boolean;

@@ -146,12 +146,6 @@ jobs:
           $whisperDst = Join-Path $portableDir "whisper-runtime"
           New-Item -ItemType Directory -Path $whisperDst -Force | Out-Null
           Copy-Item (Join-Path $PWD "src-tauri\whisper-runtime\*") -Destination $whisperDst -Recurse -Force
-          $bgmSrc = Join-Path $PWD "src-tauri\default-bgm"
-          if (Test-Path $bgmSrc) {
-            $bgmDst = Join-Path $portableDir "default-bgm"
-            New-Item -ItemType Directory -Path $bgmDst -Force | Out-Null
-            Copy-Item (Join-Path $bgmSrc "*") -Destination $bgmDst -Recurse -Force
-          }
 
           $zipOut = Join-Path $assetsDir "AIShort_${ver}_Portable.zip"
           Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath $zipOut -Force

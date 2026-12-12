@@ -1,11 +1,13 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  ArrowLeftRight,
   Boxes,
   Captions,
   CheckCircle2,
+  Download,
   Film,
   Image as ImageIcon,
   LayoutGrid,
@@ -13,6 +15,8 @@ import {
   Loader2,
   Mic,
   Music,
+  Pause,
+  Play,
   Plus,
   Scissors,
   Search,
@@ -34,6 +38,13 @@ import type {
   VisualStylePreset,
   WhisperComputeDevice,
 } from "../types/editor";
+import {
+  getTransitionSpec,
+  TRANSITION_CATALOG,
+  TRANSITION_CATEGORIES,
+  type TransitionCategory,
+} from "../lib/transitions";
+import { TransitionMiniPreview } from "./TransitionMiniPreview";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "webm", "m4v"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "aac", "m4a", "ogg", "flac"]);
@@ -190,6 +201,11 @@ export const LeftMediaPanel: React.FC = () => {
     rawVideos,
     masterAudio,
     bgmLibrary,
+    defaultBgmCatalog,
+    isDownloadingDefaultBgm,
+    defaultBgmProgress,
+    downloadDefaultBgm,
+    deleteDefaultBgmTrackFromDisk,
     directorRules,
     storylineSummary,
     setDirectorRules,
@@ -250,6 +266,13 @@ export const LeftMediaPanel: React.FC = () => {
     timelineClips,
     runRemoveSilenceOnClip,
     isRemovingSilence,
+    selectedTransitionClipId,
+    selectedClipId,
+    transitionMode,
+    setClipTransition,
+    applyTransitionToAllClips,
+    selectTransitionBoundary,
+    setDraggedTransitionId,
   } = useEditorStore(
     useShallow((s) => ({
       leftTab: s.leftTab,
@@ -257,6 +280,11 @@ export const LeftMediaPanel: React.FC = () => {
       rawVideos: s.rawVideos,
       masterAudio: s.masterAudio,
       bgmLibrary: s.bgmLibrary,
+      defaultBgmCatalog: s.defaultBgmCatalog,
+      isDownloadingDefaultBgm: s.isDownloadingDefaultBgm,
+      defaultBgmProgress: s.defaultBgmProgress,
+      downloadDefaultBgm: s.downloadDefaultBgm,
+      deleteDefaultBgmTrackFromDisk: s.deleteDefaultBgmTrackFromDisk,
       directorRules: s.directorRules,
       storylineSummary: s.storylineSummary,
       setDirectorRules: s.setDirectorRules,
@@ -317,6 +345,13 @@ export const LeftMediaPanel: React.FC = () => {
       timelineClips: s.timelineClips,
       runRemoveSilenceOnClip: s.runRemoveSilenceOnClip,
       isRemovingSilence: s.isRemovingSilence,
+      selectedTransitionClipId: s.selectedTransitionClipId,
+      selectedClipId: s.selectedClipId,
+      transitionMode: s.transitionMode,
+      setClipTransition: s.setClipTransition,
+      applyTransitionToAllClips: s.applyTransitionToAllClips,
+      selectTransitionBoundary: s.selectTransitionBoundary,
+      setDraggedTransitionId: s.setDraggedTransitionId,
     }))
   );
 
@@ -328,6 +363,113 @@ export const LeftMediaPanel: React.FC = () => {
   const [manualVisualInput, setManualVisualInput] = useState("");
   const [addingManualVisual, setAddingManualVisual] = useState(false);
   const [manualVisualNote, setManualVisualNote] = useState<string | null>(null);
+  const [showBgmPackDrawer, setShowBgmPackDrawer] = useState(false);
+  const [transitionCategory, setTransitionCategory] = useState<"Semua" | TransitionCategory>("Semua");
+  const [transitionSearch, setTransitionSearch] = useState("");
+  const [hoveredTransitionId, setHoveredTransitionId] = useState<string | null>(null);
+  const [transitionDefaultDur, setTransitionDefaultDur] = useState(0.35);
+  const [liveTransitionPreview, setLiveTransitionPreview] = useState(true);
+  const [galleryPreviewProgress, setGalleryPreviewProgress] = useState(0.45);
+
+  useEffect(() => {
+    if (leftTab !== "transitions" || !liveTransitionPreview) {
+      setGalleryPreviewProgress(0.45);
+      return;
+    }
+    const started = performance.now();
+    const timer = window.setInterval(() => {
+      const cycle = 1550;
+      const elapsed = (performance.now() - started) % cycle;
+      if (elapsed < 280) {
+        setGalleryPreviewProgress(0);
+      } else if (elapsed < 1050) {
+        setGalleryPreviewProgress((elapsed - 280) / 770);
+      } else {
+        setGalleryPreviewProgress(1);
+      }
+    }, 42);
+    return () => window.clearInterval(timer);
+  }, [leftTab, liveTransitionPreview]);
+
+  const filteredTransitions = useMemo(() => {
+    const q = transitionSearch.trim().toLowerCase();
+    return TRANSITION_CATALOG.filter((item) => {
+      if (transitionCategory !== "Semua" && item.category !== transitionCategory) return false;
+      if (!q) return true;
+      return item.name.toLowerCase().includes(q) || item.id.toLowerCase().includes(q);
+    });
+  }, [transitionCategory, transitionSearch]);
+
+  const activeTransitionCount = useMemo(
+    () =>
+      timelineClips.filter((c, i) => i > 0 && getTransitionSpec(c.transitionIn ?? transitionMode).id !== "cut")
+        .length,
+    [timelineClips, transitionMode]
+  );
+
+  const targetBoundaryClipId = useMemo(() => {
+    if (selectedTransitionClipId && timelineClips.some((c, i) => i > 0 && c.id === selectedTransitionClipId)) {
+      return selectedTransitionClipId;
+    }
+    if (selectedClipId && timelineClips.some((c, i) => i > 0 && c.id === selectedClipId)) {
+      return selectedClipId;
+    }
+    return timelineClips.length >= 2 ? timelineClips[1].id : null;
+  }, [selectedTransitionClipId, selectedClipId, timelineClips]);
+  const bgmPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [playingBgmPath, setPlayingBgmPath] = useState<string | null>(null);
+  const [bgmPreviewTime, setBgmPreviewTime] = useState(0);
+
+  const stopBgmPreview = () => {
+    const cur = bgmPreviewAudioRef.current;
+    if (cur) {
+      cur.pause();
+      cur.src = "";
+      bgmPreviewAudioRef.current = null;
+    }
+    setPlayingBgmPath(null);
+    setBgmPreviewTime(0);
+  };
+
+  const toggleBgmPreview = (filePath: string) => {
+    if (!filePath) return;
+    if (playingBgmPath === filePath && bgmPreviewAudioRef.current) {
+      stopBgmPreview();
+      return;
+    }
+    stopBgmPreview();
+    try {
+      const audio = new Audio(convertFileSrc(filePath));
+      audio.volume = 0.7;
+      audio.ontimeupdate = () => {
+        setBgmPreviewTime(audio.currentTime || 0);
+      };
+      audio.onended = () => {
+        stopBgmPreview();
+      };
+      audio.onerror = () => {
+        stopBgmPreview();
+      };
+      bgmPreviewAudioRef.current = audio;
+      setPlayingBgmPath(filePath);
+      void audio.play().catch(() => {
+        stopBgmPreview();
+      });
+    } catch {
+      stopBgmPreview();
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopBgmPreview();
+    };
+  }, []);
+
+  const missingDefaultBgmCount = useMemo(
+    () => defaultBgmCatalog.filter((item) => !item.downloaded).length,
+    [defaultBgmCatalog]
+  );
 
   const minVisualIntroSec = useMemo(() => {
     const lastEnd = subtitleCues.length > 0 ? subtitleCues[subtitleCues.length - 1].timelineEnd : 0;
@@ -507,6 +649,7 @@ export const LeftMediaPanel: React.FC = () => {
             { id: "audio", label: "Audio", icon: Music, badge: "" },
             { id: "captions", label: "Caption", icon: Captions, badge: subtitleCues.length > 0 ? String(subtitleCues.length) : "" },
             { id: "visuals", label: "Gambar", icon: ImageIcon, badge: visualCues.length > 0 ? String(visualCues.length) : "" },
+            { id: "transitions", label: "Transisi", icon: ArrowLeftRight, badge: activeTransitionCount > 0 ? String(activeTransitionCount) : "" },
             { id: "rules", label: "AI Rules", icon: Sparkles, badge: "" },
           ] as const
         ).map((tab) => {
@@ -944,7 +1087,145 @@ export const LeftMediaPanel: React.FC = () => {
                   <Music className="h-3.5 w-3.5" />
                   Music Backsound ({filteredBgm.length})
                 </span>
+                {defaultBgmCatalog.length > 0 && (
+                  <button
+                    onClick={() => setShowBgmPackDrawer((prev) => !prev)}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal border transition ${
+                      showBgmPackDrawer
+                        ? "border-blue-500/60 bg-blue-500/15 text-blue-300"
+                        : "border-[#2f2f38] bg-[#1a1a20] text-zinc-300 hover:border-blue-400/60 hover:text-blue-300"
+                    }`}
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>
+                      {missingDefaultBgmCount > 0
+                        ? `Paket GitHub (${missingDefaultBgmCount})`
+                        : "Paket GitHub"}
+                    </span>
+                  </button>
+                )}
               </div>
+
+              {showBgmPackDrawer && defaultBgmCatalog.length > 0 && (
+                <div className="rounded-md border border-[#2a3342] bg-[#131720] p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold text-zinc-200">
+                        Musik Backsound Default (GitHub)
+                      </div>
+                      <div className="text-[9px] text-zinc-400 truncate">
+                        Disimpan ke folder bawaan aplikasi (default-bgm)
+                      </div>
+                    </div>
+                    {missingDefaultBgmCount > 0 && (
+                      <button
+                        disabled={isDownloadingDefaultBgm}
+                        onClick={() => void downloadDefaultBgm()}
+                        className="inline-flex items-center gap-1 rounded bg-blue-500/20 border border-blue-400/50 px-2 py-1 text-[10px] font-semibold text-blue-300 hover:bg-blue-500/30 disabled:opacity-50 shrink-0 transition"
+                      >
+                        {isDownloadingDefaultBgm ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Download className="h-3 w-3" />
+                        )}
+                        <span>Unduh Semua ({missingDefaultBgmCount})</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {isDownloadingDefaultBgm && defaultBgmProgress && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-blue-300">
+                        <span className="truncate">{defaultBgmProgress.message}</span>
+                        <span className="font-mono shrink-0">{defaultBgmProgress.pct}%</span>
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-[#1e2430]">
+                        <div
+                          className="h-full bg-blue-400 transition-all duration-200"
+                          style={{ width: `${Math.max(4, defaultBgmProgress.pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    {defaultBgmCatalog.map((item) => {
+                      const activeThis =
+                        isDownloadingDefaultBgm && defaultBgmProgress?.currentId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 rounded border border-[#242a36] bg-[#161a23] px-2 py-1.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[11px] font-medium text-zinc-100">
+                              {item.label}
+                            </div>
+                            <div className="text-[9px] font-mono text-zinc-400">
+                              {item.durationSec.toFixed(1)}s • {item.sizeLabel}
+                            </div>
+                          </div>
+                          {item.downloaded ? (
+                            <div className="flex items-center gap-1 shrink-0">
+                              {item.localPath && (
+                                <button
+                                  onClick={() => toggleBgmPreview(item.localPath!)}
+                                  title={
+                                    playingBgmPath === item.localPath
+                                      ? "Hentikan preview"
+                                      : "Putar preview"
+                                  }
+                                  className={`rounded p-1 border transition ${
+                                    playingBgmPath === item.localPath
+                                      ? "border-blue-400/70 bg-blue-500/20 text-blue-300"
+                                      : "border-[#2f3542] bg-[#1b202b] text-zinc-300 hover:border-blue-400/60 hover:text-blue-300"
+                                  }`}
+                                >
+                                  {playingBgmPath === item.localPath ? (
+                                    <Pause className="h-3 w-3" />
+                                  ) : (
+                                    <Play className="h-3 w-3" />
+                                  )}
+                                </button>
+                              )}
+                              <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 border border-emerald-500/40 px-1.5 py-0.5 text-[9px] font-medium text-emerald-300">
+                                <CheckCircle2 className="h-2.5 w-2.5" />
+                                Tersimpan
+                              </span>
+                              <button
+                                disabled={isDownloadingDefaultBgm}
+                                onClick={() => {
+                                  if (item.localPath && playingBgmPath === item.localPath) {
+                                    stopBgmPreview();
+                                  }
+                                  void deleteDefaultBgmTrackFromDisk(item.id, item.localPath);
+                                }}
+                                title="Hapus file audio dari folder aplikasi"
+                                className="rounded p-1 text-zinc-500 hover:text-rose-400 transition"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              disabled={isDownloadingDefaultBgm}
+                              onClick={() => void downloadDefaultBgm([item.id])}
+                              className="inline-flex items-center gap-1 rounded border border-[#324056] bg-[#1d2534] px-2 py-0.5 text-[10px] font-medium text-blue-300 hover:border-blue-400 disabled:opacity-50 shrink-0 transition"
+                            >
+                              {activeThis ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Download className="h-3 w-3" />
+                              )}
+                              <span>Unduh</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {filteredBgm.length === 0 ? (
                 <div className="rounded-md border border-[#26262b] bg-[#141416] p-3 text-[11px] text-zinc-500">
@@ -952,47 +1233,86 @@ export const LeftMediaPanel: React.FC = () => {
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  {filteredBgm.map((bgm) => (
-                    <div
-                      key={bgm.path}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setContextMenu({
-                          x: Math.min(e.clientX, window.innerWidth - 210),
-                          y: Math.min(e.clientY, window.innerHeight - 160),
-                          targetAudio: { asset: bgm, kind: "bgm" },
-                        });
-                      }}
-                      className="group flex items-center justify-between gap-2 rounded-md border border-[#26262b] bg-[#141416] px-2.5 py-2 hover:border-zinc-600 transition"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-medium text-zinc-100">
-                          {bgm.name}
-                        </div>
-                        <div className="text-[10px] font-mono text-zinc-400">
-                          {bgm.duration.toFixed(1)}s
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
+                  {filteredBgm.map((bgm) => {
+                    const isPlayingThis = playingBgmPath === bgm.path;
+                    const progressPct =
+                      isPlayingThis && bgm.duration > 0
+                        ? Math.min(100, (bgmPreviewTime / bgm.duration) * 100)
+                        : 0;
+                    return (
+                      <div
+                        key={bgm.path}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setContextMenu({
+                            x: Math.min(e.clientX, window.innerWidth - 210),
+                            y: Math.min(e.clientY, window.innerHeight - 160),
+                            targetAudio: { asset: bgm, kind: "bgm" },
+                          });
+                        }}
+                        className={`group relative overflow-hidden flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 transition ${
+                          isPlayingThis
+                            ? "border-blue-500/70 bg-[#151a24]"
+                            : "border-[#26262b] bg-[#141416] hover:border-zinc-600"
+                        }`}
+                      >
                         <button
-                          onClick={() => addAudioClipToTrack(bgm, "bgm")}
-                          title="Tambahkan ke Track Backsound"
-                          className="inline-flex items-center gap-0.5 rounded bg-[#242429] border border-[#32323a] px-2 py-1 text-[10px] font-medium text-blue-400 hover:border-blue-400 transition"
+                          onClick={() => toggleBgmPreview(bgm.path)}
+                          title={isPlayingThis ? "Hentikan musik" : "Putar preview musik"}
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border transition ${
+                            isPlayingThis
+                              ? "border-blue-400 bg-blue-500/20 text-blue-300"
+                              : "border-[#32323a] bg-[#1d1d22] text-zinc-300 hover:border-blue-400 hover:text-blue-300"
+                          }`}
                         >
-                          <Plus className="h-3 w-3" />
-                          Track
+                          {isPlayingThis ? (
+                            <Pause className="h-3.5 w-3.5" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5 translate-x-[0.5px]" />
+                          )}
                         </button>
-                        <button
-                          onClick={() => removeBgmFromLibrary(bgm.path)}
-                          title="Hapus dari library"
-                          className="rounded p-1 text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-rose-400 transition"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-medium text-zinc-100">
+                            {bgm.name}
+                          </div>
+                          <div className="text-[10px] font-mono text-zinc-400">
+                            {isPlayingThis
+                              ? `${bgmPreviewTime.toFixed(1)}s / ${bgm.duration.toFixed(1)}s`
+                              : `${bgm.duration.toFixed(1)}s`}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => addAudioClipToTrack(bgm, "bgm")}
+                            title="Tambahkan ke Track Backsound"
+                            className="inline-flex items-center gap-0.5 rounded bg-[#242429] border border-[#32323a] px-2 py-1 text-[10px] font-medium text-blue-400 hover:border-blue-400 transition"
+                          >
+                            <Plus className="h-3 w-3" />
+                            Track
+                          </button>
+                          <button
+                            onClick={() => {
+                              if (isPlayingThis) stopBgmPreview();
+                              removeBgmFromLibrary(bgm.path);
+                            }}
+                            title="Hapus dari library"
+                            className="rounded p-1 text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-rose-400 transition"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        {isPlayingThis && (
+                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#1e2636]">
+                            <div
+                              className="h-full bg-blue-400 transition-all duration-150"
+                              style={{ width: `${progressPct}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1591,6 +1911,143 @@ export const LeftMediaPanel: React.FC = () => {
                   ))}
                 </div>
               </div>
+            )}
+          </div>
+        )}
+
+        {leftTab === "transitions" && (
+          <div className="space-y-2.5 p-0.5">
+            <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                  <ArrowLeftRight className="h-3.5 w-3.5 text-[#74a8b3]" />
+                  <span>Galeri Transisi ({TRANSITION_CATALOG.length})</span>
+                </div>
+                <button
+                  onClick={() => setLiveTransitionPreview((v) => !v)}
+                  className={`rounded px-1.5 py-0.5 text-[9px] font-semibold border transition ${
+                    liveTransitionPreview
+                      ? "border-[#5a9ca8]/70 bg-[#5a9ca8]/20 text-[#8dbec7]"
+                      : "border-[#2c2c32] bg-[#1a1a20] text-zinc-400"
+                  }`}
+                >
+                  {liveTransitionPreview ? "Live: ON" : "Live: OFF"}
+                </button>
+              </div>
+              <p className="text-[10px] text-zinc-400 leading-relaxed">
+                Seret kartu transisi ke celah antara 2 klip video di timeline, atau klik untuk memasang pada sambungan terpilih.
+              </p>
+
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-zinc-500" />
+                <input
+                  type="text"
+                  value={transitionSearch}
+                  onChange={(e) => setTransitionSearch(e.target.value)}
+                  placeholder="Cari transisi (slide, circle, blur...)"
+                  className="w-full rounded border border-[#2c2c32] bg-[#111114] pl-6 pr-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 focus:border-[#74a8b3] focus:outline-none"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {TRANSITION_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    onClick={() => setTransitionCategory(cat)}
+                    className={`rounded px-2 py-0.5 text-[10px] font-medium border transition ${
+                      transitionCategory === cat
+                        ? "border-[#5a9ca8]/70 bg-[#5a9ca8]/20 text-[#8dbec7]"
+                        : "border-[#2a2a31] bg-[#1b1b20] text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#222228]">
+                <span className="text-[10px] text-zinc-400">
+                  Durasi Default:{" "}
+                  <span className="font-mono text-[#8dbec7]">{transitionDefaultDur.toFixed(2)}s</span>
+                </span>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={1.0}
+                  step={0.05}
+                  value={transitionDefaultDur}
+                  onChange={(e) => setTransitionDefaultDur(parseFloat(e.target.value))}
+                  className="w-24 accent-[#5a9ca8] cursor-pointer"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {filteredTransitions.map((spec) => {
+                const selectedClipObj = targetBoundaryClipId
+                  ? timelineClips.find((c) => c.id === targetBoundaryClipId)
+                  : null;
+                const isAppliedToTarget =
+                  selectedClipObj &&
+                  getTransitionSpec(selectedClipObj.transitionIn ?? transitionMode).id === spec.id;
+                const animateCard = hoveredTransitionId === spec.id || Boolean(isAppliedToTarget);
+
+                return (
+                  <div
+                    key={spec.id}
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData("application/x-transition", spec.id);
+                      e.dataTransfer.effectAllowed = "copy";
+                      setDraggedTransitionId(spec.id);
+                    }}
+                    onDragEnd={() => setDraggedTransitionId(null)}
+                    onMouseEnter={() => setHoveredTransitionId(spec.id)}
+                    onMouseLeave={() => setHoveredTransitionId((cur) => (cur === spec.id ? null : cur))}
+                    onClick={() => {
+                      if (!targetBoundaryClipId) return;
+                      const dur = spec.id === "cut" ? 0 : transitionDefaultDur;
+                      setClipTransition(targetBoundaryClipId, spec.id, dur);
+                      selectTransitionBoundary(targetBoundaryClipId);
+                    }}
+                    title="Seret ke antara 2 video di timeline atau klik untuk pasang"
+                    className={`group rounded-md border p-1.5 cursor-grab active:cursor-grabbing transition select-none ${
+                      isAppliedToTarget
+                        ? "border-[#5a9ca8] bg-[#172328] ring-1 ring-[#5a9ca8]/50"
+                        : "border-[#282830] bg-[#141417] hover:border-[#5a9ca8]/60 hover:bg-[#191c22]"
+                    }`}
+                  >
+                    <TransitionMiniPreview
+                      transitionId={spec.id}
+                      durationSec={spec.defaultDuration || transitionDefaultDur}
+                      animate={animateCard}
+                      sharedProgress={liveTransitionPreview ? galleryPreviewProgress : undefined}
+                      className="h-14 w-full border border-[#23262e]"
+                    />
+                    <div className="mt-1 flex items-center justify-between gap-1 px-0.5">
+                      <span className="truncate text-[10px] font-medium text-zinc-100">
+                        {spec.name}
+                      </span>
+                      <span className="shrink-0 text-[8px] font-mono text-zinc-500">
+                        {spec.category}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {timelineClips.length >= 2 && targetBoundaryClipId && (
+              <button
+                onClick={() => {
+                  const sel = timelineClips.find((c) => c.id === targetBoundaryClipId);
+                  const id = sel?.transitionIn ?? transitionMode;
+                  applyTransitionToAllClips(id, id === "cut" ? 0 : transitionDefaultDur);
+                }}
+                className="w-full rounded border border-[#2f454a] bg-[#192629] py-1.5 text-[10px] font-medium text-[#8dbec7] hover:bg-[#213338] transition"
+              >
+                Terapkan Transisi Terpilih ke Semua Sambungan
+              </button>
             )}
           </div>
         )}

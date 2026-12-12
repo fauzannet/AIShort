@@ -3,6 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
+  ArrowLeftRight,
   BookmarkPlus,
   Boxes,
   Captions,
@@ -19,6 +20,7 @@ import {
   Loader2,
   Lock,
   Palette,
+  Play,
   Plus,
   RefreshCw,
   RotateCw,
@@ -44,6 +46,8 @@ import type {
 } from "../types/editor";
 import { formatBytes, formatShortDuration } from "../lib/formatters";
 import { EditableNumber } from "./EditableNumber";
+import { getTransitionSpec, TRANSITION_CATALOG } from "../lib/transitions";
+import { TransitionMiniPreview } from "./TransitionMiniPreview";
 
 export const RightDetailsPanel: React.FC = () => {
   const {
@@ -65,7 +69,12 @@ export const RightDetailsPanel: React.FC = () => {
     selectedTextClipIds,
     selectedSubtitleId,
     selectedSubtitleIds,
+    selectedTransitionClipId,
     setSelectedSubtitleId,
+    setClipTransition,
+    applyTransitionToAllClips,
+    previewTransitionBoundary,
+    setLeftTab,
     clearTimelineSelection,
     lockedTracks,
     subtitleStyle,
@@ -158,7 +167,12 @@ export const RightDetailsPanel: React.FC = () => {
       selectedTextClipIds: s.selectedTextClipIds,
       selectedSubtitleId: s.selectedSubtitleId,
       selectedSubtitleIds: s.selectedSubtitleIds,
+      selectedTransitionClipId: s.selectedTransitionClipId,
       setSelectedSubtitleId: s.setSelectedSubtitleId,
+      setClipTransition: s.setClipTransition,
+      applyTransitionToAllClips: s.applyTransitionToAllClips,
+      previewTransitionBoundary: s.previewTransitionBoundary,
+      setLeftTab: s.setLeftTab,
       clearTimelineSelection: s.clearTimelineSelection,
       lockedTracks: s.lockedTracks,
       subtitleStyle: s.subtitleStyle,
@@ -243,6 +257,11 @@ export const RightDetailsPanel: React.FC = () => {
     textClips.find((t) => t.id === selectedTextClipId) ?? null;
   const selectedSubtitle =
     subtitleCues.find((s) => s.id === selectedSubtitleId) ?? null;
+  const selectedTransitionIdx = selectedTransitionClipId
+    ? timelineClips.findIndex((c) => c.id === selectedTransitionClipId)
+    : -1;
+  const selectedTransitionClip =
+    selectedTransitionIdx > 0 ? timelineClips[selectedTransitionIdx] : null;
 
   const totalSelectedCount =
     selectedClipIds.length +
@@ -290,12 +309,15 @@ export const RightDetailsPanel: React.FC = () => {
       selectedAudioClip ||
       selectedVisual ||
       selectedTextClip ||
-      selectedSubtitle
+      selectedSubtitle ||
+      selectedTransitionClip
   );
   const inspectorTitle = isBulkMode
     ? `Bulk Edit (${totalSelectedCount} Item)`
-    : selectedClip
-      ? "Pengaturan Klip Video"
+    : selectedTransitionClip
+      ? "Pengaturan Transisi"
+      : selectedClip
+        ? "Pengaturan Klip Video"
       : selectedAudioClip
         ? "Pengaturan Audio Klip"
         : selectedVisual
@@ -390,17 +412,26 @@ export const RightDetailsPanel: React.FC = () => {
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">Transition</span>
-            <select
-              value={transitionMode}
-              onChange={(e) => setTransitionMode(e.target.value as TransitionMode)}
-              className="rounded border border-[#2c2c32] bg-[#141416] px-2 py-0.5 text-[10px] font-medium text-[#74a8b3] focus:outline-none cursor-pointer"
-            >
-              <option value="cut">Cut (Hard)</option>
-              <option value="fade">Fade</option>
-              <option value="dissolve">Dissolve</option>
-              <option value="slide">Slide</option>
-              <option value="zoom">Fade Black</option>
-            </select>
+            <div className="flex items-center gap-1">
+              <select
+                value={transitionMode}
+                onChange={(e) => setTransitionMode(e.target.value as TransitionMode)}
+                className="max-w-[115px] rounded border border-[#2c2c32] bg-[#141416] px-1.5 py-0.5 text-[10px] font-medium text-[#74a8b3] focus:outline-none cursor-pointer"
+              >
+                {TRANSITION_CATALOG.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                onClick={() => setLeftTab("transitions")}
+                title="Buka Galeri Transisi"
+                className="rounded border border-[#2c2c32] bg-[#141416] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:border-[#74a8b3] hover:text-[#74a8b3]"
+              >
+                Galeri
+              </button>
+            </div>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-zinc-400">Scale mode</span>
@@ -782,6 +813,143 @@ export const RightDetailsPanel: React.FC = () => {
             )}
           </div>
         )}
+
+        {!isBulkMode && selectedTransitionClip && (() => {
+          const prevClip = timelineClips[selectedTransitionIdx - 1];
+          const curSpec = getTransitionSpec(
+            selectedTransitionClip.transitionIn ?? transitionMode
+          );
+          const curDur =
+            curSpec.id === "cut"
+              ? 0
+              : (selectedTransitionClip.transitionDuration ?? 0.35);
+          const maxDur = prevClip
+            ? Math.max(
+                0.2,
+                Math.min(
+                  1.2,
+                  Number(
+                    (
+                      Math.min(prevClip.duration, selectedTransitionClip.duration) *
+                      0.45
+                    ).toFixed(2)
+                  )
+                )
+              )
+            : 1.0;
+
+          return (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#74a8b3]">
+                  <ArrowLeftRight className="h-3.5 w-3.5" />
+                  Klip #{selectedTransitionIdx} ↔ Klip #{selectedTransitionIdx + 1}
+                </span>
+                <button
+                  onClick={() => setClipTransition(selectedTransitionClip.id, "cut", 0)}
+                  disabled={lockedTracks.video || curSpec.id === "cut"}
+                  title="Reset ke Hard Cut"
+                  className="rounded bg-[#242429] p-1 text-zinc-400 hover:text-rose-400 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+
+              <div className="rounded-md border border-[#26262b] bg-[#141416] p-2.5 space-y-2.5 text-[11px]">
+                <TransitionMiniPreview
+                  transitionId={curSpec.id}
+                  durationSec={curDur || 0.35}
+                  animate
+                  className="h-24 w-full border border-[#282b34]"
+                />
+
+                <div className="space-y-1">
+                  <span className="text-[10px] text-zinc-400">Jenis Efek Transisi</span>
+                  <select
+                    value={curSpec.id}
+                    disabled={lockedTracks.video}
+                    onChange={(e) => {
+                      const nextSpec = getTransitionSpec(e.target.value);
+                      setClipTransition(
+                        selectedTransitionClip.id,
+                        nextSpec.id,
+                        nextSpec.id === "cut" ? 0 : curDur || nextSpec.defaultDuration || 0.35
+                      );
+                    }}
+                    className="w-full rounded border border-[#2c2c32] bg-[#1b1b1f] px-2 py-1 text-xs text-white focus:border-[#5a9ca8] focus:outline-none cursor-pointer"
+                  >
+                    {TRANSITION_CATALOG.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        [{t.category}] {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {curSpec.id !== "cut" && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Durasi Transisi</span>
+                      <EditableNumber
+                        value={curDur}
+                        min={0.15}
+                        max={maxDur}
+                        decimals={2}
+                        suffix="s"
+                        onCommit={(v) =>
+                          setClipTransition(selectedTransitionClip.id, curSpec.id, v)
+                        }
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={maxDur}
+                      step={0.05}
+                      disabled={lockedTracks.video}
+                      value={Math.min(maxDur, curDur)}
+                      onMouseDown={() => pushUndoSnapshot()}
+                      onChange={(e) =>
+                        setClipTransition(
+                          selectedTransitionClip.id,
+                          curSpec.id,
+                          parseFloat(e.target.value),
+                          false
+                        )
+                      }
+                      className="w-full accent-[#5a9ca8] cursor-pointer"
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-1.5 pt-1 border-t border-[#222228]">
+                  <button
+                    onClick={() => previewTransitionBoundary(selectedTransitionClip.id)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded border border-[#3a6870] bg-[#1d2e32] py-1.5 text-[11px] font-medium text-[#8dbec7] hover:bg-[#253c42] transition"
+                  >
+                    <Play className="h-3 w-3" />
+                    Putar Pratinjau di Kanvas
+                  </button>
+                  <button
+                    disabled={lockedTracks.video}
+                    onClick={() =>
+                      applyTransitionToAllClips(curSpec.id, curSpec.id === "cut" ? 0 : curDur)
+                    }
+                    className="rounded border border-[#2c2c32] bg-[#1b1b1f] py-1 text-[10px] text-zinc-200 hover:border-[#74a8b3] hover:text-[#74a8b3] disabled:opacity-40 transition"
+                  >
+                    Terapkan ke Semua Sambungan Klip
+                  </button>
+                  <button
+                    onClick={() => setLeftTab("transitions")}
+                    className="rounded border border-[#2c2c32] bg-[#1b1b1f] py-1 text-[10px] text-zinc-400 hover:text-zinc-200 transition"
+                  >
+                    Buka Galeri Transisi Lengkap
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {!isBulkMode && selectedAudioClip && (
           <div className="space-y-2">
