@@ -368,28 +368,6 @@ export const LeftMediaPanel: React.FC = () => {
   const [transitionSearch, setTransitionSearch] = useState("");
   const [hoveredTransitionId, setHoveredTransitionId] = useState<string | null>(null);
   const [transitionDefaultDur, setTransitionDefaultDur] = useState(0.35);
-  const [liveTransitionPreview, setLiveTransitionPreview] = useState(true);
-  const [galleryPreviewProgress, setGalleryPreviewProgress] = useState(0.45);
-
-  useEffect(() => {
-    if (leftTab !== "transitions" || !liveTransitionPreview) {
-      setGalleryPreviewProgress(0.45);
-      return;
-    }
-    const started = performance.now();
-    const timer = window.setInterval(() => {
-      const cycle = 1550;
-      const elapsed = (performance.now() - started) % cycle;
-      if (elapsed < 280) {
-        setGalleryPreviewProgress(0);
-      } else if (elapsed < 1050) {
-        setGalleryPreviewProgress((elapsed - 280) / 770);
-      } else {
-        setGalleryPreviewProgress(1);
-      }
-    }, 42);
-    return () => window.clearInterval(timer);
-  }, [leftTab, liveTransitionPreview]);
 
   const filteredTransitions = useMemo(() => {
     const q = transitionSearch.trim().toLowerCase();
@@ -1923,16 +1901,9 @@ export const LeftMediaPanel: React.FC = () => {
                   <ArrowLeftRight className="h-3.5 w-3.5 text-[#74a8b3]" />
                   <span>Galeri Transisi ({TRANSITION_CATALOG.length})</span>
                 </div>
-                <button
-                  onClick={() => setLiveTransitionPreview((v) => !v)}
-                  className={`rounded px-1.5 py-0.5 text-[9px] font-semibold border transition ${
-                    liveTransitionPreview
-                      ? "border-[#5a9ca8]/70 bg-[#5a9ca8]/20 text-[#8dbec7]"
-                      : "border-[#2c2c32] bg-[#1a1a20] text-zinc-400"
-                  }`}
-                >
-                  {liveTransitionPreview ? "Live: ON" : "Live: OFF"}
-                </button>
+                <span className="rounded border border-[#2c2c32] bg-[#1a1a20] px-1.5 py-0.5 text-[9px] text-zinc-400">
+                  Hover: Preview
+                </span>
               </div>
               <p className="text-[10px] text-zinc-400 leading-relaxed">
                 Seret kartu transisi ke celah antara 2 klip video di timeline, atau klik untuk memasang pada sambungan terpilih.
@@ -1990,7 +1961,7 @@ export const LeftMediaPanel: React.FC = () => {
                 const isAppliedToTarget =
                   selectedClipObj &&
                   getTransitionSpec(selectedClipObj.transitionIn ?? transitionMode).id === spec.id;
-                const animateCard = hoveredTransitionId === spec.id || Boolean(isAppliedToTarget);
+                const animateCard = hoveredTransitionId === spec.id;
 
                 return (
                   <div
@@ -2021,7 +1992,6 @@ export const LeftMediaPanel: React.FC = () => {
                       transitionId={spec.id}
                       durationSec={spec.defaultDuration || transitionDefaultDur}
                       animate={animateCard}
-                      sharedProgress={liveTransitionPreview ? galleryPreviewProgress : undefined}
                       className="h-14 w-full border border-[#23262e]"
                     />
                     <div className="mt-1 flex items-center justify-between gap-1 px-0.5">

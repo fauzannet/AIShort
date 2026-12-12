@@ -3254,12 +3254,12 @@ fn encoder_args_for(encoder: &str, target_fps: u32) -> Vec<&'static str> {
         "h264_nvenc" => {
             if is_60 {
                 vec![
-                    "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v",
+                    "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "20", "-b:v",
                     "12M", "-maxrate", "16M", "-pix_fmt", "yuv420p",
                 ]
             } else {
                 vec![
-                    "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v",
+                    "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v",
                     "8M", "-maxrate", "12M", "-pix_fmt", "yuv420p",
                 ]
             }
@@ -3493,7 +3493,14 @@ async fn run_ffmpeg_export_attempt(
     cancel: &CancelToken,
 ) -> Result<(), String> {
     let mut cmd = create_tokio_command(ffmpeg_bin);
-    cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
+    cmd.arg("-y")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-threads")
+        .arg("0")
+        .arg("-filter_complex_threads")
+        .arg("0");
 
     let (out_w, out_h) = resolve_export_dimensions(request.aspect_ratio.as_deref());
     let boundary_transitions =
@@ -3629,14 +3636,14 @@ async fn run_ffmpeg_export_attempt(
         let target_w = ((((out_w as f64) * zoom) / 2.0).round() as i32 * 2).max(out_w as i32);
         let target_h = ((((out_h as f64) * zoom) / 2.0).round() as i32 * 2).max(out_h as i32);
         let scale_filter = if request.scale_mode == "fit" && zoom <= 1.01 {
-            format!("scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black")
+            format!("scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=bilinear,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black")
         } else if request.scale_mode == "fit" {
             format!(
-                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad=max(iw\\,{out_w}):max(ih\\,{out_h}):(ow-iw)/2:(oh-ih)/2:color=black,crop={out_w}:{out_h}:'max(0,min(iw-{out_w},(iw-{out_w})/2+({pan_x:.3})*(iw-{out_w})/2))':'max(0,min(ih-{out_h},(ih-{out_h})/2+({pan_y:.3})*(ih-{out_h})/2))'"
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=bilinear,pad=max(iw\\,{out_w}):max(ih\\,{out_h}):(ow-iw)/2:(oh-ih)/2:color=black,crop={out_w}:{out_h}:'max(0,min(iw-{out_w},(iw-{out_w})/2+({pan_x:.3})*(iw-{out_w})/2))':'max(0,min(ih-{out_h},(ih-{out_h})/2+({pan_y:.3})*(ih-{out_h})/2))'"
             )
         } else {
             format!(
-                "scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}:'max(0,min(iw-{out_w},(iw-{out_w})/2+({pan_x:.3})*(iw-{out_w})/2))':'max(0,min(ih-{out_h},(ih-{out_h})/2+({pan_y:.3})*(ih-{out_h})/2))'"
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=bilinear,crop={out_w}:{out_h}:'max(0,min(iw-{out_w},(iw-{out_w})/2+({pan_x:.3})*(iw-{out_w})/2))':'max(0,min(ih-{out_h},(ih-{out_h})/2+({pan_y:.3})*(ih-{out_h})/2))'"
             )
         };
         xforms.push(scale_filter);
@@ -3662,7 +3669,7 @@ async fn run_ffmpeg_export_attempt(
             String::new()
         };
         filter_parts.push(format!(
-            "[{i}:v]setpts=(PTS-STARTPTS)/{speed:.4}{pad_tail},trim=duration={clip_trim:.4},setpts=PTS-STARTPTS,fps={target_fps},{xform_chain},setsar=1,format=yuv420p[v{i}]"
+            "[{i}:v]setpts=(PTS-STARTPTS)/{speed:.4}{pad_tail},trim=duration={clip_trim:.4},setpts=PTS-STARTPTS,{xform_chain},fps={target_fps},setsar=1,format=yuv420p[v{i}]"
         ));
     }
 
@@ -3721,13 +3728,13 @@ async fn run_ffmpeg_export_attempt(
         if run_labels.len() == 1 {
             let lbl = &run_labels[0];
             filter_parts.push(format!(
-                "{lbl}trim=duration={:.6},setpts=PTS-STARTPTS,fps={target_fps}{v_base_label}",
+                "{lbl}trim=duration={:.6},setpts=PTS-STARTPTS{v_base_label}",
                 request.audio_duration
             ));
         } else {
             let joined_runs = run_labels.concat();
             filter_parts.push(format!(
-                "{joined_runs}concat=n={}:v=1:a=0,trim=duration={:.6},setpts=PTS-STARTPTS,fps={target_fps}{v_base_label}",
+                "{joined_runs}concat=n={}:v=1:a=0,trim=duration={:.6},setpts=PTS-STARTPTS{v_base_label}",
                 run_labels.len(),
                 request.audio_duration
             ));
@@ -3738,7 +3745,7 @@ async fn run_ffmpeg_export_attempt(
             concat_inputs.push_str(&format!("[v{i}]"));
         }
         filter_parts.push(format!(
-            "{concat_inputs}concat=n={}:v=1:a=0,trim=duration={:.6},setpts=PTS-STARTPTS,fps={target_fps}{v_base_label}",
+            "{concat_inputs}concat=n={}:v=1:a=0,trim=duration={:.6},setpts=PTS-STARTPTS{v_base_label}",
             request.clips.len(),
             request.audio_duration
         ));
@@ -4230,6 +4237,7 @@ pub async fn export_vertical_video(
         unload_all_loaded_models().await;
     }
 
+    let allow_hw_decode = primary_encoder != "libx264" && request.clips.len() <= 3;
     let gpu_res = run_ffmpeg_export_attempt(
         &app,
         &state,
@@ -4238,7 +4246,7 @@ pub async fn export_vertical_video(
         &request,
         &primary_encoder,
         target_fps,
-        primary_encoder != "libx264",
+        allow_hw_decode,
         false,
         &cancel_tok,
     )
@@ -4250,7 +4258,7 @@ pub async fn export_vertical_video(
             if cancel_tok.is_cancelled() {
                 return Err(err);
             }
-            if primary_encoder != "libx264" {
+            if primary_encoder != "libx264" && allow_hw_decode {
                 let _ = app.emit(
                     "export-progress",
                     ExportProgressEvent {

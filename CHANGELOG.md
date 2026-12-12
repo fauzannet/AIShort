@@ -2,6 +2,13 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.2] - 2026-12-12
+### Pembaruan Utama
+- **Perbaikan Teks & Subtitle Tidak Muncul di Editor Preview**: Mengubah class tumpukan layer overlay teks (`z-[15]`) dan subtitle (`z-20`) di `CenterPreviewPlayer.tsx` menggantikan `z-15` yang tidak valid di Tailwind v3 agar tidak tertutup layer video.
+- **Perbaikan Auto Caption Whisper Lebih Akurat & Tidak Patah**: Menghapus flag `-ml 1` dan `-sow` di `subtitle_engine.rs`, menstabilkan alignment amplop suara agar frasa tidak terjepit menjadi `0.2s`, mendeteksi token offset yang menumpuk, menyambung jeda antar-cue pendek agar teks tetap terbaca sesuai VO, serta memperbarui hash cache Whisper (`v2_seg_align`).
+- **Percepatan Render Ekspor Multi-Klip (`h264_nvenc`)**: Menonaktifkan `-hwaccel` per-input untuk ekspor multi-klip (`> 3` klip) agar VRAM 4 GB tidak habis untuk belasan sesi decoder paralel, memindahkan filter `scale` (`flags=bilinear`) sebelum `fps`, menghapus pass `fps` ganda setelah `concat`, mengaktifkan multithread `-threads 0` / `-filter_complex_threads 0`, dan memakai preset NVENC `p2`/`p3`.
+- **Preview Transisi Foto Asli & Hover-Only Anti-Lag**: Mengganti ilustrasi kartu transisi dengan kedua gambar referensi (`transition-a.jpg` & `transition-b.jpg`), membungkus `TransitionMiniPreview` dengan `React.memo`, dan mengaktifkan animasi hanya pada kartu yang sedang disorot kursor.
+
 ## [v1.4.1] - 2026-12-12
 ### Pembaruan Utama
 - **Perbaikan Auto-Cut Anti-Freeze & Pemanfaatan 100% Video Referensi**: Memperbaiki kasus klip pendek yang dipaksa meregang hingga `12s–18.5s` dan membeku di frame terakhir (`source_duration` + `clip_source_limit` di `video_engine.rs` & `recalculateTimeline` di `useEditorStore.ts`), menskalakan jumlah cut agar bertambah mengikuti banyaknya video referensi (`variety_target`, maks `48` slot), memastikan setiap video referensi pasti terpakai (termasuk promosi fallback di `auto_generate_cut` & sisipan di `refine_picks_with_vibe`), serta membersihkan kebocoran teks `<think>` (seperti `"think Okay let"`) di `ollama_manager.rs` + memperbarui versi cache Vision (`|v4`).

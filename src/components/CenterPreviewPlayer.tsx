@@ -1506,7 +1506,7 @@ export const CenterPreviewPlayer: React.FC = () => {
                       : undefined,
                   textShadow: txtShadowStyle,
                 }}
-                className={`absolute z-15 cursor-move select-none text-center max-w-[90%] whitespace-pre-wrap break-words ${
+                className={`absolute z-[15] cursor-move select-none text-center max-w-[90%] whitespace-pre-wrap break-words ${
                   isSel ? "outline outline-1 outline-dashed outline-emerald-300/80" : ""
                 }`}
               >
@@ -1591,7 +1591,7 @@ export const CenterPreviewPlayer: React.FC = () => {
                       ? `${boxPadY.toFixed(2)}px ${boxPadX.toFixed(2)}px`
                       : undefined,
                 }}
-                className={`absolute z-15 cursor-ns-resize select-none text-center max-w-[92%] break-words ${
+                className={`absolute z-20 cursor-ns-resize select-none text-center max-w-[92%] break-words ${
                   isSubSel ? "outline outline-1 outline-dashed outline-violet-300/75" : ""
                 }`}
               >
