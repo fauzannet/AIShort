@@ -6,7 +6,7 @@ mod updater_engine;
 mod video_engine;
 mod visual_sfx_engine;
 
-use env_manager::{shutdown_ollama_daemon, AppState};
+use env_manager::{clear_runtime_cache_on_lifecycle, shutdown_ollama_daemon, AppState};
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -15,6 +15,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(AppState::default())
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            clear_runtime_cache_on_lifecycle(app.handle(), &state);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             env_manager::check_environment,
             env_manager::set_storage_directory,
@@ -72,6 +77,7 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             shutdown_ollama_daemon(&state);
+            clear_runtime_cache_on_lifecycle(app_handle, &state);
         }
     });
 }

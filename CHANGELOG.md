@@ -2,6 +2,11 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.5] - 2026-12-12
+### Pembaruan Utama
+- **Perbaikan Layar Video Preview Gelap/Hitam di WebView2**: Menghapus promosi layer paksa `willChange: "transform, opacity"` dan `translateZ(0)` pada dua `<video>` bertumpuk di `CenterPreviewPlayer.tsx`, menyembunyikan slot video tidak aktif (`visibility: "hidden"`, `zIndex: 0`, `pointerEvents: "none"`), memberi jeda 1 tick pada pergantian `setActiveSlot` sebelum slot lama ditimpa klip baru, memperbaiki fallback otomatis saat `videoWidth === 0` (`onLoadedData`) atau file proxy hilang (`handleVideoDecodeError`), menyamakan dukungan audio pada slot B (`slotBIsActive`), serta mencegah loop seek saat audio lebih panjang dari klip video.
+- **Auto Hapus Cache Saat Startup/Restart & Aplikasi Ditutup**: Menambahkan `clear_runtime_cache_on_lifecycle` dan `clear_temp_subtitle_files` di `env_manager.rs` yang dipanggil pada hook `.setup(...)` dan `tauri::RunEvent::Exit` di `lib.rs` untuk membersihkan seluruh cache sementara (`scenes`, `vision`, `thumbs`, `proxies`, `whisper`, `subs_*`, `autocut_subs_*.ass`) dengan tetap melindungi file `cache/visuals` yang masih dipakai oleh `autosave.autocut.json` serta menangani thumbnail kosong secara bersih di `LeftMediaPanel.tsx` dan `BottomMagneticTimeline.tsx`.
+
 ## [v1.4.4] - 2026-12-12
 ### Pembaruan Utama
 - **Perbaikan CPU Tinggi 99% & Kebocoran Proses `llama-server` Saat Idle**: Memperbaiki `shutdown_ollama_daemon` di `env_manager.rs` agar memanggil `kill_pid_tree` (menghentikan induk `ollama.exe` beserta anak proses `llama-server.exe`) serta menambahkan `cleanup_orphan_llama_servers` berbasis `sysinfo::System` saat shutdown maupun sebelum memulai `ollama serve`.

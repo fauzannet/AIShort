@@ -831,6 +831,9 @@ export const LeftMediaPanel: React.FC = () => {
                           <img
                             src={convertFileSrc(video.thumbnailPath)}
                             alt={video.name}
+                            onError={(e) => {
+                              e.currentTarget.style.display = "none";
+                            }}
                             className="h-full w-full object-cover"
                           />
                         ) : (
@@ -953,6 +956,9 @@ export const LeftMediaPanel: React.FC = () => {
                           <img
                             src={convertFileSrc(video.thumbnailPath)}
                             alt={video.name}
+                            onError={(e) => {
+                              e.currentTarget.style.display = "none";
+                            }}
                             className="h-full w-full object-cover"
                           />
                         )}

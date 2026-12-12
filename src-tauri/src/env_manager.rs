@@ -1728,6 +1728,67 @@ pub fn get_cache_size(app: AppHandle, state: State<'_, AppState>) -> Result<u64,
     Ok(dir_size_bytes(&storage_root.join("cache")))
 }
 
+fn clear_temp_subtitle_files() {
+    let temp_dir = std::env::temp_dir();
+    if let Ok(entries) = fs::read_dir(&temp_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("autocut_subs_") && name.ends_with(".ass") {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn clear_runtime_cache_on_lifecycle(app: &AppHandle, state: &AppState) {
+    if let Ok(storage_root) = get_storage_root(app, state) {
+        let draft_raw = fs::read_to_string(storage_root.join("autosave.autocut.json"))
+            .unwrap_or_default()
+            .to_lowercase();
+        let cache_dir = storage_root.join("cache");
+        if cache_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&cache_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let dir_name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if p.is_dir() && dir_name == "visuals" && !draft_raw.trim().is_empty() {
+                        if let Ok(vis_entries) = fs::read_dir(&p) {
+                            for ve in vis_entries.flatten() {
+                                let vp = ve.path();
+                                let fname = vp
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                if fname.is_empty() || !draft_raw.contains(&fname) {
+                                    if vp.is_dir() {
+                                        let _ = fs::remove_dir_all(&vp);
+                                    } else {
+                                        let _ = fs::remove_file(&vp);
+                                    }
+                                }
+                            }
+                        }
+                    } else if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+    clear_temp_subtitle_files();
+}
+
 #[tauri::command]
 pub fn clear_cache(
     app: AppHandle,
@@ -1796,19 +1857,36 @@ pub fn clear_cache(
         }
     }
 
-    for sub in ["whisper", "proxies"] {
+    for sub in ["whisper", "proxies", "vision"] {
         let sub_dir = cache_dir.join(sub);
         if sub_dir.exists() {
             if let Ok(entries) = fs::read_dir(&sub_dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
-                    if !keep_set.contains(&p.to_string_lossy().to_lowercase()) {
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else if !keep_set.contains(&p.to_string_lossy().to_lowercase()) {
                         let _ = fs::remove_file(&p);
                     }
                 }
             }
         }
     }
+
+    if let Ok(entries) = fs::read_dir(&cache_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("subs_") {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    clear_temp_subtitle_files();
 
     Ok(dir_size_bytes(&cache_dir))
 }

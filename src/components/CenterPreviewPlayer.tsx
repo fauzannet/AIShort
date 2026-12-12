@@ -79,12 +79,11 @@ function getClipCssStyle(
 
   return {
     opacity,
-    willChange: "transform, opacity",
     transform: hasCustomTransform
       ? `translate(${(-panX * 18).toFixed(2)}%, ${(-panY * 18).toFixed(
           2
-        )}%) scale(${zoom.toFixed(2)}) scaleX(${flipX}) rotate(${rot}deg) translateZ(0)`
-      : "translateZ(0)",
+        )}%) scale(${zoom.toFixed(2)}) scaleX(${flipX}) rotate(${rot}deg)`
+      : undefined,
     filter: filterMap[preset],
   };
 }
@@ -96,11 +95,7 @@ function mergeTransitionStyle(
   zIndex: number
 ): React.CSSProperties {
   const base = getClipCssStyle(clip, layerStyle.opacity !== undefined ? Number(layerStyle.opacity) : fallbackOpacity);
-  const baseXform =
-    layerStyle.transform && base.transform === "translateZ(0)"
-      ? undefined
-      : base.transform;
-  const combinedTransform = [layerStyle.transform, baseXform]
+  const combinedTransform = [layerStyle.transform, base.transform]
     .filter(Boolean)
     .join(" ");
   const combinedFilter = [layerStyle.filter, base.filter]
@@ -109,7 +104,6 @@ function mergeTransitionStyle(
   return {
     ...base,
     ...layerStyle,
-    willChange: "transform, opacity",
     transform: combinedTransform || undefined,
     filter: combinedFilter || undefined,
     zIndex,
@@ -647,7 +641,12 @@ export const CenterPreviewPlayer: React.FC = () => {
       setActiveSlot("A");
     }
     vidB?.pause();
-    syncElementSource(vidA, rawTargetPath, currentTime, true);
+    const changed = syncElementSource(vidA, rawTargetPath, currentTime, true);
+    if (!changed && !isPlaying && vidA.readyState >= 1 && !vidA.seeking) {
+      if (Math.abs(vidA.currentTime - currentTime) > 0.05) {
+        vidA.currentTime = currentTime;
+      }
+    }
   }, [previewMode, rawTargetPath, activeSlot]);
 
   useEffect(() => {
@@ -657,25 +656,27 @@ export const CenterPreviewPlayer: React.FC = () => {
     const vidB = videoBRef.current;
     if (!vidA || !vidB) return;
 
-    let currentSlot = activeSlot;
-    if (slotClipIdRef.current[currentSlot] !== activeClip.id) {
-      const otherSlot = currentSlot === "A" ? "B" : "A";
+    if (slotClipIdRef.current[activeSlot] !== activeClip.id) {
+      const otherSlot = activeSlot === "A" ? "B" : "A";
       if (slotClipIdRef.current[otherSlot] === activeClip.id) {
-        currentSlot = otherSlot;
         setActiveSlot(otherSlot);
-      } else {
-        slotClipIdRef.current[currentSlot] = activeClip.id;
+        return;
       }
+      slotClipIdRef.current[activeSlot] = activeClip.id;
     }
 
-    const activeEl = currentSlot === "A" ? vidA : vidB;
-    const standbyEl = currentSlot === "A" ? vidB : vidA;
-    const standbySlot = currentSlot === "A" ? "B" : "A";
+    const activeEl = activeSlot === "A" ? vidA : vidB;
+    const standbyEl = activeSlot === "A" ? vidB : vidA;
+    const standbySlot = activeSlot === "A" ? "B" : "A";
 
     const activeSpeed = activeClip.speed ?? 1;
-    const targetOffset =
+    const rawOffset =
       activeClip.sourceStart +
-      Math.max(0, currentTime - activeClip.timelineStart) * activeSpeed;
+      Math.max(0, Math.min(activeClip.duration, currentTime - activeClip.timelineStart)) * activeSpeed;
+    const targetOffset =
+      Number.isFinite(activeEl.duration) && activeEl.duration > 0.08
+        ? Math.min(rawOffset, activeEl.duration - 0.04)
+        : rawOffset;
     const previewPath = resolvePreviewMediaPath(
       activeClip.videoId,
       activeClip.sourcePath,
@@ -745,7 +746,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     const vidB = videoBRef.current;
 
     if (previewMode === "raw") {
-      if (vidA && rawVideoSrc && !isPlaying) {
+      if (vidA && rawVideoSrc && !isPlaying && vidA.readyState >= 1 && !vidA.seeking) {
         if (Math.abs(vidA.currentTime - currentTime) > 0.05) {
           vidA.currentTime = currentTime;
         }
@@ -763,9 +764,14 @@ export const CenterPreviewPlayer: React.FC = () => {
     const standbyEl = activeSlot === "A" ? vidB : vidA;
 
     if (isPlaying) {
+      const pastClipEnd = activeClip ? currentTime >= activeClip.timelineEnd : false;
       if (activeEl && activeClip) {
-        activeEl.setAttribute("data-auto-play", "1");
-        if (activeEl.paused) {
+        activeEl.setAttribute("data-auto-play", pastClipEnd ? "0" : "1");
+        if (pastClipEnd) {
+          if (!activeEl.paused) {
+            activeEl.pause();
+          }
+        } else if (activeEl.paused) {
           void activeEl.play().catch(() => {});
         }
       }
@@ -895,6 +901,7 @@ export const CenterPreviewPlayer: React.FC = () => {
   };
 
   const handleVideoDecodeError = (slot: "A" | "B") => {
+    const slotEl = slot === "A" ? videoARef.current : videoBRef.current;
     const targetVideoId =
       previewMode === "raw"
         ? activeRawVideo?.id
@@ -909,6 +916,15 @@ export const CenterPreviewPlayer: React.FC = () => {
           : clipForSlotB?.sourcePath;
     if (!targetVideoId || !targetOrigPath) return;
     const existingProxy = rawVideos.find((v) => v.id === targetVideoId)?.proxyPath;
+    const loadedSrc = slotEl?.getAttribute("data-src") ?? "";
+    if (existingProxy && loadedSrc === existingProxy) {
+      proxyRequestingRef.current.delete(targetVideoId);
+      useEditorStore.getState().setVideoProxyPath(targetVideoId, "");
+      if (slotEl) {
+        slotEl.removeAttribute("data-src");
+      }
+      return;
+    }
     if (existingProxy || proxyRequestingRef.current.has(targetVideoId)) return;
     proxyRequestingRef.current.add(targetVideoId);
     setConvertingPreviewLabel("Mengonversi video ke preview H.264...");
@@ -920,6 +936,7 @@ export const CenterPreviewPlayer: React.FC = () => {
         setConvertingPreviewLabel(null);
       })
       .catch(() => {
+        proxyRequestingRef.current.delete(targetVideoId);
         setConvertingPreviewLabel(null);
       });
   };
@@ -1158,28 +1175,53 @@ export const CenterPreviewPlayer: React.FC = () => {
   const slotAIsActive = previewMode === "raw" || activeSlot === "A";
   const slotBIsActive = previewMode !== "raw" && activeSlot === "B";
   const inTransition = previewMode === "timeline" && boundaryTransition.progress > 0;
-  const styleSlotA =
+  const styleSlotA: React.CSSProperties =
     previewMode === "raw"
-      ? getClipCssStyle(clipForSlotA, 1)
+      ? {
+          ...getClipCssStyle(clipForSlotA, 1),
+          visibility: "visible",
+          zIndex: 2,
+        }
       : slotAIsActive
-        ? mergeTransitionStyle(clipForSlotA, inTransition ? transFrame.outgoing : { opacity: 1 }, 1, 1)
-        : mergeTransitionStyle(
-            clipForSlotA,
-            inTransition ? transFrame.incoming : { opacity: 0 },
-            inTransition ? 1 : 0,
-            inTransition ? 2 : 0
-          );
-  const styleSlotB =
+        ? {
+            ...mergeTransitionStyle(clipForSlotA, inTransition ? transFrame.outgoing : { opacity: 1 }, 1, 2),
+            visibility: "visible",
+          }
+        : inTransition
+          ? {
+              ...mergeTransitionStyle(clipForSlotA, transFrame.incoming, 1, 3),
+              visibility: "visible",
+            }
+          : {
+              opacity: 0,
+              visibility: "hidden",
+              zIndex: 0,
+              pointerEvents: "none",
+            };
+  const styleSlotB: React.CSSProperties =
     previewMode === "raw"
-      ? getClipCssStyle(clipForSlotB, 0)
+      ? {
+          opacity: 0,
+          visibility: "hidden",
+          zIndex: 0,
+          pointerEvents: "none",
+        }
       : slotBIsActive
-        ? mergeTransitionStyle(clipForSlotB, inTransition ? transFrame.outgoing : { opacity: 1 }, 1, 1)
-        : mergeTransitionStyle(
-            clipForSlotB,
-            inTransition ? transFrame.incoming : { opacity: 0 },
-            inTransition ? 1 : 0,
-            inTransition ? 2 : 0
-          );
+        ? {
+            ...mergeTransitionStyle(clipForSlotB, inTransition ? transFrame.outgoing : { opacity: 1 }, 1, 2),
+            visibility: "visible",
+          }
+        : inTransition
+          ? {
+              ...mergeTransitionStyle(clipForSlotB, transFrame.incoming, 1, 3),
+              visibility: "visible",
+            }
+          : {
+              opacity: 0,
+              visibility: "hidden",
+              zIndex: 0,
+              pointerEvents: "none",
+            };
 
   return (
     <section
@@ -1376,20 +1418,32 @@ export const CenterPreviewPlayer: React.FC = () => {
             <>
               <video
                 ref={videoARef}
-                muted={previewMode === "timeline" ? (clipForSlotA?.muted ?? true) : false}
+                muted={previewMode === "timeline" ? (slotAIsActive ? (clipForSlotA?.muted ?? true) : true) : false}
                 playsInline
                 preload="auto"
-                onLoadedData={() => setConvertingPreviewLabel(null)}
+                onLoadedData={(e) => {
+                  setConvertingPreviewLabel(null);
+                  const v = e.currentTarget;
+                  if (v.videoWidth === 0 || v.videoHeight === 0) {
+                    handleVideoDecodeError("A");
+                  }
+                }}
                 onError={() => handleVideoDecodeError("A")}
                 style={styleSlotA}
                 className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
               />
               <video
                 ref={videoBRef}
-                muted
+                muted={previewMode === "timeline" ? (slotBIsActive ? (clipForSlotB?.muted ?? true) : true) : true}
                 playsInline
                 preload="auto"
-                onLoadedData={() => setConvertingPreviewLabel(null)}
+                onLoadedData={(e) => {
+                  setConvertingPreviewLabel(null);
+                  const v = e.currentTarget;
+                  if (v.videoWidth === 0 || v.videoHeight === 0) {
+                    handleVideoDecodeError("B");
+                  }
+                }}
                 onError={() => handleVideoDecodeError("B")}
                 style={styleSlotB}
                 className={`absolute inset-0 h-full w-full ${mediaFitClass}`}

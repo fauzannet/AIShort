@@ -2716,6 +2716,9 @@ export const BottomMagneticTimeline: React.FC = () => {
                             alt={clip.label}
                             loading="lazy"
                             decoding="async"
+                            onError={(e) => {
+                              e.currentTarget.style.display = "none";
+                            }}
                             className="absolute inset-0 h-full w-full object-cover opacity-30 pointer-events-none"
                           />
                         )}
