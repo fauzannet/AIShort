@@ -2,6 +2,11 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.4] - 2026-12-12
+### Pembaruan Utama
+- **Perbaikan CPU Tinggi 99% & Kebocoran Proses `llama-server` Saat Idle**: Memperbaiki `shutdown_ollama_daemon` di `env_manager.rs` agar memanggil `kill_pid_tree` (menghentikan induk `ollama.exe` beserta anak proses `llama-server.exe`) serta menambahkan `cleanup_orphan_llama_servers` berbasis `sysinfo::System` saat shutdown maupun sebelum memulai `ollama serve`.
+- **Optimasi VRAM 4 GB Untuk Model Lokal (`qwen3:4b`)**: Menambahkan konfigurasi environment `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`, dan `OLLAMA_KEEP_ALIVE=2m` pada `ensure_ollama_daemon_running` agar pemakaian VRAM KV cache lebih hemat dan model lebih muat penuh di GPU dibanding tumpah ke CPU.
+
 ## [v1.4.3] - 2026-12-12
 ### Pembaruan Utama
 - **Perbaikan Auto Image & Suggest Word Sebagai Patokan Tambahan**: Menghapus bypass `use_fast_suggest_only` di `visual_sfx_engine.rs` agar ekstraksi AI (`extract_keywords_with_ollama`) tetap berjalan berapapun jumlah Suggest Word yang dimasukkan dan tetap menambahkan entitas visual penting lain di transkrip, menambahkan pass fallback kata benda huruf kecil di `fallback_extract_keywords`, memperlonggar pencocokan & clamp timing, menambah retry kata inti, menaikkan timeout pencarian ke `6000ms`, dan menyimpan cadangan kandidat (`append_visual_cue_with_sfx`) agar tidak menghasilkan `0` gambar.

@@ -270,13 +270,45 @@ pub fn create_tokio_command<S: AsRef<std::ffi::OsStr>>(program: S) -> tokio::pro
     cmd
 }
 
+fn cleanup_orphan_llama_servers() {
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let mut has_live_ollama = false;
+    let mut orphan_llama_pids = Vec::new();
+    for (pid, proc_info) in sys.processes() {
+        let name_low = proc_info.name().to_string_lossy().to_lowercase();
+        let exe_low = proc_info
+            .exe()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if (name_low == "ollama" || name_low == "ollama.exe")
+            && (exe_low.contains("autocutdata") || exe_low.contains("aishort") || exe_low.is_empty())
+        {
+            has_live_ollama = true;
+        }
+        if name_low.starts_with("llama-server")
+            && (exe_low.contains("autocutdata") || exe_low.contains("aishort"))
+        {
+            orphan_llama_pids.push(pid.as_u32());
+        }
+    }
+    if !has_live_ollama {
+        for pid in orphan_llama_pids {
+            kill_pid_tree(pid);
+        }
+    }
+}
+
 pub fn shutdown_ollama_daemon(state: &AppState) {
     if let Ok(mut guard) = state.ollama_child.lock() {
         if let Some(mut child) = guard.take() {
+            let pid = child.id();
+            kill_pid_tree(pid);
             let _ = child.kill();
             let _ = child.wait();
         }
     }
+    cleanup_orphan_llama_servers();
 }
 
 fn exe_suffix() -> &'static str {
@@ -801,6 +833,7 @@ pub async fn ensure_ollama_daemon_running(
     }
 
     if !already_running_child {
+        cleanup_orphan_llama_servers();
         let stdout_stdio = fs::File::create(&log_path)
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
@@ -817,6 +850,9 @@ pub async fn ensure_ollama_daemon_running(
             .env("OLLAMA_MODELS", models_dir)
             .env("OLLAMA_FLASH_ATTENTION", "1")
             .env("OLLAMA_KV_CACHE_TYPE", "q8_0")
+            .env("OLLAMA_NUM_PARALLEL", "1")
+            .env("OLLAMA_MAX_LOADED_MODELS", "1")
+            .env("OLLAMA_KEEP_ALIVE", "2m")
             .stdin(Stdio::null())
             .stdout(stdout_stdio)
             .stderr(stderr_stdio)
