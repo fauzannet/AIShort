@@ -1759,7 +1759,9 @@ pub fn clear_runtime_cache_on_lifecycle(app: &AppHandle, state: &AppState) {
                         .and_then(|n| n.to_str())
                         .unwrap_or("")
                         .to_lowercase();
-                    if p.is_dir() && dir_name == "visuals" && !draft_raw.trim().is_empty() {
+                    if p.is_dir() && dir_name == "whisper" {
+                        continue;
+                    } else if p.is_dir() && dir_name == "visuals" && !draft_raw.trim().is_empty() {
                         if let Ok(vis_entries) = fs::read_dir(&p) {
                             for ve in vis_entries.flatten() {
                                 let vp = ve.path();

@@ -2333,74 +2333,78 @@ pub async fn generate_auto_subtitles(
         }
     }
 
-    if let Some(dir_model) = request.director_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !cues.is_empty() && !cancel_tok.is_cancelled() {
-            let _ = app.emit(
-                "subtitle-progress",
-                SubtitleProgressEvent {
-                    pct: 92,
-                    message: "Menyempurnakan ejaan caption dengan AI...".to_string(),
-                    speed_mbps: None,
-                    downloaded_bytes: None,
-                    total_bytes: None,
-                    done: false,
-                    error: None,
-                },
-            );
-            let pairs: Vec<(usize, String)> = cues
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i, c.text.clone()))
-                .collect();
-            let clean_terms: Vec<String> = request
-                .suggested_words
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let base_rules = request.director_rules.as_deref().unwrap_or("").trim();
-            let proofread_rules = if clean_terms.is_empty() {
-                base_rules.to_string()
-            } else if base_rules.is_empty() {
-                format!("Mandatory exact spelling terms: {}", clean_terms.join(", "))
-            } else {
-                format!("{base_rules}. Mandatory exact spelling terms: {}", clean_terms.join(", "))
-            };
-            let fixed_map = proofread_subtitle_cues_with_ai(
-                &pairs,
-                dir_model,
-                &proofread_rules,
-                request.ai_config.as_ref(),
-                Some(&cancel_tok),
-                Some(&app),
-            )
-            .await;
-            for (idx, fixed_text) in fixed_map {
-                if let Some(cue) = cues.get_mut(idx) {
-                    let old_len = cue.text.split_whitespace().count();
-                    let tokens: Vec<String> = fixed_text
-                        .split_whitespace()
-                        .map(|w| w.to_string())
-                        .collect();
-                    if !tokens.is_empty()
-                        && tokens.len() <= old_len + 2
-                        && tokens.len() + 2 >= old_len
-                    {
-                        if tokens.len() == cue.words.len() {
-                            for (w, new_tok) in cue.words.iter_mut().zip(tokens.iter()) {
-                                w.word = new_tok.clone();
+    let clean_terms: Vec<String> = request
+        .suggested_words
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let base_rules = request.director_rules.as_deref().unwrap_or("").trim();
+    let should_ai_proofread = !clean_terms.is_empty() || !base_rules.is_empty();
+
+    if should_ai_proofread {
+        if let Some(dir_model) = request.director_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !cues.is_empty() && !cancel_tok.is_cancelled() {
+                let _ = app.emit(
+                    "subtitle-progress",
+                    SubtitleProgressEvent {
+                        pct: 92,
+                        message: "Menyempurnakan ejaan caption dengan AI...".to_string(),
+                        speed_mbps: None,
+                        downloaded_bytes: None,
+                        total_bytes: None,
+                        done: false,
+                        error: None,
+                    },
+                );
+                let pairs: Vec<(usize, String)> = cues
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, c.text.clone()))
+                    .collect();
+                let proofread_rules = if clean_terms.is_empty() {
+                    base_rules.to_string()
+                } else if base_rules.is_empty() {
+                    format!("Mandatory exact spelling terms: {}", clean_terms.join(", "))
+                } else {
+                    format!("{base_rules}. Mandatory exact spelling terms: {}", clean_terms.join(", "))
+                };
+                let fixed_map = proofread_subtitle_cues_with_ai(
+                    &pairs,
+                    dir_model,
+                    &proofread_rules,
+                    request.ai_config.as_ref(),
+                    Some(&cancel_tok),
+                    Some(&app),
+                )
+                .await;
+                for (idx, fixed_text) in fixed_map {
+                    if let Some(cue) = cues.get_mut(idx) {
+                        let old_len = cue.text.split_whitespace().count();
+                        let tokens: Vec<String> = fixed_text
+                            .split_whitespace()
+                            .map(|w| w.to_string())
+                            .collect();
+                        if !tokens.is_empty()
+                            && tokens.len() <= old_len + 2
+                            && tokens.len() + 2 >= old_len
+                        {
+                            if tokens.len() == cue.words.len() {
+                                for (w, new_tok) in cue.words.iter_mut().zip(tokens.iter()) {
+                                    w.word = new_tok.clone();
+                                }
+                            } else {
+                                cue.words = redistribute_proofread_words(
+                                    &cue.words,
+                                    &tokens,
+                                    cue.timeline_start,
+                                    cue.timeline_end,
+                                );
                             }
-                        } else {
-                            cue.words = redistribute_proofread_words(
-                                &cue.words,
-                                &tokens,
-                                cue.timeline_start,
-                                cue.timeline_end,
-                            );
+                            cue.text = tokens.join(" ");
                         }
-                        cue.text = tokens.join(" ");
                     }
                 }
             }

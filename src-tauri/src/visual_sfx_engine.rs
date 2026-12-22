@@ -1201,10 +1201,10 @@ async fn extract_keywords_with_ollama(
     };
     let scene_block = build_scene_context_block(video_clips);
     let active_span = (max_tl_end - min_start_sec).max(6.0);
-    let extra_target = clean_suggested.len().saturating_add(4);
-    let max_suggestions = ((active_span / 3.8).round() as usize)
-        .clamp(5, 12)
-        .max(extra_target.min(16));
+    let extra_target = clean_suggested.len().saturating_add(3);
+    let max_suggestions = ((active_span / 5.5).round() as usize)
+        .clamp(4, 9)
+        .max(extra_target.min(12));
     let time_rule = if min_start_sec > 0.5 {
         format!(
             "DILARANG KERAS memilih segmen di {min_start_sec:.0} detik pertama (< {min_start_sec:.1}s / zona INTRO). HANYA pilih anchor pada detik >= {min_start_sec:.1}s sampai {max_tl_end:.1}s!"
@@ -1291,7 +1291,7 @@ async fn extract_keywords_with_ollama(
         }
     } else {
         let is_thinking = is_thinking_model_name(model_name);
-        let ctx_size = UNIFIED_OLLAMA_NUM_CTX;
+        let ctx_size = 2048;
 
         for use_json_format in [true, false] {
             if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
@@ -1307,7 +1307,7 @@ async fn extract_keywords_with_ollama(
                 "options": {
                     "temperature": 0.15,
                     "num_ctx": ctx_size,
-                    "num_predict": 650
+                    "num_predict": 520
                 }
             });
             if is_thinking {
@@ -2984,13 +2984,20 @@ async fn search_candidates_for_query(
     merged.sort_by(|a, b| b.score.cmp(&a.score));
     let merged = diversify_ranked_hits(merged);
 
-    let slice_len = merged.len().min((limit * 2 + 2).min(18));
+    let is_fast_batch = limit <= 5;
+    let slice_len = merged.len().min(if is_fast_batch {
+        (limit * 2 + 2).min(12)
+    } else {
+        (limit * 2 + 2).min(18)
+    });
+    let dl_item_ms = if is_fast_batch { 3200 } else { 4200 };
+    let dl_deadline_ms = if is_fast_batch { 4200 } else { 6000 };
     let mut dl_tasks: FuturesUnordered<_> = merged[..slice_len]
         .iter()
         .enumerate()
         .map(|(rank_idx, hit)| async move {
             let res = tokio::time::timeout(
-                Duration::from_millis(4200),
+                Duration::from_millis(dl_item_ms),
                 download_and_normalize_image(client, ffmpeg_bin, visual_cache_dir, hit),
             )
             .await
@@ -3001,7 +3008,7 @@ async fn search_candidates_for_query(
         .collect();
 
     let mut collected: Vec<(usize, VisualCandidate)> = Vec::with_capacity(limit);
-    let dl_deadline = tokio::time::sleep(Duration::from_millis(6000));
+    let dl_deadline = tokio::time::sleep(Duration::from_millis(dl_deadline_ms));
     tokio::pin!(dl_deadline);
     loop {
         if collected.len() >= limit {
@@ -3203,6 +3210,7 @@ async fn rerank_grid_with_vision(
     vision_model: &str,
     grid_path: &Path,
     panel_count: usize,
+    panel_labels: &[String],
     keyword: &str,
     context_sentence: &str,
     topic: &str,
@@ -3216,9 +3224,14 @@ async fn rerank_grid_with_vision(
     } else {
         format!(" Video topic: \"{}\".", topic.trim())
     };
-    let system_prompt = "You compare candidate photos in a 2x2 grid (1=TOP-LEFT, 2=TOP-RIGHT, 3=BOTTOM-LEFT, 4=BOTTOM-RIGHT). Pick the panel whose subject best fits the keyword/context; normal or non-HD web photos are acceptable as long as relevant. Only mark text_heavy_indices or score 1-2 for cluttered watermarked stock grids or completely off-topic text banners. Reply JSON only: {\"best_index\":1,\"scores\":[8,6,5,4],\"text_heavy_indices\":[],\"is_any_relevant\":true}";
+    let labels_hint = if panel_labels.is_empty() {
+        String::new()
+    } else {
+        format!("\nPanel titles:\n{}", panel_labels.join("\n"))
+    };
+    let system_prompt = "You compare candidate photos in a 2x2 grid (1=TOP-LEFT, 2=TOP-RIGHT, 3=BOTTOM-LEFT, 4=BOTTOM-RIGHT). Pick the clean real photo or factual map whose visual subject AND title best match the keyword/context. Penalize logos, text banners, stock watermark collages, or off-topic portraits (put them in text_heavy_indices or score 1-3). Reply JSON only: {\"best_index\":1,\"scores\":[8,6,5,4],\"text_heavy_indices\":[],\"is_any_relevant\":true}";
     let prompt = format!(
-        "Compare panels 1..{panel_count} for \"{keyword}\" in spoken context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\"."
+        "Compare panels 1..{panel_count} for \"{keyword}\" in spoken context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\".{labels_hint}"
     );
 
     let raw_text = if is_openai_provider(ai_config) {
@@ -3268,8 +3281,8 @@ async fn rerank_grid_with_vision(
             "keep_alive": "5m",
             "options": {
                 "temperature": 0.1,
-                "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
-                "num_predict": if is_thinking { 120 } else { 95 }
+                "num_ctx": 2048,
+                "num_predict": if is_thinking { 105 } else { 90 }
             }
         });
         if is_thinking {
@@ -3288,7 +3301,7 @@ async fn rerank_grid_with_vision(
             "/api/generate",
             &payload,
             vision_model,
-            Some(18),
+            Some(16),
             cancel,
             live_ctx,
         )
@@ -3376,11 +3389,21 @@ async fn rerank_candidates_with_vision(
         if let Some(grid_path) =
             compose_vision_comparison_grid(ffmpeg_bin, visual_cache_dir, &candidates).await
         {
+            let panel_labels: Vec<String> = candidates
+                .iter()
+                .take(panel_count)
+                .enumerate()
+                .map(|(i, c)| {
+                    let t: String = c.title.chars().take(65).collect();
+                    format!("{}. {} ({})", i + 1, t, c.source_name)
+                })
+                .collect();
             let grid_res = rerank_grid_with_vision(
                 client,
                 vision_model,
                 &grid_path,
                 panel_count,
+                &panel_labels,
                 keyword,
                 context_sentence,
                 topic,
@@ -4102,9 +4125,13 @@ pub async fn generate_visual_sfx_overlays(
     }
     merge_suggested_keyword_plans(&request.cues, &suggested_list, &mut plans, min_start_sec);
     let non_suggested_count = plans.iter().filter(|p| !p.is_user_suggested).count();
-    if plans.is_empty() || non_suggested_count < 2 {
+    if plans.is_empty() || non_suggested_count == 0 {
         let extra_fb = fallback_extract_keywords(&request.cues, min_start_sec);
+        let mut added_fb = 0usize;
         for fb in extra_fb {
+            if added_fb >= 3 && !plans.is_empty() {
+                break;
+            }
             let fb_fold = fold_latin_accents(&fb.keyword).to_lowercase();
             let fb_toks = concept_tokens(&fb.keyword);
             let dup = plans.iter().any(|p| {
@@ -4119,6 +4146,7 @@ pub async fn generate_visual_sfx_overlays(
             });
             if !dup {
                 plans.push(fb);
+                added_fb += 1;
             }
         }
     }
@@ -4224,8 +4252,8 @@ pub async fn generate_visual_sfx_overlays(
 
     let active_span = (max_tl_end - min_start_sec).max(4.0);
     let user_sug_count = matched.iter().filter(|m| m.is_user_suggested).count();
-    let base_cap = ((active_span / 3.8).round() as usize).clamp(5, 14);
-    let max_items = base_cap.max((user_sug_count + 4).min(18));
+    let base_cap = ((active_span / 5.5).round() as usize).clamp(4, 9);
+    let max_items = base_cap.max((user_sug_count + 3).min(12));
     if matched.len() > max_items {
         matched.sort_by(|a, b| {
             b.is_user_suggested
@@ -4261,7 +4289,7 @@ pub async fn generate_visual_sfx_overlays(
     }
 
     let total_plans = resolved_windows.len().max(1);
-    let cand_limit = 9;
+    let cand_limit = 5;
 
     emit_visual_progress(
         &app,
@@ -4358,7 +4386,7 @@ pub async fn generate_visual_sfx_overlays(
             .filter(|c| !used_urls.contains(&c.image_url))
             .collect();
         let mut tried_fallback = false;
-        if cands.len() < cand_limit {
+        if cands.len() < 2 {
             if let Some(ref fq) = plan.fallback_query {
                 tried_fallback = true;
                 let mut ex = used_urls.clone();
@@ -4385,7 +4413,7 @@ pub async fn generate_visual_sfx_overlays(
                 cands.truncate(cand_limit);
             }
         }
-        if cands.len() < cand_limit && plan.search_query != plan.keyword {
+        if cands.len() < 2 && plan.search_query != plan.keyword {
             let mut ex = used_urls.clone();
             for cur in &cands {
                 ex.insert(cur.image_url.clone());
@@ -4508,7 +4536,7 @@ pub async fn generate_visual_sfx_overlays(
             let mut final_best_score = best_score;
             let mut final_best_rel = best_rel;
 
-            if eval_ok && !best_rel && best_score < 3.0 && !tried_fallback {
+            if eval_ok && !best_rel && best_score < 2.2 && !tried_fallback {
                 let retry_q = plan
                     .fallback_query
                     .as_deref()

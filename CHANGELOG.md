@@ -2,6 +2,12 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.6] - 2026-12-22
+### Pembaruan Utama
+- **Percepatan Pipeline Auto-Cut & Director (`qwen3:4b` + `qwen3-vl:2b`) Hingga < 10 Menit**: Mengaktifkan `"think": false` pada `generate_storyline_json`, meringkas kandidat Director (`18–28` kandidat paling relevan dengan `54` karakter deskripsi & `3` keyword teratas) pada `num_ctx: 2048` & `dir_predict: 550–1050` agar `qwen3:4b` muat penuh di VRAM 4 GB, memperkecil strip Vision 3-panel menjadi `160×160` (`480×160`) dengan `vision_predict: 150`, serta memfokuskan pre-seleksi adegan dinamis (`max_scenes_per_video` adaptif `2–6`, ambang `sc < 0.28`).
+- **Auto Image Lebih Pintar & Lebih Cepat**: Menurunkan jumlah unduhan kandidat per kata dari `9` ke `5` (selaras panel grid `2×2` + cadangan) dengan retry fallback hanya jika kandidat `< 2`, menyisipkan judul & sumber masing-masing panel ke prompt `rerank_grid_with_vision` pada `num_ctx: 2048` agar `qwen3-vl:2b` menilai gambar + teks secara akurat, menaikkan fokus seleksi ke `4–9` momen utama (atau `+3` di atas Suggest Word), serta membatasi fallback generik agar tidak merusak pilihan AI.
+- **Optimasi Auto Caption Whisper**: Menjalankan `proofread_subtitle_cues_with_ai` hanya ketika user mengisi Suggest Word atau aturan konteks (`should_ai_proofread`) pada `num_ctx: 2048`, serta mempertahankan cache JSON transkrip ringan (`cache/whisper`) lintas restart sementara cache berat lainnya (`scenes`, `vision`, `thumbs`, `proxies`, `subs_*`) tetap dibersihkan otomatis.
+
 ## [v1.4.5] - 2026-12-12
 ### Pembaruan Utama
 - **Perbaikan Layar Video Preview Gelap/Hitam di WebView2**: Menghapus promosi layer paksa `willChange: "transform, opacity"` dan `translateZ(0)` pada dua `<video>` bertumpuk di `CenterPreviewPlayer.tsx`, menyembunyikan slot video tidak aktif (`visibility: "hidden"`, `zIndex: 0`, `pointerEvents: "none"`), memberi jeda 1 tick pada pergantian `setActiveSlot` sebelum slot lama ditimpa klip baru, memperbaiki fallback otomatis saat `videoWidth === 0` (`onLoadedData`) atau file proxy hilang (`handleVideoDecodeError`), menyamakan dukungan audio pada slot B (`slotBIsActive`), serta mencegah loop seek saat audio lebih panjang dari klip video.

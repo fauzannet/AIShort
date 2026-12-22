@@ -524,7 +524,7 @@ fn generate_vision_frame(
         video_path,
         timestamp,
         out_path,
-        "scale=320:320:force_original_aspect_ratio=decrease",
+        "scale=256:256:force_original_aspect_ratio=decrease",
         7,
     )
 }
@@ -585,7 +585,7 @@ fn extract_scene_visual_assets(
             .arg(video_path)
             .args([
                 "-filter_complex",
-                "[0:v]split=2[v_th][v_lm];[v_th]scale=320:320:force_original_aspect_ratio=decrease[out_th];[v_lm]scale=64:64,format=gray[out_lm];[1:v]scale=224:224:force_original_aspect_ratio=decrease,pad=224:224:(ow-iw)/2:(oh-ih)/2:color=black[a];[2:v]scale=224:224:force_original_aspect_ratio=decrease,pad=224:224:(ow-iw)/2:(oh-ih)/2:color=black[b];[3:v]scale=224:224:force_original_aspect_ratio=decrease,pad=224:224:(ow-iw)/2:(oh-ih)/2:color=black[c];[a][b][c]hstack=inputs=3[out_st]",
+                "[0:v]split=2[v_th][v_lm];[v_th]scale=256:256:force_original_aspect_ratio=decrease[out_th];[v_lm]scale=64:64,format=gray[out_lm];[1:v]scale=160:160:force_original_aspect_ratio=decrease,pad=160:160:(ow-iw)/2:(oh-ih)/2:color=black[a];[2:v]scale=160:160:force_original_aspect_ratio=decrease,pad=160:160:(ow-iw)/2:(oh-ih)/2:color=black[b];[3:v]scale=160:160:force_original_aspect_ratio=decrease,pad=160:160:(ow-iw)/2:(oh-ih)/2:color=black[c];[a][b][c]hstack=inputs=3[out_st]",
                 "-map",
                 "[out_th]",
                 "-frames:v",
@@ -602,7 +602,7 @@ fn extract_scene_visual_assets(
             .arg(video_path)
             .args([
                 "-filter_complex",
-                "[0:v]split=2[v_th][v_lm];[v_th]scale=320:320:force_original_aspect_ratio=decrease[out_th];[v_lm]scale=64:64,format=gray[out_lm]",
+                "[0:v]split=2[v_th][v_lm];[v_th]scale=256:256:force_original_aspect_ratio=decrease[out_th];[v_lm]scale=64:64,format=gray[out_lm]",
                 "-map",
                 "[out_th]",
                 "-frames:v",
@@ -1866,7 +1866,7 @@ fn detect_video_scenes(
             if selected.len() >= sample_cap {
                 break;
             }
-            if selected.len() >= 2 && sc < 0.22 {
+            if selected.len() >= 2 && sc < 0.28 {
                 continue;
             }
             if !selected.iter().any(|&st| (t - st).abs() < 2.0) {
@@ -2670,13 +2670,13 @@ pub async fn auto_generate_cut(
     );
 
     let max_scenes_per_video = if request.videos.len() <= 2 {
-        8
+        6
     } else if request.videos.len() <= 4 {
-        5
-    } else if request.videos.len() <= 8 {
         4
-    } else {
+    } else if request.videos.len() <= 8 {
         3
+    } else {
+        2
     };
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
 

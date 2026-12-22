@@ -2478,7 +2478,7 @@ pub async fn analyze_frame_vision(
         } else {
             prompt.clone()
         };
-        let vision_predict = if is_thinking_vision { 360 } else { 220 };
+        let vision_predict = if is_thinking_vision { 150 } else { 140 };
 
         let keep_alive_val = if unload_after {
             serde_json::json!(0)
@@ -2495,7 +2495,7 @@ pub async fn analyze_frame_vision(
             "keep_alive": keep_alive_val,
             "options": {
                 "temperature": 0.15,
-                "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
+                "num_ctx": 2048,
                 "num_predict": vision_predict
             }
         });
@@ -3160,7 +3160,7 @@ pub async fn generate_storyline_json(
             }
         }
     }
-    let candidate_cap = (by_video.len() * 4).clamp(44, 68);
+    let candidate_cap = (by_video.len() * 3).clamp(18, 28);
     let mut rest: Vec<SceneCandidateForDirector> = candidates
         .iter()
         .filter(|c| !picked_seg_ids.contains(&c.segment_id))
@@ -3186,7 +3186,8 @@ pub async fn generate_storyline_json(
         .map(|(idx, c)| {
             let alias = idx.to_string();
             alias_to_cand.insert(alias.clone(), c);
-            let short_desc: String = c.action_description.chars().take(72).collect();
+            let short_desc: String = c.action_description.chars().take(54).collect();
+            let short_kw: Vec<&String> = c.visual_keywords.iter().take(3).collect();
             serde_json::json!({
                 "id": alias,
                 "vid": c.video_name,
@@ -3197,7 +3198,7 @@ pub async fn generate_storyline_json(
                 "hook": (c.hook_potential * 10.0).round() / 10.0,
                 "eng": (c.energy_score * 10.0).round() / 10.0,
                 "shot": c.shot_type,
-                "kw": c.visual_keywords,
+                "kw": short_kw,
                 "vibe": c.vibe_tag,
                 "role": c.suggested_role,
                 "desc": short_desc
@@ -3304,13 +3305,9 @@ pub async fn generate_storyline_json(
 
         let low_dir = model.to_lowercase();
         let is_thinking_dir = low_dir.contains("deepseek-r1") || low_dir.contains("qwen3");
-        let dir_predict = if is_thinking_dir {
-            ((recommended_clips as u64) * 36 + 1400).clamp(1800, 2800)
-        } else {
-            ((recommended_clips as u64) * 32 + 360).clamp(950, 1500)
-        };
+        let dir_predict = ((recommended_clips as u64) * 34 + 320).clamp(550, 1050);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": model,
             "system": system_prompt,
             "prompt": prompt,
@@ -3319,10 +3316,15 @@ pub async fn generate_storyline_json(
             "keep_alive": keep_alive_val,
             "options": {
                 "temperature": 0.45,
-                "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
+                "num_ctx": 2048,
                 "num_predict": dir_predict
             }
         });
+        if is_thinking_dir {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("think".to_string(), serde_json::json!(false));
+            }
+        }
 
         let live_ctx = telemetry_app.map(|a| (a, "autocut", "Director AI"));
         match run_ollama_generate_streaming_with_metrics(client, &payload, model, cancel, live_ctx).await {
@@ -3495,7 +3497,7 @@ pub async fn proofread_subtitle_cues_with_ai(
     };
     let system_prompt = "You are a bilingual Indonesian+English Whisper transcript proofreader. Fix ONLY obvious speech-to-text spelling mistakes, proper nouns (places, people, brands, foods), and natural capitalization/punctuation. Do NOT translate, paraphrase, add, or remove phrases. Keep the exact same cue idx. Reply ONLY valid JSON: {\"items\":[{\"idx\":0,\"text\":\"corrected line\"}]}";
 
-    for chunk in cues.chunks(28) {
+    for chunk in cues.chunks(36) {
         if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
             break;
         }
@@ -3558,8 +3560,8 @@ pub async fn proofread_subtitle_cues_with_ai(
                 "keep_alive": "5m",
                 "options": {
                     "temperature": 0.1,
-                    "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
-                    "num_predict": 900
+                    "num_ctx": 2048,
+                    "num_predict": 520
                 }
             });
             if is_thinking_pf {
