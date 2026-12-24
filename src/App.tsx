@@ -1,14 +1,13 @@
 import React, { Suspense, lazy, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
-  AlertCircle,
+  Activity,
   Captions,
-  Cpu,
-  Gauge,
+  ChevronDown,
   History,
   Image as ImageIcon,
   Sparkles,
-  XCircle,
+  X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { getTimelineTotalDuration, useEditorStore } from "./store/useEditorStore";
@@ -29,8 +28,8 @@ const ProcessElapsedTimer: React.FC<{ startedAt: number | null }> = ({ startedAt
   }, [startedAt]);
   if (!startedAt) return null;
   return (
-    <span className="font-mono text-[10px] text-zinc-400">
-      Berjalan {formatElapsedClock((now - startedAt) / 1000)}
+    <span className="font-mono tabular-nums text-[11px] text-zinc-500">
+      {formatElapsedClock((now - startedAt) / 1000)}
     </span>
   );
 };
@@ -106,6 +105,8 @@ export function App() {
     aiSpeedTelemetry,
     aiTelemetryHistory,
     aiProvider,
+    visionProvider,
+    directorProvider,
     selectedVisionModel,
     selectedDirectorModel,
     subtitleModelId,
@@ -152,6 +153,8 @@ export function App() {
       aiSpeedTelemetry: s.aiSpeedTelemetry,
       aiTelemetryHistory: s.aiTelemetryHistory,
       aiProvider: s.aiProvider,
+      visionProvider: s.visionProvider,
+      directorProvider: s.directorProvider,
       selectedVisionModel: s.selectedVisionModel,
       selectedDirectorModel: s.selectedDirectorModel,
       subtitleModelId: s.subtitleModelId,
@@ -294,53 +297,42 @@ export function App() {
       }
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
-      if (
-        tag === "input" ||
+      const inputType =
+        tag === "input" ? ((target as HTMLInputElement).type || "text").toLowerCase() : "";
+      const isTextEditable =
         tag === "textarea" ||
         tag === "select" ||
-        target?.isContentEditable
-      ) {
-        return;
-      }
-
-      if (e.code === "Space" || e.key === " ") {
-        const state = useEditorStore.getState();
-        if (
-          state.setupWizardOpen ||
-          state.modelManagerOpen ||
-          state.updateModalOpen ||
-          state.replaceTargetClipId !== null ||
-          state.isGeneratingCut
-        ) {
-          return;
-        }
-        e.preventDefault();
-        if (target && tag === "button") {
-          target.blur();
-        }
-        const activeRaw =
-          state.previewMode === "raw"
-            ? state.rawVideos.find((v) => v.id === state.activeRawPreviewId)
-            : null;
-        const maxDur =
-          state.previewMode === "raw" && activeRaw
-            ? activeRaw.duration
-            : getTimelineTotalDuration(
-                state.masterAudio,
-                state.audioClips,
-                state.timelineClips
-              );
-        if (maxDur <= 0) {
-          return;
-        }
-        if (!state.isPlaying && state.currentTime >= maxDur - 0.05) {
-          state.setCurrentTime(0);
-        }
-        state.setIsPlaying(!state.isPlaying);
+        target?.isContentEditable ||
+        (tag === "input" &&
+          !["range", "checkbox", "radio", "button", "submit", "reset"].includes(inputType));
+      if (isTextEditable) {
         return;
       }
 
       const lowerKey = e.key.toLowerCase();
+      const modalState = useEditorStore.getState();
+      const isModalBlocking =
+        modalState.setupWizardOpen ||
+        modalState.modelManagerOpen ||
+        modalState.exportModalOpen ||
+        modalState.updateModalOpen ||
+        modalState.replaceTargetClipId !== null;
+      if (isModalBlocking) {
+        return;
+      }
+
+      if (e.code === "Space" || e.key === " " || (!e.ctrlKey && !e.metaKey && !e.altKey && lowerKey === "k")) {
+        if (modalState.isGeneratingCut) {
+          return;
+        }
+        e.preventDefault();
+        if (target && (tag === "button" || tag === "input")) {
+          target.blur();
+        }
+        modalState.togglePlayback();
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && lowerKey === "z") {
         e.preventDefault();
         if (e.shiftKey) {
@@ -351,12 +343,32 @@ export function App() {
       } else if ((e.ctrlKey || e.metaKey) && lowerKey === "y") {
         e.preventDefault();
         redoTimeline();
+      } else if ((e.ctrlKey || e.metaKey) && lowerKey === "b") {
+        e.preventDefault();
+        splitClipAtPlayhead();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        modalState.setTimelineZoom(modalState.timelineZoom + 0.25);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "-") {
+        e.preventDefault();
+        modalState.setTimelineZoom(modalState.timelineZoom - 0.25);
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-        const state = useEditorStore.getState();
-        if (lowerKey === "s") {
+        const state = modalState;
+        const activeRaw =
+          state.previewMode === "raw"
+            ? state.rawVideos.find((v) => v.id === state.activeRawPreviewId) ?? null
+            : null;
+        const maxDur =
+          state.previewMode === "raw" && activeRaw
+            ? activeRaw.duration
+            : getTimelineTotalDuration(state.masterAudio, state.audioClips, state.timelineClips);
+        if (lowerKey === "s" && e.shiftKey) {
+          e.preventDefault();
+          state.setMagneticSnapEnabled(!state.magneticSnapEnabled);
+        } else if (lowerKey === "s") {
           e.preventDefault();
           splitClipAtPlayhead();
-        } else if (lowerKey === "a") {
+        } else if (lowerKey === "a" || lowerKey === "v") {
           e.preventDefault();
           state.setTimelineTool("select");
         } else if (lowerKey === "b") {
@@ -365,12 +377,35 @@ export function App() {
         } else if (lowerKey === "y") {
           e.preventDefault();
           state.setTimelineTool("slip");
-        } else if (lowerKey === "q") {
+        } else if (lowerKey === "q" || e.key === "[") {
           e.preventDefault();
           state.trimClipSideToPlayhead("left");
-        } else if (lowerKey === "w") {
+        } else if (lowerKey === "w" || e.key === "]") {
           e.preventDefault();
           state.trimClipSideToPlayhead("right");
+        } else if (lowerKey === "j") {
+          e.preventDefault();
+          const jump = e.shiftKey ? 5.0 : 2.0;
+          state.setCurrentTime(Math.max(0, state.currentTime - jump));
+        } else if (lowerKey === "l") {
+          e.preventDefault();
+          const jump = e.shiftKey ? 5.0 : 2.0;
+          const nextT = state.currentTime + jump;
+          state.setCurrentTime(maxDur > 0 ? Math.min(maxDur, nextT) : nextT);
+        } else if (e.key === "Home" || e.key === "ArrowUp") {
+          e.preventDefault();
+          state.setCurrentTime(0);
+        } else if (e.key === "End" || e.key === "ArrowDown") {
+          e.preventDefault();
+          if (maxDur > 0) {
+            state.setCurrentTime(maxDur);
+          }
+        } else if (e.key === "=" || e.key === "+") {
+          e.preventDefault();
+          state.setTimelineZoom(state.timelineZoom + 0.2);
+        } else if (e.key === "-") {
+          e.preventDefault();
+          state.setTimelineZoom(state.timelineZoom - 0.2);
         } else if (e.key === "Delete" || e.key === "Backspace") {
           e.preventDefault();
           if (
@@ -388,12 +423,31 @@ export function App() {
           state.toggleAudioClipMute(state.selectedAudioClipId);
         } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
           e.preventDefault();
-          const step = e.shiftKey ? 1.0 : 0.1;
-          const nextT =
+          const frameStep = 1 / Math.max(24, state.exportFps || 30);
+          const step = e.shiftKey ? 1.0 : frameStep;
+          const rawT =
             e.key === "ArrowLeft"
               ? Math.max(0, state.currentTime - step)
               : state.currentTime + step;
-          state.setCurrentTime(Math.round(nextT * 100) / 100);
+          const clampedT = maxDur > 0 ? Math.min(maxDur, rawT) : rawT;
+          state.setCurrentTime(Math.round(clampedT * 1000) / 1000);
+        }
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        const state = modalState;
+        if (state.previewMode === "timeline" && state.timelineClips.length > 0) {
+          e.preventDefault();
+          const boundaries = Array.from(
+            new Set(state.timelineClips.flatMap((c) => [c.timelineStart, c.timelineEnd]))
+          ).sort((a, b) => a - b);
+          if (e.key === "ArrowLeft") {
+            const prev = [...boundaries].reverse().find((b) => b < state.currentTime - 0.03);
+            state.setCurrentTime(prev ?? 0);
+          } else {
+            const next = boundaries.find((b) => b > state.currentTime + 0.03);
+            if (next !== undefined) {
+              state.setCurrentTime(next);
+            }
+          }
         }
       }
     };
@@ -533,89 +587,111 @@ export function App() {
             : "subtitle";
         const relevantTelemetry =
           aiSpeedTelemetry?.task === activeTask ? aiSpeedTelemetry : null;
-        const tierBadgeClass = (tier?: string) => {
-          if (!tier) return "border-zinc-600/40 bg-zinc-800/70 text-zinc-300";
+        const statusDotClass = (tier?: string) => {
+          if (!tier) return "bg-zinc-500";
           if (tier.includes("Cepat") || tier.includes("Bagus")) {
-            return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+            return "bg-emerald-400";
           }
           if (tier.includes("Menyiapkan") || tier.includes("Memuat") || tier.includes("Membaca")) {
-            return "border-sky-500/40 bg-sky-500/15 text-sky-300";
+            return "bg-sky-400";
           }
           if (tier.includes("Sedang")) {
-            return "border-amber-500/40 bg-amber-500/15 text-amber-300";
+            return "bg-amber-400";
           }
-          return "border-rose-500/40 bg-rose-500/15 text-rose-300";
+          return "bg-rose-400";
         };
-        const inspectorBtnTone = !relevantTelemetry
-          ? "border-amber-400/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
-          : relevantTelemetry.speedTier.includes("Menyiapkan") ||
-              relevantTelemetry.speedTier.includes("Memuat") ||
-              relevantTelemetry.speedTier.includes("Membaca")
-            ? "border-sky-400/45 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25"
-            : relevantTelemetry.speedTier.includes("Lambat")
-              ? "border-rose-400/50 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
-              : relevantTelemetry.speedTier.includes("Sedang")
-                ? "border-amber-400/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
-                : "border-emerald-400/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25";
+        const statusTextClass = (tier?: string) => {
+          if (!tier) return "text-zinc-400";
+          if (tier.includes("Cepat") || tier.includes("Bagus")) {
+            return "text-emerald-400";
+          }
+          if (tier.includes("Menyiapkan") || tier.includes("Memuat") || tier.includes("Membaca")) {
+            return "text-sky-400";
+          }
+          if (tier.includes("Sedang")) {
+            return "text-amber-300";
+          }
+          return "text-rose-400";
+        };
+
+        const activeVisionMode = visionProvider ?? aiProvider;
+        const activeDirectorMode = directorProvider ?? aiProvider;
 
         const renderSpeedSummaryLine = () => {
           if (!relevantTelemetry) {
+            const isVisionPhase =
+              (activeTask === "autocut" && autoCutProgress?.stage === "vision") ||
+              (activeTask === "visual" && (visualSfxProgress?.message ?? "").toLowerCase().includes("vision"));
             const cfgModel =
               activeTask === "subtitle"
-                ? `whisper-${subtitleModelId} (${resolveWhisperEffectiveDeviceLabel(subtitleDevice, envStatus?.hardware)})`
-                : activeTask === "autocut"
-                  ? autoCutProgress?.stage === "vision"
-                    ? selectedVisionModel || selectedDirectorModel || "Vision AI"
-                    : selectedDirectorModel || selectedVisionModel || "Director AI"
-                  : (visualSfxProgress?.message ?? "").toLowerCase().includes("vision")
-                    ? selectedVisionModel || selectedDirectorModel || "Vision AI"
-                    : selectedDirectorModel || selectedVisionModel || "AI Lokal";
+                ? `${subtitleModelId} · ${resolveWhisperEffectiveDeviceLabel(subtitleDevice, envStatus?.hardware)}`
+                : isVisionPhase
+                  ? selectedVisionModel || selectedDirectorModel || "Vision AI"
+                  : selectedDirectorModel || selectedVisionModel || "Director AI";
+            const engineMode =
+              activeTask === "subtitle"
+                ? subtitleDevice.toUpperCase()
+                : (isVisionPhase ? activeVisionMode : activeDirectorMode) === "openai"
+                  ? "API"
+                  : "Lokal";
             return (
-              <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
-                <span className="inline-flex items-center gap-1 truncate">
-                  <Gauge className="h-3 w-3 text-zinc-400 shrink-0" />
-                  <span className="truncate">Memuat / memproses {cfgModel}...</span>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <span className="h-1.5 w-1.5 rounded-full bg-zinc-500 shrink-0" />
+                  <span className="truncate font-mono text-[10.5px] text-zinc-300">{cfgModel}</span>
                 </span>
-                <span className="font-mono text-[9px] text-zinc-500 shrink-0">
-                  {activeTask === "subtitle"
-                    ? subtitleDevice.toUpperCase()
-                    : aiProvider === "openai"
-                      ? "API"
-                      : "Lokal"}
+                <span className="text-[10px] font-medium text-zinc-500 shrink-0">
+                  {engineMode}
                 </span>
               </div>
             );
           }
           const speedLabel = formatTelemetrySpeedSummary(relevantTelemetry);
           return (
-            <div className="flex items-center justify-between gap-2 text-[10px]">
-              <span className="inline-flex items-center gap-1 min-w-0 text-zinc-300">
-                <Gauge className="h-3 w-3 text-[#8dbec7] shrink-0" />
-                <span className="font-mono font-semibold text-zinc-100 shrink-0">
-                  {speedLabel}
-                  {relevantTelemetry.evalTokens ? ` (${relevantTelemetry.evalTokens} tok)` : ""}
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 min-w-0 text-zinc-300">
+                <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${statusDotClass(relevantTelemetry.speedTier)}`} />
+                <span className="truncate font-mono text-[10.5px] text-zinc-200">
+                  {relevantTelemetry.model}
                 </span>
-                <span className="truncate text-zinc-400">
-                  • {relevantTelemetry.model} ({relevantTelemetry.provider})
+                <span className="text-zinc-600 shrink-0">·</span>
+                <span className="font-mono tabular-nums text-[10.5px] text-zinc-300 shrink-0">
+                  {speedLabel}
                 </span>
               </span>
-              <span className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold shrink-0 ${tierBadgeClass(relevantTelemetry.speedTier)}`}>
+              <span className={`text-[10px] font-medium shrink-0 ${statusTextClass(relevantTelemetry.speedTier)}`}>
                 {relevantTelemetry.speedTier}
               </span>
             </div>
           );
         };
 
+        const formatInspectorLatency = (evt: AiSpeedTelemetryEvent) => {
+          const isTransient =
+            evt.tokensPerSec == null &&
+            evt.realtimeFactor == null &&
+            (evt.evalTokens ?? 0) === 0;
+          const speed = formatTelemetrySpeedSummary(evt);
+          if (isTransient) return speed;
+          const dur = `${(evt.latencyMs / 1000).toFixed(2)}s`;
+          const toks = evt.evalTokens ? ` (${evt.evalTokens} tok)` : "";
+          return `${speed} · ${dur}${toks}`;
+        };
+
         const renderInspectorTrigger = () => (
           <button
             type="button"
             onClick={() => setAiInspectorOpen((prev) => !prev)}
-            title="Cek kecepatan & kelayakan model AI lokal"
-            className={`inline-flex h-5 w-5 items-center justify-center rounded-full border transition-all duration-200 shrink-0 ${
-              aiInspectorOpen ? "ring-1 ring-white/40 scale-95 " : ""
-            }${inspectorBtnTone}`}
+            title="Detail Telemetri AI"
+            className={`inline-flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition shrink-0 ${
+              aiInspectorOpen ? "bg-white/[0.08] text-zinc-100" : ""
+            }`}
           >
-            <AlertCircle className="h-3 w-3" />
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                aiInspectorOpen ? "rotate-180" : ""
+              }`}
+            />
           </button>
         );
 
@@ -623,40 +699,31 @@ export function App() {
           isGeneratingCut && autoCutProgress
             ? {
                 key: "autocut",
-                icon: <Sparkles className="h-4 w-4 text-[#7cb0ba] shrink-0" />,
+                icon: <Sparkles className="h-3.5 w-3.5 text-[#7cb0ba] shrink-0" />,
                 message: autoCutProgress.message,
                 pct: Math.round(autoCutProgress.percent),
                 minWidth: 4,
-                accentText: "text-[#8dbec7]",
-                barColor: "bg-[#5a9ca8]",
-                borderColor: "border-[#32343e]",
-                cardBg: "bg-[#15171c]",
+                barColor: "bg-[#67a9b5]",
               }
             : null,
           (isGeneratingSubtitles || isDownloadingWhisperModel) && subtitleProgress
             ? {
                 key: "subtitle",
-                icon: <Captions className="h-4 w-4 text-[#a394bd] shrink-0" />,
+                icon: <Captions className="h-3.5 w-3.5 text-[#9c8ec4] shrink-0" />,
                 message: subtitleProgress.message,
                 pct: subtitleProgress.pct,
                 minWidth: 3,
-                accentText: "text-[#b3a5cb]",
-                barColor: "bg-[#7c6d96]",
-                borderColor: "border-[#383348]",
-                cardBg: "bg-[#17151f]",
+                barColor: "bg-[#8a7bb8]",
               }
             : null,
           isGeneratingVisualSfx && visualSfxProgress
             ? {
                 key: "visual",
-                icon: <ImageIcon className="h-4 w-4 text-[#8dbec7] shrink-0" />,
+                icon: <ImageIcon className="h-3.5 w-3.5 text-[#7cb0ba] shrink-0" />,
                 message: visualSfxProgress.message,
                 pct: visualSfxProgress.pct,
                 minWidth: 3,
-                accentText: "text-[#8dbec7]",
-                barColor: "bg-[#5a9ca8]",
-                borderColor: "border-[#2f3b40]",
-                cardBg: "bg-[#14191c]",
+                barColor: "bg-[#67a9b5]",
               }
             : null,
         ].filter((c): c is NonNullable<typeof c> => c !== null);
@@ -664,46 +731,49 @@ export function App() {
         if (activeCards.length === 0) return null;
 
         return (
-          <div className="fixed top-14 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] space-y-2 pointer-events-auto">
+          <div className="fixed top-14 right-4 z-40 w-[340px] max-w-[calc(100vw-2rem)] space-y-2 pointer-events-auto">
             {activeCards.map((card, cardIdx) => {
               const isPrimaryCard = cardIdx === 0;
               return (
                 <div
                   key={card.key}
-                  className={`rounded-lg border ${card.borderColor} ${card.cardBg} shadow-[0_14px_38px_rgba(0,0,0,0.85)] overflow-hidden`}
+                  className="rounded-xl border border-[#2a2c35] bg-[#14151a]/95 backdrop-blur-md shadow-[0_16px_44px_rgba(0,0,0,0.72)] overflow-hidden"
                 >
-                  <div className="p-3 space-y-2">
+                  <div className="px-3.5 py-3 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         {card.icon}
-                        <span className="truncate text-[11px] font-semibold text-zinc-100">
+                        <span className="truncate text-xs font-medium text-zinc-100">
                           {card.message}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <span className={`font-mono text-[11px] font-semibold ${card.accentText}`}>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="font-mono tabular-nums text-[11px] font-semibold text-zinc-200">
                           {card.pct}%
                         </span>
                         {isPrimaryCard && renderInspectorTrigger()}
                       </div>
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#24252d]">
+
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.07]">
                       <div
-                        className={`h-full rounded-full ${card.barColor} transition-all duration-150`}
+                        className={`h-full rounded-full ${card.barColor} transition-all duration-200`}
                         style={{
                           width: `${Math.min(100, Math.max(card.minWidth, card.pct))}%`,
                         }}
                       />
                     </div>
+
                     {isPrimaryCard && renderSpeedSummaryLine()}
-                    <div className="flex items-center justify-between gap-2">
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
                       <ProcessElapsedTimer startedAt={processStartedAt} />
                       <button
                         onClick={() => void cancelAllProcesses()}
-                        className="inline-flex items-center gap-1 rounded border border-rose-400/35 bg-[#2a171c] px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-[#3a1f26] transition"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-zinc-400 hover:bg-rose-500/10 hover:text-rose-300 transition"
                       >
-                        <XCircle className="h-3 w-3" />
-                        Batalkan
+                        <X className="h-3 w-3" />
+                        <span>Batalkan</span>
                       </button>
                     </div>
                   </div>
@@ -717,71 +787,82 @@ export function App() {
                       }`}
                     >
                       <div className="min-h-0 overflow-hidden">
-                        <div className="border-t border-[#272933] bg-[#101116] p-3 space-y-2 text-[11px]">
+                        <div className="border-t border-white/[0.06] bg-[#101116] px-3.5 py-3 space-y-2.5 text-[11px]">
                           <div className="flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-100">
-                              <Cpu className="h-3.5 w-3.5 text-[#7cb0ba]" />
-                              Diagnostik Kecepatan AI Lokal
+                            <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                              <Activity className="h-3 w-3 text-zinc-400" />
+                              Telemetri AI
                             </span>
                             <button
                               type="button"
                               onClick={() => setAiInspectorOpen(false)}
-                              className="text-[10px] text-zinc-400 hover:text-zinc-200 transition"
+                              className="text-[10.5px] text-zinc-500 hover:text-zinc-200 transition"
                             >
                               Tutup
                             </button>
                           </div>
 
                           {relevantTelemetry ? (
-                            <div className="space-y-1.5">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-zinc-400">Model &amp; Tahap</span>
-                                <span className="font-mono text-zinc-100 truncate">
-                                  {relevantTelemetry.model} ({relevantTelemetry.stage})
+                            <div className="space-y-1.5 text-[11px]">
+                              <div className="flex items-center justify-between gap-3">
+                                <span className="text-zinc-500 shrink-0">Model</span>
+                                <span className="font-mono text-zinc-200 truncate">
+                                  {relevantTelemetry.model}
+                                  <span className="font-sans text-zinc-500"> · {relevantTelemetry.stage}</span>
                                 </span>
                               </div>
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-zinc-400">Provider</span>
-                                <span className="text-zinc-200">{relevantTelemetry.provider}</span>
+                              <div className="flex items-center justify-between gap-3">
+                                <span className="text-zinc-500 shrink-0">Mesin</span>
+                                <span className="text-zinc-300 truncate">{relevantTelemetry.provider}</span>
                               </div>
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-zinc-400">Kecepatan &amp; Latensi</span>
-                                <span className="font-mono font-semibold text-[#8dbec7]">
-                                  {formatTelemetrySpeedSummary(relevantTelemetry)} •{" "}
-                                  {(relevantTelemetry.latencyMs / 1000).toFixed(2)}s
-                                  {relevantTelemetry.evalTokens ? ` (${relevantTelemetry.evalTokens} tok)` : ""}
+                              <div className="flex items-center justify-between gap-3">
+                                <span className="text-zinc-500 shrink-0">Kecepatan</span>
+                                <span className="font-mono tabular-nums text-zinc-200 truncate">
+                                  {formatInspectorLatency(relevantTelemetry)}
                                 </span>
                               </div>
-                              <div className={`rounded border px-2 py-1.5 text-[10px] leading-snug ${tierBadgeClass(relevantTelemetry.speedTier)}`}>
-                                <div className="font-semibold">Status Model: {relevantTelemetry.speedTier}</div>
-                                <div className="opacity-90 mt-0.5">{relevantTelemetry.qualityHint}</div>
+                              <div className="flex items-center justify-between gap-3">
+                                <span className="text-zinc-500 shrink-0">Status</span>
+                                <span className={`font-medium ${statusTextClass(relevantTelemetry.speedTier)}`}>
+                                  {relevantTelemetry.speedTier}
+                                </span>
                               </div>
+                              {relevantTelemetry.qualityHint && (
+                                <p className="pt-1 text-[10.5px] text-zinc-500 leading-relaxed">
+                                  {relevantTelemetry.qualityHint}
+                                </p>
+                              )}
                             </div>
                           ) : (
-                            <div className="space-y-1 text-[10px] text-zinc-400">
-                              <div>Menunggu respons pertama dari engine/model AI lokal...</div>
-                              <div className="font-mono text-zinc-300 leading-relaxed">
-                                Vision: {selectedVisionModel || "-"} • Director: {selectedDirectorModel || "-"} • Whisper: {subtitleModelId}
+                            <div className="space-y-1 text-[10.5px] text-zinc-400">
+                              <div>Menunggu metrik respons pertama...</div>
+                              <div className="font-mono text-zinc-500 leading-relaxed">
+                                Vision: {selectedVisionModel || "-"} · Director: {selectedDirectorModel || "-"} · Whisper: {subtitleModelId}
                               </div>
                             </div>
                           )}
 
                           {aiTelemetryHistory.length > 1 && (
-                            <div className="border-t border-[#22242d] pt-1.5 space-y-1">
-                              <div className="text-[10px] font-medium text-zinc-400">Riwayat Sampel Terakhir</div>
-                              {aiTelemetryHistory.slice(0, 4).map((item, idx) => (
-                                <div
-                                  key={`${item.stage}-${item.latencyMs}-${idx}`}
-                                  className="flex items-center justify-between gap-2 text-[10px] text-zinc-300"
-                                >
-                                  <span className="truncate">
-                                    {item.stage}: <span className="font-mono text-zinc-100">{item.model}</span>
-                                  </span>
-                                  <span className="font-mono shrink-0 text-[#8dbec7]">
-                                    {formatTelemetrySpeedSummary(item)}
-                                  </span>
-                                </div>
-                              ))}
+                            <div className="border-t border-white/[0.06] pt-2 space-y-1.5">
+                              <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                                Riwayat Sampel
+                              </div>
+                              <div className="space-y-1">
+                                {aiTelemetryHistory.slice(0, 4).map((item, idx) => (
+                                  <div
+                                    key={`${item.stage}-${item.latencyMs}-${idx}`}
+                                    className="flex items-center justify-between gap-2 text-[10.5px]"
+                                  >
+                                    <span className="truncate text-zinc-400">
+                                      {item.stage}{" "}
+                                      <span className="font-mono text-zinc-300">{item.model}</span>
+                                    </span>
+                                    <span className="font-mono tabular-nums shrink-0 text-zinc-400">
+                                      {formatTelemetrySpeedSummary(item)}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
                             </div>
                           )}
                         </div>

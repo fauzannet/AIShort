@@ -148,6 +148,8 @@ interface EditorState {
   installedModels: InstalledModel[];
   recommendedModels: RecommendedModel[];
   aiProvider: AiProviderMode;
+  visionProvider: AiProviderMode;
+  directorProvider: AiProviderMode;
   openaiBaseUrl: string;
   openaiApiKey: string;
   pexelsApiKey: string;
@@ -276,6 +278,8 @@ interface EditorState {
   setSelectedVisionModel: (model: string) => void;
   setSelectedDirectorModel: (model: string) => void;
   setAiProvider: (provider: AiProviderMode) => void;
+  setVisionProvider: (provider: AiProviderMode) => void;
+  setDirectorProvider: (provider: AiProviderMode) => void;
   setOpenaiBaseUrl: (url: string) => void;
   setOpenaiApiKey: (key: string) => void;
   setPexelsApiKey: (key: string) => void;
@@ -295,6 +299,7 @@ interface EditorState {
   setMagneticSnapEnabled: (enabled: boolean) => void;
   setSafeZoneMode: (mode: SafeZoneMode) => void;
   setIsPlaying: (playing: boolean) => void;
+  togglePlayback: () => void;
   setCurrentTime: (time: number) => void;
   setTimelineZoom: (zoom: number) => void;
   setTimelineTool: (tool: TimelineTool) => void;
@@ -595,6 +600,8 @@ const AI_PROVIDER_STORAGE_KEY = "autocut_ai_provider_v1";
 
 interface SavedAiProviderSettings {
   aiProvider: AiProviderMode;
+  visionProvider: AiProviderMode;
+  directorProvider: AiProviderMode;
   openaiBaseUrl: string;
   openaiApiKey: string;
   openaiVisionModel: string;
@@ -613,6 +620,8 @@ interface SavedAiProviderSettings {
 
 const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
   aiProvider: "ollama",
+  visionProvider: "ollama",
+  directorProvider: "ollama",
   openaiBaseUrl: "http://localhost:20128/v1",
   openaiApiKey: "",
   openaiVisionModel: "",
@@ -670,8 +679,27 @@ function loadSavedAiProviderSettings(): SavedAiProviderSettings {
       parsed.visualStylePreset === "cinematic"
         ? parsed.visualStylePreset
         : "auto";
+    const fallbackProvider: AiProviderMode =
+      parsed.aiProvider === "openai" ? "openai" : "ollama";
+    const visionProvider: AiProviderMode =
+      parsed.visionProvider === "openai"
+        ? "openai"
+        : parsed.visionProvider === "ollama"
+        ? "ollama"
+        : fallbackProvider;
+    const directorProvider: AiProviderMode =
+      parsed.directorProvider === "openai"
+        ? "openai"
+        : parsed.directorProvider === "ollama"
+        ? "ollama"
+        : fallbackProvider;
     return {
-      aiProvider: parsed.aiProvider === "openai" ? "openai" : "ollama",
+      aiProvider:
+        visionProvider === "openai" || directorProvider === "openai"
+          ? "openai"
+          : "ollama",
+      visionProvider,
+      directorProvider,
       openaiBaseUrl:
         typeof parsed.openaiBaseUrl === "string" && parsed.openaiBaseUrl.trim()
           ? parsed.openaiBaseUrl
@@ -772,17 +800,22 @@ function pickBestOpenAiModels(models: OpenAiModelInfo[]): { vision: string; dire
 }
 
 function buildActiveAiConfig(state: {
-  aiProvider: AiProviderMode;
+  visionProvider: AiProviderMode;
+  directorProvider: AiProviderMode;
   openaiBaseUrl: string;
   openaiApiKey: string;
 }): OpenAiProviderConfig | undefined {
-  if (state.aiProvider !== "openai" || !state.openaiBaseUrl.trim()) {
+  const useVisionApi = state.visionProvider === "openai";
+  const useDirectorApi = state.directorProvider === "openai";
+  if ((!useVisionApi && !useDirectorApi) || !state.openaiBaseUrl.trim()) {
     return undefined;
   }
   return {
-    provider: "openai",
+    provider: useVisionApi || useDirectorApi ? "openai" : "ollama",
     baseUrl: state.openaiBaseUrl.trim(),
     apiKey: state.openaiApiKey.trim(),
+    visionProvider: state.visionProvider,
+    directorProvider: state.directorProvider,
   };
 }
 
@@ -992,6 +1025,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   installedModels: [],
   recommendedModels: [],
   aiProvider: initialAiSettings.aiProvider,
+  visionProvider: initialAiSettings.visionProvider,
+  directorProvider: initialAiSettings.directorProvider,
   openaiBaseUrl: initialAiSettings.openaiBaseUrl,
   openaiApiKey: initialAiSettings.openaiApiKey,
   pexelsApiKey: initialAiSettings.pexelsApiKey,
@@ -1006,11 +1041,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   isLoadingOpenAiModels: false,
   openaiError: null,
   selectedVisionModel:
-    initialAiSettings.aiProvider === "openai"
+    initialAiSettings.visionProvider === "openai"
       ? initialAiSettings.openaiVisionModel
       : initialAiSettings.ollamaVisionModel,
   selectedDirectorModel:
-    initialAiSettings.aiProvider === "openai"
+    initialAiSettings.directorProvider === "openai"
       ? initialAiSettings.openaiDirectorModel
       : initialAiSettings.ollamaDirectorModel,
   pullingModels: {},
@@ -1221,59 +1256,48 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setLeftTab: (tab) => set({ leftTab: tab }),
   setSelectedVisionModel: (model) =>
     set((state) => {
-      if (state.aiProvider === "openai") {
+      if (state.visionProvider === "openai") {
         persistAiProviderSettings({
-          aiProvider: state.aiProvider,
-          openaiBaseUrl: state.openaiBaseUrl,
-          openaiApiKey: state.openaiApiKey,
           openaiVisionModel: model,
-          openaiDirectorModel: state.openaiDirectorModel,
-          openaiModels: state.openaiModels,
         });
         return { selectedVisionModel: model, openaiVisionModel: model };
       }
       persistAiProviderSettings({
-        aiProvider: state.aiProvider,
         ollamaVisionModel: model,
       });
       return { selectedVisionModel: model, ollamaVisionModel: model };
     }),
   setSelectedDirectorModel: (model) =>
     set((state) => {
-      if (state.aiProvider === "openai") {
+      if (state.directorProvider === "openai") {
         persistAiProviderSettings({
-          aiProvider: state.aiProvider,
-          openaiBaseUrl: state.openaiBaseUrl,
-          openaiApiKey: state.openaiApiKey,
-          openaiVisionModel: state.openaiVisionModel,
           openaiDirectorModel: model,
-          openaiModels: state.openaiModels,
         });
         return { selectedDirectorModel: model, openaiDirectorModel: model };
       }
       persistAiProviderSettings({
-        aiProvider: state.aiProvider,
         ollamaDirectorModel: model,
       });
       return { selectedDirectorModel: model, ollamaDirectorModel: model };
     }),
   setAiProvider: (provider) => {
     const state = get();
-    if (state.aiProvider === provider) return;
     const savedOllamaVision =
-      state.aiProvider === "ollama" ? state.selectedVisionModel : state.ollamaVisionModel;
+      state.visionProvider === "ollama" ? state.selectedVisionModel : state.ollamaVisionModel;
     const savedOllamaDirector =
-      state.aiProvider === "ollama" ? state.selectedDirectorModel : state.ollamaDirectorModel;
+      state.directorProvider === "ollama" ? state.selectedDirectorModel : state.ollamaDirectorModel;
     const savedOpenaiVision =
-      state.aiProvider === "openai" ? state.selectedVisionModel : state.openaiVisionModel;
+      state.visionProvider === "openai" ? state.selectedVisionModel : state.openaiVisionModel;
     const savedOpenaiDirector =
-      state.aiProvider === "openai" ? state.selectedDirectorModel : state.openaiDirectorModel;
+      state.directorProvider === "openai" ? state.selectedDirectorModel : state.openaiDirectorModel;
 
     const nextVision = provider === "openai" ? savedOpenaiVision : savedOllamaVision;
     const nextDirector = provider === "openai" ? savedOpenaiDirector : savedOllamaDirector;
 
     persistAiProviderSettings({
       aiProvider: provider,
+      visionProvider: provider,
+      directorProvider: provider,
       openaiBaseUrl: state.openaiBaseUrl,
       openaiApiKey: state.openaiApiKey,
       openaiVisionModel: savedOpenaiVision,
@@ -1285,11 +1309,91 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
     set({
       aiProvider: provider,
+      visionProvider: provider,
+      directorProvider: provider,
       ollamaVisionModel: savedOllamaVision,
       ollamaDirectorModel: savedOllamaDirector,
       openaiVisionModel: savedOpenaiVision,
       openaiDirectorModel: savedOpenaiDirector,
       selectedVisionModel: nextVision,
+      selectedDirectorModel: nextDirector,
+      openaiError: null,
+    });
+
+    if (provider === "openai" && state.openaiModels.length === 0) {
+      void get().fetchOpenAiModels(true);
+    }
+  },
+  setVisionProvider: (provider) => {
+    const state = get();
+    if (state.visionProvider === provider) return;
+    const savedOllamaVision =
+      state.visionProvider === "ollama" ? state.selectedVisionModel : state.ollamaVisionModel;
+    const savedOpenaiVision =
+      state.visionProvider === "openai" ? state.selectedVisionModel : state.openaiVisionModel;
+    const fallbackOpenaiVision =
+      savedOpenaiVision || pickBestOpenAiModels(state.openaiModels).vision;
+    const fallbackOllamaVision =
+      savedOllamaVision ||
+      state.installedModels.find((m) => m.isVision)?.name ||
+      state.installedModels[0]?.name ||
+      "";
+    const nextVision = provider === "openai" ? fallbackOpenaiVision : fallbackOllamaVision;
+    const nextAiProvider: AiProviderMode =
+      provider === "openai" || state.directorProvider === "openai" ? "openai" : "ollama";
+
+    persistAiProviderSettings({
+      aiProvider: nextAiProvider,
+      visionProvider: provider,
+      directorProvider: state.directorProvider,
+      ollamaVisionModel: fallbackOllamaVision,
+      openaiVisionModel: fallbackOpenaiVision,
+    });
+
+    set({
+      aiProvider: nextAiProvider,
+      visionProvider: provider,
+      ollamaVisionModel: fallbackOllamaVision,
+      openaiVisionModel: fallbackOpenaiVision,
+      selectedVisionModel: nextVision,
+      openaiError: null,
+    });
+
+    if (provider === "openai" && state.openaiModels.length === 0) {
+      void get().fetchOpenAiModels(true);
+    }
+  },
+  setDirectorProvider: (provider) => {
+    const state = get();
+    if (state.directorProvider === provider) return;
+    const savedOllamaDirector =
+      state.directorProvider === "ollama" ? state.selectedDirectorModel : state.ollamaDirectorModel;
+    const savedOpenaiDirector =
+      state.directorProvider === "openai" ? state.selectedDirectorModel : state.openaiDirectorModel;
+    const fallbackOpenaiDirector =
+      savedOpenaiDirector || pickBestOpenAiModels(state.openaiModels).director;
+    const fallbackOllamaDirector =
+      savedOllamaDirector ||
+      state.installedModels.find((m) => m.isDirector)?.name ||
+      state.installedModels[0]?.name ||
+      "";
+    const nextDirector = provider === "openai" ? fallbackOpenaiDirector : fallbackOllamaDirector;
+    const nextAiProvider: AiProviderMode =
+      state.visionProvider === "openai" || provider === "openai" ? "openai" : "ollama";
+
+    persistAiProviderSettings({
+      aiProvider: nextAiProvider,
+      visionProvider: state.visionProvider,
+      directorProvider: provider,
+      ollamaDirectorModel: fallbackOllamaDirector,
+      openaiDirectorModel: fallbackOpenaiDirector,
+    });
+
+    set({
+      aiProvider: nextAiProvider,
+      directorProvider: provider,
+      ollamaDirectorModel: fallbackOllamaDirector,
+      openaiDirectorModel: fallbackOpenaiDirector,
       selectedDirectorModel: nextDirector,
       openaiError: null,
     });
@@ -1379,8 +1483,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         openaiModels: models,
         openaiVisionModel: nextVision,
         openaiDirectorModel: nextDirector,
-        selectedVisionModel: curr.aiProvider === "openai" ? nextVision : curr.selectedVisionModel,
-        selectedDirectorModel: curr.aiProvider === "openai" ? nextDirector : curr.selectedDirectorModel,
+        selectedVisionModel: curr.visionProvider === "openai" ? nextVision : curr.selectedVisionModel,
+        selectedDirectorModel: curr.directorProvider === "openai" ? nextDirector : curr.selectedDirectorModel,
       }));
     } catch (err) {
       set({
@@ -1425,6 +1529,29 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setMagneticSnapEnabled: (enabled) => set({ magneticSnapEnabled: enabled }),
   setSafeZoneMode: (mode) => set({ safeZoneMode: mode }),
   setIsPlaying: (playing) => set({ isPlaying: playing }),
+  togglePlayback: () => {
+    const state = get();
+    if (state.isPlaying) {
+      set({ isPlaying: false });
+      return;
+    }
+    const activeRaw =
+      state.previewMode === "raw"
+        ? state.rawVideos.find((v) => v.id === state.activeRawPreviewId) ?? null
+        : null;
+    const totalDur =
+      state.previewMode === "raw" && activeRaw
+        ? activeRaw.duration
+        : getTimelineTotalDuration(state.masterAudio, state.audioClips, state.timelineClips);
+    if (totalDur <= 0) {
+      return;
+    }
+    if (state.currentTime >= Math.max(0, totalDur - 0.08)) {
+      set({ currentTime: 0, isPlaying: true });
+    } else {
+      set({ isPlaying: true });
+    }
+  },
   setCurrentTime: (time) => set({ currentTime: Math.max(0, time) }),
   setTimelineZoom: (zoom) => set({ timelineZoom: Math.max(0.5, Math.min(4, zoom)) }),
   setTimelineTool: (tool) => set({ timelineTool: tool }),
@@ -1949,7 +2076,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           : [hw?.recommendedDirectorModel ?? "qwen2.5:7b", "qwen2.5:7b", "gemma2:9b", "llama3.2:3b", "qwen2.5vl:3b"];
 
       let nextOllamaVision =
-        (state.aiProvider === "ollama" ? state.selectedVisionModel : state.ollamaVisionModel) ||
+        (state.visionProvider === "ollama" ? state.selectedVisionModel : state.ollamaVisionModel) ||
         initialAiSettings.ollamaVisionModel;
       if (inv.installed.length > 0) {
         const matchedV = nextOllamaVision
@@ -1963,7 +2090,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       }
 
       let nextOllamaDirector =
-        (state.aiProvider === "ollama" ? state.selectedDirectorModel : state.ollamaDirectorModel) ||
+        (state.directorProvider === "ollama" ? state.selectedDirectorModel : state.ollamaDirectorModel) ||
         initialAiSettings.ollamaDirectorModel;
       if (inv.installed.length > 0) {
         const matchedD = nextOllamaDirector
@@ -1994,9 +2121,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ollamaVisionModel: nextOllamaVision,
         ollamaDirectorModel: nextOllamaDirector,
         selectedVisionModel:
-          curr.aiProvider === "ollama" ? nextOllamaVision : curr.selectedVisionModel,
+          curr.visionProvider === "ollama" ? nextOllamaVision : curr.selectedVisionModel,
         selectedDirectorModel:
-          curr.aiProvider === "ollama" ? nextOllamaDirector : curr.selectedDirectorModel,
+          curr.directorProvider === "ollama" ? nextOllamaDirector : curr.selectedDirectorModel,
       }));
     } catch {
       set({ ollamaOnline: false });
@@ -2005,26 +2132,6 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   autoSelectBestModels: () => {
     const state = get();
-    if (state.aiProvider === "openai") {
-      const picked = pickBestOpenAiModels(state.openaiModels);
-      const nextVision = picked.vision || state.selectedVisionModel;
-      const nextDirector = picked.director || state.selectedDirectorModel;
-      persistAiProviderSettings({
-        aiProvider: state.aiProvider,
-        openaiBaseUrl: state.openaiBaseUrl,
-        openaiApiKey: state.openaiApiKey,
-        openaiVisionModel: nextVision,
-        openaiDirectorModel: nextDirector,
-        openaiModels: state.openaiModels,
-      });
-      set({
-        openaiVisionModel: nextVision,
-        openaiDirectorModel: nextDirector,
-        selectedVisionModel: nextVision,
-        selectedDirectorModel: nextDirector,
-      });
-      return;
-    }
     const hw = state.envStatus?.hardware;
     const vram = hw?.gpuVramGb ?? 0;
     const visionOrder =
@@ -2036,19 +2143,40 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ? [hw?.recommendedDirectorModel ?? "llama3.2:3b", "llama3.2:3b", "llama3.2:1b", "qwen2.5:7b", "qwen2.5vl:3b"]
         : [hw?.recommendedDirectorModel ?? "qwen2.5:7b", "qwen2.5:7b", "gemma2:9b", "llama3.2:3b", "qwen2.5vl:3b"];
 
-    const bestVision = pickBestModel(state.installedModels, visionOrder, (m) => m.isVision);
-    const bestDirector = pickBestModel(state.installedModels, directorOrder, (m) => m.isDirector);
-    const nextV = bestVision || state.selectedVisionModel;
-    const nextD = bestDirector || state.selectedDirectorModel;
+    const pickedOpenAi = pickBestOpenAiModels(state.openaiModels);
+    const bestOllamaVision = pickBestModel(state.installedModels, visionOrder, (m) => m.isVision);
+    const bestOllamaDirector = pickBestModel(state.installedModels, directorOrder, (m) => m.isDirector);
+
+    const nextOpenaiVision = pickedOpenAi.vision || state.openaiVisionModel;
+    const nextOpenaiDirector = pickedOpenAi.director || state.openaiDirectorModel;
+    const nextOllamaVision = bestOllamaVision || state.ollamaVisionModel;
+    const nextOllamaDirector = bestOllamaDirector || state.ollamaDirectorModel;
+
+    const nextVision =
+      state.visionProvider === "openai"
+        ? nextOpenaiVision || state.selectedVisionModel
+        : nextOllamaVision || state.selectedVisionModel;
+    const nextDirector =
+      state.directorProvider === "openai"
+        ? nextOpenaiDirector || state.selectedDirectorModel
+        : nextOllamaDirector || state.selectedDirectorModel;
+
     persistAiProviderSettings({
-      ollamaVisionModel: nextV,
-      ollamaDirectorModel: nextD,
+      aiProvider: state.aiProvider,
+      visionProvider: state.visionProvider,
+      directorProvider: state.directorProvider,
+      openaiVisionModel: nextOpenaiVision,
+      openaiDirectorModel: nextOpenaiDirector,
+      ollamaVisionModel: nextOllamaVision,
+      ollamaDirectorModel: nextOllamaDirector,
     });
     set({
-      ollamaVisionModel: nextV,
-      ollamaDirectorModel: nextD,
-      selectedVisionModel: nextV,
-      selectedDirectorModel: nextD,
+      openaiVisionModel: nextOpenaiVision,
+      openaiDirectorModel: nextOpenaiDirector,
+      ollamaVisionModel: nextOllamaVision,
+      ollamaDirectorModel: nextOllamaDirector,
+      selectedVisionModel: nextVision,
+      selectedDirectorModel: nextDirector,
     });
   },
 
@@ -2815,14 +2943,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
 
     if (!selectedVisionModel || !selectedDirectorModel) {
+      const missingOpenAi =
+        (!selectedVisionModel && get().visionProvider === "openai") ||
+        (!selectedDirectorModel && get().directorProvider === "openai");
       set((state) => ({
         modelManagerOpen: true,
-        modelManagerTab: state.aiProvider === "openai" ? "openai" : "ollama",
+        modelManagerTab: missingOpenAi ? "openai" : "ollama",
         notifications: appendNotification(
           state.notifications,
           "error",
-          state.aiProvider === "openai"
-            ? "Ambil daftar model & pilih Vision Model serta Director Model di tab OpenAI / 9router."
+          missingOpenAi
+            ? "Ambil daftar model & pilih Vision Model serta Director Model di Pengaturan AI Universal."
             : "Unduh & pilih Vision Model serta Director Model di AI Model Manager."
         ),
       }));

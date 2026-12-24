@@ -8,10 +8,11 @@ use crate::env_manager::{
     kill_pid_tree, resolve_ollama_binary, AppState, CancelToken,
 };
 use crate::ollama_manager::{
-    analyze_frame_vision, build_openai_http_client, generate_storyline_json, is_openai_provider,
-    next_random_unit, normalize_openai_base_url, prepare_gpu_vram_for_model, shuffle_slice,
-    unload_all_loaded_models, AudioVibeProfile, AudioVibeSlot, OpenAiProviderConfig,
-    SceneCandidateForDirector, VisionAnalysisResult,
+    analyze_frame_vision, build_openai_http_client, generate_storyline_json, is_director_openai,
+    is_vision_openai, keep_alive_for_role, next_random_unit, normalize_openai_base_url,
+    prepare_gpu_vram_for_model, prewarm_ollama_model, shuffle_slice, unload_all_loaded_models,
+    AudioVibeProfile, AudioVibeSlot, OpenAiProviderConfig, SceneCandidateForDirector,
+    VisionAnalysisResult,
 };
 use crate::subtitle_engine::{
     build_ass_subtitle_document, SubtitleCue, SubtitleStyleSettings,
@@ -305,6 +306,10 @@ struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     pix_fmt: Option<String>,
+    profile: Option<String>,
+    color_transfer: Option<String>,
+    color_space: Option<String>,
+    level: Option<i64>,
     width: Option<u32>,
     height: Option<u32>,
     duration: Option<String>,
@@ -319,6 +324,10 @@ struct MediaProbeInfo {
     fps: f64,
     codec_name: String,
     pix_fmt: String,
+    profile: String,
+    color_transfer: String,
+    color_space: String,
+    level: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -403,6 +412,10 @@ fn probe_media(ffprobe_bin: &Path, path: &Path) -> Result<MediaProbeInfo, String
     let mut fps = 30.0;
     let mut codec_name = String::new();
     let mut pix_fmt = String::new();
+    let mut profile = String::new();
+    let mut color_transfer = String::new();
+    let mut color_space = String::new();
+    let mut level = 0i64;
 
     if let Some(streams) = parsed.streams {
         for s in streams {
@@ -427,6 +440,25 @@ fn probe_media(ffprobe_bin: &Path, path: &Path) -> Result<MediaProbeInfo, String
                     .unwrap_or("")
                     .trim()
                     .to_lowercase();
+                profile = s
+                    .profile
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                color_transfer = s
+                    .color_transfer
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                color_space = s
+                    .color_space
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                level = s.level.unwrap_or(0);
                 break;
             }
         }
@@ -443,6 +475,10 @@ fn probe_media(ffprobe_bin: &Path, path: &Path) -> Result<MediaProbeInfo, String
         fps,
         codec_name,
         pix_fmt,
+        profile,
+        color_transfer,
+        color_space,
+        level,
     })
 }
 
@@ -725,7 +761,7 @@ pub fn extract_audio_waveform_and_beats(
 
 fn compute_proxy_cache_path(proxies_dir: &Path, video_path: &Path, size_bytes: u64) -> PathBuf {
     let mut h: u64 = 0xcbf29ce484222325;
-    for &b in b"v2_yuv420p:" {
+    for &b in b"v3_bt709:" {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -743,13 +779,23 @@ fn compute_proxy_cache_path(proxies_dir: &Path, video_path: &Path, size_bytes: u
 fn needs_webview_compat_proxy(info: &MediaProbeInfo, path: &Path) -> bool {
     let codec_ok = info.codec_name == "h264";
     let pix_ok = info.pix_fmt == "yuv420p" || info.pix_fmt == "yuvj420p";
+    let dim_ok = info.width > 0 && info.height > 0 && info.width % 2 == 0 && info.height % 2 == 0;
+    let res_ok = info.width <= 1920 && info.height <= 1920;
+    let profile_bad = info.profile.contains("10")
+        || info.profile.contains("422")
+        || info.profile.contains("444");
+    let color_bad = matches!(
+        info.color_transfer.as_str(),
+        "smpte2084" | "arib-std-b67" | "bt2020-10" | "bt2020-12"
+    ) || info.color_space.starts_with("bt2020");
+    let level_ok = info.level <= 42 || info.level == 0;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
     let ext_ok = matches!(ext.as_str(), "mp4" | "m4v");
-    !(codec_ok && pix_ok && ext_ok)
+    !(codec_ok && pix_ok && dim_ok && res_ok && !profile_bad && !color_bad && level_ok && ext_ok)
 }
 
 fn transcode_webview_proxy_sync(ffmpeg_bin: &Path, src_path: &Path, dest_proxy: &Path) -> bool {
@@ -777,6 +823,8 @@ fn transcode_webview_proxy_sync(ffmpeg_bin: &Path, src_path: &Path, dest_proxy: 
             "libx264",
             "-profile:v",
             "main",
+            "-level:v",
+            "4.0",
             "-preset",
             "ultrafast",
             "-crf",
@@ -785,8 +833,18 @@ fn transcode_webview_proxy_sync(ffmpeg_bin: &Path, src_path: &Path, dest_proxy: 
             "15",
             "-keyint_min",
             "15",
+            "-bf",
+            "0",
             "-pix_fmt",
             "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
             "-c:a",
             "aac",
             "-b:a",
@@ -2739,29 +2797,50 @@ pub async fn auto_generate_cut(
         return Err("Tidak ada frame adegan layak pakai yang terdeteksi (frame gelap/logo otomatis dilewati).".to_string());
     }
 
-    let use_openai = is_openai_provider(request.ai_config.as_ref());
-    let provider_scope = if use_openai {
+    let use_vision_openai = is_vision_openai(request.ai_config.as_ref());
+    let use_director_openai = is_director_openai(request.ai_config.as_ref());
+    let vision_scope = if use_vision_openai {
         normalize_openai_base_url(&request.ai_config.as_ref().unwrap().base_url)
     } else {
         "ollama".to_string()
     };
 
-    if !use_openai && !is_ollama_api_online().await {
+    if (!use_vision_openai || !use_director_openai) && !is_ollama_api_online().await {
         if let Some(ollama_bin) = resolve_ollama_binary(&storage_root) {
             let models_dir = storage_root.join("ollama-models");
             let _ = ensure_ollama_daemon_running(Some(&app), &ollama_bin, &models_dir, &state).await;
         }
     }
 
-    let client = if use_openai {
-        build_openai_http_client(&provider_scope, 240)?
+    let ollama_http_client = if !use_vision_openai || !use_director_openai {
+        Some(
+            reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(600))
+                .build()
+                .map_err(|e| format!("HTTP client error: {e}"))?,
+        )
     } else {
-        reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?
+        None
+    };
+
+    let openai_http_client = if use_vision_openai || use_director_openai {
+        let base = normalize_openai_base_url(&request.ai_config.as_ref().unwrap().base_url);
+        Some(build_openai_http_client(&base, 240)?)
+    } else {
+        None
+    };
+
+    let vision_client = if use_vision_openai {
+        openai_http_client.clone().unwrap()
+    } else {
+        ollama_http_client.clone().unwrap()
+    };
+    let director_client = if use_director_openai {
+        openai_http_client.unwrap()
+    } else {
+        ollama_http_client.unwrap()
     };
 
     let total_scenes = all_detected.len();
@@ -2780,7 +2859,7 @@ pub async fn auto_generate_cut(
         let cache_key = vision_cache_hash(
             &scene.source_path,
             scene.source_start,
-            &provider_scope,
+            &vision_scope,
             &request.vision_model,
             &request.director_rules,
         );
@@ -2828,18 +2907,18 @@ pub async fn auto_generate_cut(
     }
 
     if !pending_scenes.is_empty() {
-        if !use_openai {
+        if !use_vision_openai {
             prepare_gpu_vram_for_model(&request.vision_model).await;
         }
         used_vision_api = true;
-        let vision_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(if use_openai { 4 } else { 1 }));
+        let vision_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(if use_vision_openai { 4 } else { 1 }));
         let done_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(success_count));
 
         let vision_tasks = pending_scenes.into_iter().map(|(orig_idx, scene, cache_key)| {
             let sem_c = vision_sem.clone();
             let done_c = done_counter.clone();
             let app_c = app.clone();
-            let client_c = client.clone();
+            let client_c = vision_client.clone();
             let model_c = request.vision_model.clone();
             let rules_c = request.director_rules.clone();
             let cfg_c = request.ai_config.clone();
@@ -2919,11 +2998,21 @@ pub async fn auto_generate_cut(
             }
         });
 
-        let mut task_results = tokio::select! {
+        let prewarm_dir_fut = async {
+            if use_vision_openai && !use_director_openai {
+                prewarm_ollama_model(
+                    &request.director_model,
+                    keep_alive_for_role(request.ai_config.as_ref()),
+                )
+                .await;
+            }
+        };
+
+        let (mut task_results, _) = tokio::select! {
             _ = cancel_tok.cancelled() => {
                 return Err("Proses Auto-Generate dibatalkan.".to_string());
             }
-            res = join_all(vision_tasks) => res,
+            res = async { tokio::join!(join_all(vision_tasks), prewarm_dir_fut) } => res,
         };
 
         if cancel_tok.is_cancelled() {
@@ -2941,7 +3030,7 @@ pub async fn auto_generate_cut(
                 }
                 Err(err) => {
                     last_error = Some(err.clone());
-                    if success_count == 0 && !use_openai && !is_ollama_api_online().await {
+                    if success_count == 0 && !use_vision_openai && !is_ollama_api_online().await {
                         return Err(err);
                     }
                     if success_count == 0 && proc_i >= 1 {
@@ -3061,8 +3150,8 @@ pub async fn auto_generate_cut(
         rank_by_seg_id.insert(a.scene.segment_id.clone(), out.raw_rank);
     }
 
-    if !use_openai {
-        if used_vision_api && request.vision_model != request.director_model {
+    if !use_director_openai {
+        if !use_vision_openai && used_vision_api && request.vision_model != request.director_model {
             let _ = app.emit(
                 "auto-cut-progress",
                 AutoCutProgressEvent {
@@ -3145,7 +3234,7 @@ pub async fn auto_generate_cut(
     }
 
     let plan = generate_storyline_json(
-        &client,
+        &director_client,
         &request.director_model,
         &candidates,
         &vibe_profile,

@@ -4,8 +4,9 @@ use crate::env_manager::{
 };
 use crate::ollama_manager::{
     build_openai_http_client, call_openai_chat_completion, call_openai_chat_completion_with_schema,
-    emit_ai_speed_telemetry, encode_image_data_url, is_openai_provider, list_installed_models,
-    normalize_openai_base_url, prepare_gpu_vram_for_model, run_ollama_chat_streaming_with_metrics,
+    emit_ai_speed_telemetry, encode_image_data_url, is_director_openai, is_vision_openai,
+    keep_alive_for_role, list_installed_models, normalize_openai_base_url,
+    prepare_gpu_vram_for_model, prewarm_ollama_model, run_ollama_chat_streaming_with_metrics,
     stream_ollama_endpoint, unload_model, OpenAiProviderConfig, UNIFIED_OLLAMA_NUM_CTX,
 };
 use crate::subtitle_engine::SubtitleCue;
@@ -1240,7 +1241,7 @@ async fn extract_keywords_with_ollama(
 
     let mut parsed_opt: Option<Value> = None;
 
-    if is_openai_provider(ai_config) {
+    if is_director_openai(ai_config) {
         let cfg = ai_config.unwrap();
         let extraction_schema = json!({
             "type": "object",
@@ -1303,7 +1304,7 @@ async fn extract_keywords_with_ollama(
                     { "role": "user", "content": prompt }
                 ],
                 "stream": true,
-                "keep_alive": "5m",
+                "keep_alive": keep_alive_for_role(ai_config),
                 "options": {
                     "temperature": 0.15,
                     "num_ctx": ctx_size,
@@ -3070,7 +3071,7 @@ async fn score_candidate_with_vision(
         "Rate how well this image matches \"{keyword}\" for context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\"."
     );
 
-    let raw_text = if is_openai_provider(ai_config) {
+    let raw_text = if is_vision_openai(ai_config) {
         let cfg = ai_config.unwrap();
         let data_url = encode_image_data_url(image_path).ok()?;
         let live_ctx = telemetry_app.map(|a| (a, "visual", "Vision Skor"));
@@ -3102,7 +3103,7 @@ async fn score_candidate_with_vision(
             "prompt": prompt,
             "images": [encoded],
             "stream": true,
-            "keep_alive": "5m",
+            "keep_alive": keep_alive_for_role(ai_config),
             "options": {
                 "temperature": 0.1,
                 "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
@@ -3234,7 +3235,7 @@ async fn rerank_grid_with_vision(
         "Compare panels 1..{panel_count} for \"{keyword}\" in spoken context \"{context_sentence}\".{topic_hint} Expected category: \"{category}\".{labels_hint}"
     );
 
-    let raw_text = if is_openai_provider(ai_config) {
+    let raw_text = if is_vision_openai(ai_config) {
         let cfg = ai_config.unwrap();
         let data_url = encode_image_data_url(grid_path).ok()?;
         let grid_schema = json!({
@@ -3278,7 +3279,7 @@ async fn rerank_grid_with_vision(
             "prompt": prompt,
             "images": [encoded],
             "stream": true,
-            "keep_alive": "5m",
+            "keep_alive": keep_alive_for_role(ai_config),
             "options": {
                 "temperature": 0.1,
                 "num_ctx": 2048,
@@ -3537,7 +3538,7 @@ async fn verify_candidates_with_text_ai(
         cand_lines.join("\n")
     );
 
-    let raw_opt = if is_openai_provider(ai_config) {
+    let raw_opt = if is_director_openai(ai_config) {
         let cfg = ai_config.unwrap();
         let schema = json!({
             "type": "object",
@@ -3576,7 +3577,7 @@ async fn verify_candidates_with_text_ai(
             ],
             "format": "json",
             "stream": true,
-            "keep_alive": "5m",
+            "keep_alive": keep_alive_for_role(ai_config),
             "options": {
                 "temperature": 0.1,
                 "num_ctx": UNIFIED_OLLAMA_NUM_CTX,
@@ -3979,22 +3980,38 @@ pub async fn generate_visual_sfx_overlays(
         None,
     );
 
-    let use_openai = is_openai_provider(request.ai_config.as_ref());
-    let ai_client = if use_openai {
-        let base = normalize_openai_base_url(&request.ai_config.as_ref().unwrap().base_url);
-        build_openai_http_client(&base, 120)?
+    let use_director_openai = is_director_openai(request.ai_config.as_ref());
+    let use_vision_openai = is_vision_openai(request.ai_config.as_ref());
+    let ollama_ai_client = if !use_director_openai || !use_vision_openai {
+        Some(build_ollama_http_client()?)
     } else {
-        build_ollama_http_client()?
+        None
+    };
+    let openai_ai_client = if use_director_openai || use_vision_openai {
+        let base = normalize_openai_base_url(&request.ai_config.as_ref().unwrap().base_url);
+        Some(build_openai_http_client(&base, 120)?)
+    } else {
+        None
+    };
+    let text_ai_client = if use_director_openai {
+        openai_ai_client.clone().unwrap()
+    } else {
+        ollama_ai_client.clone().unwrap()
+    };
+    let vision_ai_client = if use_vision_openai {
+        openai_ai_client.clone().unwrap()
+    } else {
+        ollama_ai_client.clone().unwrap()
     };
 
-    if !use_openai && !is_ollama_api_online().await {
+    if (!use_director_openai || !use_vision_openai) && !is_ollama_api_online().await {
         if let Some(ollama_bin) = resolve_ollama_binary(&storage_root) {
             let models_dir = storage_root.join("ollama-models");
             let _ = ensure_ollama_daemon_running(Some(&app), &ollama_bin, &models_dir, &state).await;
         }
     }
 
-    let chosen_model = if use_openai {
+    let chosen_model = if use_director_openai {
         request
             .director_model
             .as_deref()
@@ -4004,7 +4021,7 @@ pub async fn generate_visual_sfx_overlays(
     } else {
         pick_available_text_model(request.director_model.as_deref()).await
     };
-    let chosen_vision_model = if use_openai {
+    let chosen_vision_model = if use_vision_openai {
         request
             .vision_model
             .as_deref()
@@ -4037,7 +4054,7 @@ pub async fn generate_visual_sfx_overlays(
         .to_string();
     let pexels_key = request.pexels_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let unsplash_key = request.unsplash_access_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let allow_ai_img_fallback = request.ai_image_gen_fallback.unwrap_or(false) && use_openai;
+    let allow_ai_img_fallback = request.ai_image_gen_fallback.unwrap_or(false) && (use_director_openai || use_vision_openai);
 
     let mut model_used_label;
     let mut topic_summary = request.director_rules.as_deref().unwrap_or("").trim().to_string();
@@ -4052,18 +4069,19 @@ pub async fn generate_visual_sfx_overlays(
         .collect();
     let mut plans = if let Some(ref model_name) = chosen_model {
         model_used_label = "Smart Keyword Analyzer".to_string();
-        if !use_openai {
+        if !use_director_openai {
             prepare_gpu_vram_for_model(model_name).await;
         }
+        let provider_label = if use_director_openai { "API OpenAI" } else { "AI lokal" };
         emit_visual_progress(
             &app,
             21,
-            &format!("AI lokal ({model_name}) menilai segmen Whisper untuk gambar konteks..."),
+            &format!("{provider_label} ({model_name}) menilai segmen Whisper untuk gambar konteks..."),
             false,
             None,
         );
         let ai_res = extract_keywords_with_ollama(
-            &ai_client,
+            &text_ai_client,
             &request.cues,
             model_name,
             request.director_rules.as_deref().unwrap_or(""),
@@ -4080,10 +4098,10 @@ pub async fn generate_visual_sfx_overlays(
         if cancel_tok.is_cancelled() {
             return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
         }
-        if !use_openai {
+        if !use_director_openai && !use_vision_openai {
             if let Some(ref vis_m) = chosen_vision_model {
                 if vis_m != model_name {
-                    unload_model(&ai_client, model_name).await;
+                    unload_model(&text_ai_client, model_name).await;
                 }
             }
         }
@@ -4335,17 +4353,17 @@ pub async fn generate_visual_sfx_overlays(
     });
 
     let vram_prep_fut = async {
-        if !use_openai {
+        if !use_vision_openai {
             if let Some(ref vm) = chosen_vision_model {
-                prepare_gpu_vram_for_model(vm).await;
+                prewarm_ollama_model(vm, keep_alive_for_role(request.ai_config.as_ref())).await;
             }
         }
     };
     let (mut prefetched_windows, _) = tokio::select! {
         _ = cancel_tok.cancelled() => {
-            if !use_openai {
+            if !use_vision_openai {
                 if let Some(ref vm) = chosen_vision_model {
-                    unload_model(&client, vm).await;
+                    unload_model(&vision_ai_client, vm).await;
                 }
             }
             return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
@@ -4359,15 +4377,15 @@ pub async fn generate_visual_sfx_overlays(
     let mut used_urls = HashSet::new();
     let mut vision_verified_any = false;
     let mut vision_failures = 0usize;
-    let text_ai_alive = use_openai || ai_judged;
+    let text_ai_alive = use_director_openai || ai_judged;
     let mut text_failures = 0usize;
     let mut reserve_candidate: Option<(f64, usize, MatchedVisualPlan, f64, f64, Vec<VisualCandidate>)> = None;
 
     for (idx, plan, start, end, initial_cands) in prefetched_windows.into_iter() {
         if cancel_tok.is_cancelled() {
-            if !use_openai {
+            if !use_vision_openai {
                 if let Some(ref vm) = chosen_vision_model {
-                    unload_model(&client, vm).await;
+                    unload_model(&vision_ai_client, vm).await;
                 }
             }
             return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
@@ -4473,19 +4491,21 @@ pub async fn generate_visual_sfx_overlays(
         if cands.is_empty() {
             if allow_ai_img_fallback {
                 if let Some(ref cfg) = request.ai_config {
-                    if let Some(gen_cand) = generate_ai_fallback_image(
-                        &ai_client,
-                        &client,
-                        &ffmpeg_bin,
-                        &visual_cache_dir,
-                        cfg,
-                        &plan.search_query,
-                        &plan.context_sentence,
-                        &style_preset,
-                    )
-                    .await
-                    {
-                        cands.push(gen_cand);
+                    if let Some(ref oai_c) = openai_ai_client {
+                        if let Some(gen_cand) = generate_ai_fallback_image(
+                            oai_c,
+                            &client,
+                            &ffmpeg_bin,
+                            &visual_cache_dir,
+                            cfg,
+                            &plan.search_query,
+                            &plan.context_sentence,
+                            &style_preset,
+                        )
+                        .await
+                        {
+                            cands.push(gen_cand);
+                        }
                     }
                 }
             }
@@ -4506,7 +4526,7 @@ pub async fn generate_visual_sfx_overlays(
                 None,
             );
             let (reranked, best_score, best_rel, eval_ok) = rerank_candidates_with_vision(
-                &ai_client,
+                &vision_ai_client,
                 &ffmpeg_bin,
                 &visual_cache_dir,
                 vm,
@@ -4521,8 +4541,8 @@ pub async fn generate_visual_sfx_overlays(
             )
             .await;
             if cancel_tok.is_cancelled() {
-                if !use_openai {
-                    unload_model(&client, vm).await;
+                if !use_vision_openai {
+                    unload_model(&vision_ai_client, vm).await;
                 }
                 return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
             }
@@ -4561,7 +4581,7 @@ pub async fn generate_visual_sfx_overlays(
                     };
                     if !fb_cands.is_empty() {
                         let (fb_reranked, fb_score, fb_rel, fb_eval) = rerank_candidates_with_vision(
-                            &ai_client,
+                            &vision_ai_client,
                             &ffmpeg_bin,
                             &visual_cache_dir,
                             vm,
@@ -4576,8 +4596,8 @@ pub async fn generate_visual_sfx_overlays(
                         )
                         .await;
                         if cancel_tok.is_cancelled() {
-                            if !use_openai {
-                                unload_model(&client, vm).await;
+                            if !use_vision_openai {
+                                unload_model(&vision_ai_client, vm).await;
                             }
                             return Err("Proses Auto Gambar & SFX dibatalkan.".to_string());
                         }
@@ -4592,21 +4612,23 @@ pub async fn generate_visual_sfx_overlays(
 
             if allow_ai_img_fallback && eval_ok && (!final_best_rel || final_best_score < 5.0) {
                 if let Some(ref cfg) = request.ai_config {
-                    if let Some(gen_cand) = generate_ai_fallback_image(
-                        &ai_client,
-                        &client,
-                        &ffmpeg_bin,
-                        &visual_cache_dir,
-                        cfg,
-                        &plan.search_query,
-                        &plan.context_sentence,
-                        &style_preset,
-                    )
-                    .await
-                    {
-                        cands.insert(0, gen_cand);
-                        final_best_score = 8.0;
-                        final_best_rel = true;
+                    if let Some(ref oai_c) = openai_ai_client {
+                        if let Some(gen_cand) = generate_ai_fallback_image(
+                            oai_c,
+                            &client,
+                            &ffmpeg_bin,
+                            &visual_cache_dir,
+                            cfg,
+                            &plan.search_query,
+                            &plan.context_sentence,
+                            &style_preset,
+                        )
+                        .await
+                        {
+                            cands.insert(0, gen_cand);
+                            final_best_score = 8.0;
+                            final_best_rel = true;
+                        }
                     }
                 }
             }
@@ -4627,7 +4649,7 @@ pub async fn generate_visual_sfx_overlays(
             .filter(|_| text_ai_alive && text_failures < 2)
         {
             let (reranked, best_score, best_rel, eval_ok) = verify_candidates_with_text_ai(
-                &ai_client,
+                &text_ai_client,
                 text_m,
                 cands,
                 &plan.keyword,
@@ -4676,7 +4698,7 @@ pub async fn generate_visual_sfx_overlays(
                     };
                     if !fb_cands.is_empty() {
                         let (fb_reranked, fb_score, fb_rel, fb_eval) = verify_candidates_with_text_ai(
-                            &ai_client,
+                            &text_ai_client,
                             text_m,
                             fb_cands,
                             &plan.keyword,

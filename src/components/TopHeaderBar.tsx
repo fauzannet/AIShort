@@ -54,10 +54,14 @@ export const TopHeaderBar: React.FC = () => {
     ollamaOnline,
     installedModels,
     aiProvider,
+    visionProvider,
+    directorProvider,
     openaiBaseUrl,
     openaiModels,
     isLoadingOpenAiModels,
     setAiProvider,
+    setVisionProvider,
+    setDirectorProvider,
     fetchOpenAiModels,
     selectedVisionModel,
     selectedDirectorModel,
@@ -101,10 +105,14 @@ export const TopHeaderBar: React.FC = () => {
       ollamaOnline: s.ollamaOnline,
       installedModels: s.installedModels,
       aiProvider: s.aiProvider,
+      visionProvider: s.visionProvider,
+      directorProvider: s.directorProvider,
       openaiBaseUrl: s.openaiBaseUrl,
       openaiModels: s.openaiModels,
       isLoadingOpenAiModels: s.isLoadingOpenAiModels,
       setAiProvider: s.setAiProvider,
+      setVisionProvider: s.setVisionProvider,
+      setDirectorProvider: s.setDirectorProvider,
       fetchOpenAiModels: s.fetchOpenAiModels,
       selectedVisionModel: s.selectedVisionModel,
       selectedDirectorModel: s.selectedDirectorModel,
@@ -192,6 +200,11 @@ export const TopHeaderBar: React.FC = () => {
 
   const unreadCount = notifications.filter((n) => !n.read).length;
   const hasUnreadError = notifications.some((n) => !n.read && n.type === "error");
+
+  const isHybridMode = visionProvider !== directorProvider;
+  const isAllOpenAi = visionProvider === "openai" && directorProvider === "openai";
+  const isAllOllama = visionProvider === "ollama" && directorProvider === "ollama";
+  const usesAnyOpenAi = visionProvider === "openai" || directorProvider === "openai";
 
   const visionModels = installedModels.filter((m) => m.isVision);
   const directorModels = installedModels.filter((m) => m.isDirector);
@@ -440,11 +453,15 @@ export const TopHeaderBar: React.FC = () => {
           >
             <Boxes className="h-3.5 w-3.5 text-[#74a8b3] shrink-0" />
             <span className="font-medium">Model AI</span>
-            {aiProvider === "openai" && (
+            {isHybridMode ? (
+              <span className="rounded bg-amber-500/20 border border-amber-400/45 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
+                Hybrid
+              </span>
+            ) : isAllOpenAi ? (
               <span className="rounded bg-emerald-500/20 border border-emerald-500/40 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
                 API
               </span>
-            )}
+            ) : null}
             {activeModelsSummary && (
               <span className="hidden lg:inline-block max-w-[185px] truncate rounded bg-[#141418] border border-[#2a2a32] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                 {activeModelsSummary}
@@ -458,75 +475,131 @@ export const TopHeaderBar: React.FC = () => {
               <div className="flex items-center justify-between border-b border-[#26262e] pb-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
                   <Sparkles className="h-3.5 w-3.5 text-[#74a8b3]" />
-                  <span>Konfigurasi Model AI</span>
+                  <span>Universal Routing AI</span>
                 </div>
                 <button
                   onClick={autoSelectBestModels}
                   disabled={
-                    (aiProvider === "openai" ? openaiModels.length === 0 : installedModels.length === 0) ||
+                    ((visionProvider === "openai" || directorProvider === "openai") && openaiModels.length === 0 && installedModels.length === 0) ||
+                    (isAllOllama && installedModels.length === 0) ||
+                    (isAllOpenAi && openaiModels.length === 0) ||
                     isGeneratingCut
                   }
-                  title="Pilih otomatis model terbaik sesuai provider aktif"
+                  title="Pilih otomatis model terbaik sesuai provider per peran"
                   className="rounded border border-[#32464b] bg-[#202d30] px-2 py-0.5 text-[10px] font-medium text-[#74a8b3] hover:bg-[#28393d] disabled:opacity-40 transition"
                 >
                   Auto Pilih
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-1 rounded-md border border-[#2a2a33] bg-[#131317] p-1">
+              <div className="grid grid-cols-3 gap-1 rounded-md border border-[#2a2a33] bg-[#131317] p-1">
                 <button
                   onClick={() => setAiProvider("ollama")}
                   disabled={isGeneratingCut}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1 text-[11px] font-medium transition ${
-                    aiProvider === "ollama"
+                  className={`inline-flex items-center justify-center gap-1 rounded px-1.5 py-1 text-[10px] font-medium transition ${
+                    isAllOllama
                       ? "bg-[#222c30] text-[#74a8b3] border border-[#3a555c]"
                       : "text-zinc-400 hover:text-zinc-200 border border-transparent"
                   }`}
                 >
                   <Cpu className="h-3 w-3" />
-                  <span>Ollama Lokal</span>
+                  <span>Semua Lokal</span>
+                </button>
+                <button
+                  onClick={() => {
+                    if (!isHybridMode) {
+                      setVisionProvider("openai");
+                      setDirectorProvider("ollama");
+                    }
+                  }}
+                  disabled={isGeneratingCut}
+                  title="Gabungkan 1 model lokal + 1 model API agar VRAM tanpa swap"
+                  className={`inline-flex items-center justify-center gap-1 rounded px-1.5 py-1 text-[10px] font-medium transition ${
+                    isHybridMode
+                      ? "bg-amber-500/20 text-amber-200 border border-amber-400/45"
+                      : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>Hybrid</span>
                 </button>
                 <button
                   onClick={() => setAiProvider("openai")}
                   disabled={isGeneratingCut}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1 text-[11px] font-medium transition ${
-                    aiProvider === "openai"
+                  className={`inline-flex items-center justify-center gap-1 rounded px-1.5 py-1 text-[10px] font-medium transition ${
+                    isAllOpenAi
                       ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
                       : "text-zinc-400 hover:text-zinc-200 border border-transparent"
                   }`}
                 >
                   <Globe className="h-3 w-3" />
-                  <span>OpenAI / 9router</span>
+                  <span>Semua API</span>
                 </button>
               </div>
 
-              {aiProvider === "openai" ? (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 rounded border border-[#282832] bg-[#131317] px-2.5 py-1.5">
-                    <span className="truncate font-mono text-[10px] text-zinc-400" title={openaiBaseUrl}>
-                      {openaiBaseUrl || "http://localhost:20128/v1"}
-                    </span>
-                    <button
-                      onClick={() => void fetchOpenAiModels(false)}
-                      disabled={isLoadingOpenAiModels || isGeneratingCut}
-                      title="Ambil ulang daftar model dari endpoint OpenAI / 9router"
-                      className="inline-flex items-center gap-1 rounded border border-[#32464b] bg-[#1e2a2d] px-2 py-0.5 text-[10px] font-medium text-[#74a8b3] hover:bg-[#26363a] disabled:opacity-40 shrink-0 transition"
-                    >
-                      <RefreshCw className={`h-2.5 w-2.5 ${isLoadingOpenAiModels ? "animate-spin" : ""}`} />
-                      <span>{isLoadingOpenAiModels ? "Memuat..." : "Sync List"}</span>
-                    </button>
-                  </div>
+              {isHybridMode && (
+                <div className="rounded border border-amber-400/30 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-200 leading-snug">
+                  Mode Hybrid Aktif: hanya 1 model lokal di VRAM (tanpa swap, warm 15m).
+                </div>
+              )}
 
-                  <div className="space-y-1">
-                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+              {usesAnyOpenAi && (
+                <div className="flex items-center justify-between gap-2 rounded border border-[#282832] bg-[#131317] px-2.5 py-1.5">
+                  <span className="truncate font-mono text-[10px] text-zinc-400" title={openaiBaseUrl}>
+                    {openaiBaseUrl || "http://localhost:20128/v1"}
+                  </span>
+                  <button
+                    onClick={() => void fetchOpenAiModels(false)}
+                    disabled={isLoadingOpenAiModels || isGeneratingCut}
+                    title="Ambil ulang daftar model dari endpoint OpenAI / 9router"
+                    className="inline-flex items-center gap-1 rounded border border-[#32464b] bg-[#1e2a2d] px-2 py-0.5 text-[10px] font-medium text-[#74a8b3] hover:bg-[#26363a] disabled:opacity-40 shrink-0 transition"
+                  >
+                    <RefreshCw className={`h-2.5 w-2.5 ${isLoadingOpenAiModels ? "animate-spin" : ""}`} />
+                    <span>{isLoadingOpenAiModels ? "Memuat..." : "Sync List"}</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="space-y-2.5">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
                       <Eye className="h-3 w-3 text-[#74a8b3]" />
-                      <span>Vision Model (Analisis Frame)</span>
+                      <span>Vision (Frame)</span>
                     </label>
+                    <div className="inline-flex rounded border border-[#2a2a33] bg-[#131317] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setVisionProvider("ollama")}
+                        disabled={isGeneratingCut}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                          visionProvider === "ollama"
+                            ? "bg-[#222c30] text-[#74a8b3]"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        Lokal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVisionProvider("openai")}
+                        disabled={isGeneratingCut}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                          visionProvider === "openai"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        API
+                      </button>
+                    </div>
+                  </div>
+                  {visionProvider === "openai" ? (
                     <select
                       value={selectedVisionModel}
                       onChange={(e) => setSelectedVisionModel(e.target.value)}
                       disabled={(openaiModels.length === 0 && !selectedVisionModel) || isGeneratingCut}
-                      className="w-full rounded-md border border-[#2f2f38] bg-[#131316] px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:border-[#5a9ca8] focus:outline-none cursor-pointer disabled:opacity-50"
+                      className="w-full rounded-md border border-[#2f2f38] bg-[#131316] px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:border-emerald-400 focus:outline-none cursor-pointer disabled:opacity-50"
                     >
                       {openaiModels.length === 0 && !selectedVisionModel ? (
                         <option value="">Klik Sync List / Atur API</option>
@@ -543,43 +616,7 @@ export const TopHeaderBar: React.FC = () => {
                         </>
                       )}
                     </select>
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
-                      <Sparkles className="h-3 w-3 text-zinc-300" />
-                      <span>Director Model (Naskah &amp; Cut)</span>
-                    </label>
-                    <select
-                      value={selectedDirectorModel}
-                      onChange={(e) => setSelectedDirectorModel(e.target.value)}
-                      disabled={(openaiModels.length === 0 && !selectedDirectorModel) || isGeneratingCut}
-                      className="w-full rounded-md border border-[#2f2f38] bg-[#131316] px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:border-[#5a9ca8] focus:outline-none cursor-pointer disabled:opacity-50"
-                    >
-                      {openaiModels.length === 0 && !selectedDirectorModel ? (
-                        <option value="">Klik Sync List / Atur API</option>
-                      ) : (
-                        <>
-                          {selectedDirectorModel && !openaiModels.some((m) => m.id === selectedDirectorModel) && (
-                            <option value={selectedDirectorModel}>{selectedDirectorModel}</option>
-                          )}
-                          {openaiModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.id}
-                            </option>
-                          ))}
-                        </>
-                      )}
-                    </select>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <div className="space-y-1">
-                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
-                      <Eye className="h-3 w-3 text-[#74a8b3]" />
-                      <span>Vision Model (Analisis Frame)</span>
-                    </label>
+                  ) : (
                     <select
                       value={selectedVisionModel}
                       onChange={(e) => setSelectedVisionModel(e.target.value)}
@@ -602,13 +639,65 @@ export const TopHeaderBar: React.FC = () => {
                         </>
                       )}
                     </select>
-                  </div>
+                  )}
+                </div>
 
-                  <div className="space-y-1">
-                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
                       <Sparkles className="h-3 w-3 text-zinc-300" />
-                      <span>Director Model (Naskah &amp; Cut)</span>
+                      <span>Director (Cut &amp; Teks)</span>
                     </label>
+                    <div className="inline-flex rounded border border-[#2a2a33] bg-[#131317] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setDirectorProvider("ollama")}
+                        disabled={isGeneratingCut}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                          directorProvider === "ollama"
+                            ? "bg-[#222c30] text-[#74a8b3]"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        Lokal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDirectorProvider("openai")}
+                        disabled={isGeneratingCut}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                          directorProvider === "openai"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        API
+                      </button>
+                    </div>
+                  </div>
+                  {directorProvider === "openai" ? (
+                    <select
+                      value={selectedDirectorModel}
+                      onChange={(e) => setSelectedDirectorModel(e.target.value)}
+                      disabled={(openaiModels.length === 0 && !selectedDirectorModel) || isGeneratingCut}
+                      className="w-full rounded-md border border-[#2f2f38] bg-[#131316] px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:border-emerald-400 focus:outline-none cursor-pointer disabled:opacity-50"
+                    >
+                      {openaiModels.length === 0 && !selectedDirectorModel ? (
+                        <option value="">Klik Sync List / Atur API</option>
+                      ) : (
+                        <>
+                          {selectedDirectorModel && !openaiModels.some((m) => m.id === selectedDirectorModel) && (
+                            <option value={selectedDirectorModel}>{selectedDirectorModel}</option>
+                          )}
+                          {openaiModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.id}
+                            </option>
+                          ))}
+                        </>
+                      )}
+                    </select>
+                  ) : (
                     <select
                       value={selectedDirectorModel}
                       onChange={(e) => setSelectedDirectorModel(e.target.value)}
@@ -631,9 +720,9 @@ export const TopHeaderBar: React.FC = () => {
                         </>
                       )}
                     </select>
-                  </div>
+                  )}
                 </div>
-              )}
+              </div>
 
               <div className="border-t border-[#26262e] pt-2.5 space-y-1">
                 <button

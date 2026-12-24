@@ -67,6 +67,10 @@ pub struct OpenAiProviderConfig {
     pub provider: String,
     pub base_url: String,
     pub api_key: String,
+    #[serde(default)]
+    pub vision_provider: Option<String>,
+    #[serde(default)]
+    pub director_provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1804,6 +1808,77 @@ pub fn is_openai_provider(cfg: Option<&OpenAiProviderConfig>) -> bool {
     c.provider.trim().eq_ignore_ascii_case("openai") && !c.base_url.trim().is_empty()
 }
 
+pub fn is_vision_openai(cfg: Option<&OpenAiProviderConfig>) -> bool {
+    let Some(c) = cfg else {
+        return false;
+    };
+    if c.base_url.trim().is_empty() {
+        return false;
+    }
+    match c.vision_provider.as_deref().map(str::trim) {
+        Some(vp) if !vp.is_empty() => vp.eq_ignore_ascii_case("openai"),
+        _ => is_openai_provider(Some(c)),
+    }
+}
+
+pub fn is_director_openai(cfg: Option<&OpenAiProviderConfig>) -> bool {
+    let Some(c) = cfg else {
+        return false;
+    };
+    if c.base_url.trim().is_empty() {
+        return false;
+    }
+    match c.director_provider.as_deref().map(str::trim) {
+        Some(dp) if !dp.is_empty() => dp.eq_ignore_ascii_case("openai"),
+        _ => is_openai_provider(Some(c)),
+    }
+}
+
+pub fn is_hybrid_single_local(cfg: Option<&OpenAiProviderConfig>) -> bool {
+    is_vision_openai(cfg) != is_director_openai(cfg)
+}
+
+pub fn keep_alive_for_role(cfg: Option<&OpenAiProviderConfig>) -> &'static str {
+    if is_hybrid_single_local(cfg) {
+        "15m"
+    } else {
+        "5m"
+    }
+}
+
+pub async fn prewarm_ollama_model(target_model: &str, keep_alive: &str) {
+    let norm = normalize_ollama_model_tag(target_model);
+    if norm.is_empty() {
+        return;
+    }
+    prepare_gpu_vram_for_model(target_model).await;
+    if is_ollama_model_warm(target_model) {
+        return;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(120))
+        .build()
+    else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "model": target_model,
+        "keep_alive": keep_alive
+    });
+    if let Ok(resp) = client
+        .post(format!("{OLLAMA_BASE_URL}/api/generate"))
+        .json(&payload)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            set_ollama_model_warm(&norm);
+        }
+    }
+}
+
 pub fn normalize_openai_base_url(raw: &str) -> String {
     let mut url = raw.trim().trim_end_matches('/').to_string();
     if url.is_empty() {
@@ -2414,7 +2489,7 @@ pub async fn analyze_frame_vision(
     let system_prompt = "You analyze video clips for 9:16 vertical short videos. The image may be a 3-panel sequence (Left=Start, Center=Mid, Right=End) of one video clip or a single frame. Evaluate motion stability, subject position, and shot framing. ONLY set is_usable=false for completely pitch-black screens, blank screens, or static text-only outro/end cards with no real scene. Keep is_usable=true and has_large_text=false for normal action, people, objects, food, gaming, travel, small subtitles, corner watermarks, UI/HUD, or signs. Set shot_type to CLOSEUP|MEDIUM|WIDE|ACTION, focus_x_pct (0=far left, 50=center, 100=far right) to keep the main subject centered in 9:16 crop, and visual_keywords as 3-5 short bilingual English+Indonesian keywords describing the scene. Reply strictly in JSON: {\"is_usable\":bool,\"has_large_text\":bool,\"visual_score\":1-10,\"hook_potential\":1-10,\"energy_score\":1-10,\"shot_type\":\"CLOSEUP|MEDIUM|WIDE|ACTION\",\"focus_x_pct\":0-100,\"visual_keywords\":[\"word1\",\"kata2\"],\"vibe_tag\":\"1-2 words\",\"action_description\":\"short 1 sentence\",\"suggested_role\":\"HOOK|BODY|OUTRO\",\"short_tag\":\"2 words\"}";
     let prompt = format!("Evaluate this clip under user rule: {director_rules}");
 
-    let raw_text = if is_openai_provider(ai_config) {
+    let raw_text = if is_vision_openai(ai_config) {
         let cfg = ai_config.unwrap();
         let data_url = encode_image_data_url(frame_path)?;
         let vision_schema = serde_json::json!({
@@ -2483,7 +2558,7 @@ pub async fn analyze_frame_vision(
         let keep_alive_val = if unload_after {
             serde_json::json!(0)
         } else {
-            serde_json::json!("5m")
+            serde_json::json!(keep_alive_for_role(ai_config))
         };
 
         let mut payload = serde_json::json!({
@@ -3247,7 +3322,7 @@ pub async fn generate_storyline_json(
         vibe_profile.tempo_class
     );
 
-    let raw_text = if is_openai_provider(ai_config) {
+    let raw_text = if is_director_openai(ai_config) {
         let cfg = ai_config.unwrap();
         let storyline_schema = serde_json::json!({
             "type": "object",
@@ -3300,7 +3375,7 @@ pub async fn generate_storyline_json(
         let keep_alive_val = if unload_after {
             serde_json::json!(0)
         } else {
-            serde_json::json!("5m")
+            serde_json::json!(keep_alive_for_role(ai_config))
         };
 
         let low_dir = model.to_lowercase();
@@ -3467,7 +3542,7 @@ pub async fn proofread_subtitle_cues_with_ai(
         return updates;
     }
 
-    let use_openai = is_openai_provider(ai_config);
+    let use_openai = is_director_openai(ai_config);
     if !use_openai && !is_ollama_api_online().await {
         return updates;
     }
@@ -3557,7 +3632,7 @@ pub async fn proofread_subtitle_cues_with_ai(
                 "prompt": prompt,
                 "format": "json",
                 "stream": true,
-                "keep_alive": "5m",
+                "keep_alive": keep_alive_for_role(ai_config),
                 "options": {
                     "temperature": 0.1,
                     "num_ctx": 2048,

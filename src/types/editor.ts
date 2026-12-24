@@ -59,6 +59,8 @@ export interface OpenAiProviderConfig {
   provider: AiProviderMode;
   baseUrl: string;
   apiKey: string;
+  visionProvider?: AiProviderMode;
+  directorProvider?: AiProviderMode;
 }
 
 export interface OpenAiModelInfo {

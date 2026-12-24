@@ -2,6 +2,14 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.7] - 2026-12-24
+### Pembaruan Utama
+- **Pengaturan AI Universal (Kombinasi Hybrid Lokal & API)**: Memisahkan konfigurasi provider **Vision** dan **Director** (`visionProvider` & `directorProvider`) baik di popover header maupun **AI Model Manager** lengkap dengan preset cepat (**Semua Lokal**, **Hybrid / Vision API + Dir Lokal / Vision Lokal + Dir API**, **Semua API**).
+- **Optimasi VRAM 1 Model Lokal di Mode Hybrid**: Memperpanjang `keep_alive` menjadi `15m`, meniadakan bongkar-pasang model antar tahap saat hanya 1 model lokal dipakai, serta menjalankan `prewarm_ollama_model` paralel bersamaan dengan Vision API / prefetch pencarian gambar.
+- **Perbaikan UI Panel Progres & Telemetri AI**: Merapikan kartu progres agar netral, presisi (`tabular-nums`), bebas duplikasi metrik latensi, dan bebas pill berlebihan.
+- **Shortcut ala CapCut & Replay Otomatis**: Menambahkan aksi `togglePlayback` (`Spasi`, `K`, maupun tombol Play) agar otomatis memutar ulang dari `00:00.0` saat di detik akhir (termasuk setelah menyentuh slider scrubber), plus shortcut `Ctrl+B`/`S`, `V`/`A`, `B`, `Y`, `Q`/`[`, `W`/`]`, `J`/`L`, `ArrowLeft`/`ArrowRight`, `Alt+ArrowLeft`/`Alt+ArrowRight`, `Home`/`End`, `Ctrl+=`/`-`, `Shift+S`, dan `M`.
+- **Perbaikan Bug Layar Preview Hitam Gelap**: Memperketat deteksi `needs_webview_compat_proxy` (dimensi ganjil, >1080p/1920p, HDR/BT.2020, profil 10-bit/4:2:2, level tinggi), memproduksi proxy H.264 `main@4.0` tanpa B-frame (`-bf 0`) dengan profil warna `bt709` (`v3_bt709`), serta menambahkan deteksi otomatis *silent black-frame* dan `videoWidth === 0` di `CenterPreviewPlayer.tsx` pada `onLoadedMetadata`, `onLoadedData`, dan `onSeeked`.
+
 ## [v1.4.6] - 2026-12-22
 ### Pembaruan Utama
 - **Percepatan Pipeline Auto-Cut & Director (`qwen3:4b` + `qwen3-vl:2b`) Hingga < 10 Menit**: Mengaktifkan `"think": false` pada `generate_storyline_json`, meringkas kandidat Director (`18–28` kandidat paling relevan dengan `54` karakter deskripsi & `3` keyword teratas) pada `num_ctx: 2048` & `dir_predict: 550–1050` agar `qwen3:4b` muat penuh di VRAM 4 GB, memperkecil strip Vision 3-panel menjadi `160×160` (`480×160`) dengan `vision_predict: 150`, serta memfokuskan pre-seleksi adegan dinamis (`max_scenes_per_video` adaptif `2–6`, ambang `sc < 0.28`).

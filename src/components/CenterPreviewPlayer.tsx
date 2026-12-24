@@ -178,6 +178,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     setSafeZoneMode,
     isPlaying,
     setIsPlaying,
+    togglePlayback,
     currentTime,
     setCurrentTime,
     lockedTracks,
@@ -223,6 +224,7 @@ export const CenterPreviewPlayer: React.FC = () => {
       setSafeZoneMode: s.setSafeZoneMode,
       isPlaying: s.isPlaying,
       setIsPlaying: s.setIsPlaying,
+      togglePlayback: s.togglePlayback,
       currentTime: s.currentTime,
       setCurrentTime: s.setCurrentTime,
       lockedTracks: s.lockedTracks,
@@ -237,6 +239,8 @@ export const CenterPreviewPlayer: React.FC = () => {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const lastFrameRef = useRef<number>(0);
   const proxyRequestingRef = useRef<Set<string>>(new Set());
+  const blackProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blackProbedSrcRef = useRef<Set<string>>(new Set());
   const [convertingPreviewLabel, setConvertingPreviewLabel] = useState<string | null>(null);
   const [isPreviewFullscreen, setIsPreviewFullscreen] = useState(false);
   const [canvasHeight, setCanvasHeight] = useState<number>(430);
@@ -609,15 +613,21 @@ export const CenterPreviewPlayer: React.FC = () => {
     }
     el.setAttribute("data-src", mediaPath);
     el.src = convertFileSrc(mediaPath);
-    el.onloadedmetadata = () => {
+    const applyPendingSeekAndPlay = () => {
       const savedSeek = Number(el.getAttribute("data-target-seek") ?? "0");
-      if (Number.isFinite(savedSeek) && Math.abs(el.currentTime - savedSeek) > 0.04) {
-        el.currentTime = Math.max(0, savedSeek);
+      const clampedSeek =
+        Number.isFinite(el.duration) && el.duration > 0.08
+          ? Math.min(Math.max(0, savedSeek), el.duration - 0.04)
+          : Math.max(0, savedSeek);
+      if (Number.isFinite(clampedSeek) && !el.seeking && Math.abs(el.currentTime - clampedSeek) > 0.04) {
+        el.currentTime = clampedSeek;
       }
       if (useEditorStore.getState().isPlaying && el.getAttribute("data-auto-play") === "1") {
         void el.play().catch(() => {});
       }
     };
+    el.onloadedmetadata = applyPendingSeekAndPlay;
+    el.oncanplay = applyPendingSeekAndPlay;
     el.load();
     return true;
   };
@@ -642,9 +652,13 @@ export const CenterPreviewPlayer: React.FC = () => {
     }
     vidB?.pause();
     const changed = syncElementSource(vidA, rawTargetPath, currentTime, true);
+    const clampedRaw =
+      Number.isFinite(vidA.duration) && vidA.duration > 0.08
+        ? Math.min(currentTime, vidA.duration - 0.04)
+        : currentTime;
     if (!changed && !isPlaying && vidA.readyState >= 1 && !vidA.seeking) {
-      if (Math.abs(vidA.currentTime - currentTime) > 0.05) {
-        vidA.currentTime = currentTime;
+      if (Math.abs(vidA.currentTime - clampedRaw) > 0.05) {
+        vidA.currentTime = clampedRaw;
       }
     }
   }, [previewMode, rawTargetPath, activeSlot]);
@@ -746,9 +760,13 @@ export const CenterPreviewPlayer: React.FC = () => {
     const vidB = videoBRef.current;
 
     if (previewMode === "raw") {
+      const clampedRaw =
+        vidA && Number.isFinite(vidA.duration) && vidA.duration > 0.08
+          ? Math.min(currentTime, vidA.duration - 0.04)
+          : currentTime;
       if (vidA && rawVideoSrc && !isPlaying && vidA.readyState >= 1 && !vidA.seeking) {
-        if (Math.abs(vidA.currentTime - currentTime) > 0.05) {
-          vidA.currentTime = currentTime;
+        if (Math.abs(vidA.currentTime - clampedRaw) > 0.05) {
+          vidA.currentTime = clampedRaw;
         }
       }
       if (isPlaying && vidA && rawVideoSrc) {
@@ -898,6 +916,57 @@ export const CenterPreviewPlayer: React.FC = () => {
     if (previewMode === "raw" && videoARef.current) {
       videoARef.current.currentTime = clamped;
     }
+  };
+
+  const isSampledVideoBlack = (el: HTMLVideoElement): boolean => {
+    try {
+      if (!blackProbeCanvasRef.current) {
+        blackProbeCanvasRef.current = document.createElement("canvas");
+        blackProbeCanvasRef.current.width = 16;
+        blackProbeCanvasRef.current.height = 16;
+      }
+      const ctx = blackProbeCanvasRef.current.getContext("2d", {
+        willReadFrequently: true,
+      });
+      if (!ctx) return false;
+      ctx.drawImage(el, 0, 0, 16, 16);
+      const data = ctx.getImageData(0, 0, 16, 16).data;
+      let maxRgb = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = Math.max(data[i], data[i + 1], data[i + 2]);
+        if (lum > maxRgb) maxRgb = lum;
+        if (maxRgb > 3) return false;
+      }
+      return data.length > 0 && maxRgb <= 3;
+    } catch {
+      return false;
+    }
+  };
+
+  const probeBlackFrameAndRepair = (slot: "A" | "B", el: HTMLVideoElement) => {
+    if (el.videoWidth === 0 || el.videoHeight === 0) {
+      handleVideoDecodeError(slot);
+      return;
+    }
+    const loadedSrc = el.getAttribute("data-src") ?? "";
+    if (!loadedSrc || blackProbedSrcRef.current.has(loadedSrc)) return;
+    if (el.readyState < 2 || el.currentTime < 0.2) return;
+    if (!isSampledVideoBlack(el)) {
+      blackProbedSrcRef.current.add(loadedSrc);
+      return;
+    }
+    const checkT = el.currentTime;
+    window.setTimeout(() => {
+      if (el.getAttribute("data-src") !== loadedSrc || el.readyState < 2) return;
+      if (Math.abs(el.currentTime - checkT) > 0.25 && !isSampledVideoBlack(el)) {
+        blackProbedSrcRef.current.add(loadedSrc);
+        return;
+      }
+      if (isSampledVideoBlack(el)) {
+        blackProbedSrcRef.current.add(loadedSrc);
+        handleVideoDecodeError(slot);
+      }
+    }, 160);
   };
 
   const handleVideoDecodeError = (slot: "A" | "B") => {
@@ -1421,13 +1490,17 @@ export const CenterPreviewPlayer: React.FC = () => {
                 muted={previewMode === "timeline" ? (slotAIsActive ? (clipForSlotA?.muted ?? true) : true) : false}
                 playsInline
                 preload="auto"
-                onLoadedData={(e) => {
-                  setConvertingPreviewLabel(null);
+                onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
                   if (v.videoWidth === 0 || v.videoHeight === 0) {
                     handleVideoDecodeError("A");
                   }
                 }}
+                onLoadedData={(e) => {
+                  setConvertingPreviewLabel(null);
+                  probeBlackFrameAndRepair("A", e.currentTarget);
+                }}
+                onSeeked={(e) => probeBlackFrameAndRepair("A", e.currentTarget)}
                 onError={() => handleVideoDecodeError("A")}
                 style={styleSlotA}
                 className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
@@ -1437,13 +1510,17 @@ export const CenterPreviewPlayer: React.FC = () => {
                 muted={previewMode === "timeline" ? (slotBIsActive ? (clipForSlotB?.muted ?? true) : true) : true}
                 playsInline
                 preload="auto"
-                onLoadedData={(e) => {
-                  setConvertingPreviewLabel(null);
+                onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
                   if (v.videoWidth === 0 || v.videoHeight === 0) {
                     handleVideoDecodeError("B");
                   }
                 }}
+                onLoadedData={(e) => {
+                  setConvertingPreviewLabel(null);
+                  probeBlackFrameAndRepair("B", e.currentTarget);
+                }}
+                onSeeked={(e) => probeBlackFrameAndRepair("B", e.currentTarget)}
                 onError={() => handleVideoDecodeError("B")}
                 style={styleSlotB}
                 className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
@@ -1806,9 +1883,9 @@ export const CenterPreviewPlayer: React.FC = () => {
 
       <div className="flex items-center gap-3 border-t border-[#26262b] bg-[#161618] px-4 py-2 shrink-0">
         <button
-          onClick={() => setIsPlaying(!isPlaying)}
+          onClick={() => togglePlayback()}
           disabled={totalDuration <= 0}
-          title="Play / Pause (Spasi)"
+          title="Play / Pause (Spasi / K)"
           className="flex h-7 w-7 items-center justify-center rounded-md bg-[#242429] border border-[#32323a] text-zinc-100 hover:bg-[#2e2e36] disabled:opacity-40 transition"
         >
           {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 ml-0.5" />}
