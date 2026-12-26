@@ -8,6 +8,7 @@ use crate::ollama_manager::{
     OpenAiProviderConfig,
 };
 use crate::video_engine::{AudioTimelineClip, TimelineClip};
+use crate::whisper_engine::run_whisper_resident_inference;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -2046,17 +2047,18 @@ pub async fn generate_auto_subtitles(
         let mut last_err: Option<String> = None;
         let mut whisper_started: Option<Instant> = None;
         let mut streamed_word_total: u64 = 0;
+        let mut resident_json_result: Option<String> = None;
 
         if let Some(ref cli) = cuda_cli {
             gpu_attempted = true;
             whisper_started = Some(Instant::now());
-            match run_whisper_cli(
+            if let Some(res) = run_whisper_resident_inference(
                 &app,
+                &state,
                 cli,
                 &model_path,
                 &model_id,
                 &wav_path,
-                &out_prefix,
                 &request.language,
                 &whisper_prompt,
                 Some("GPU CUDA"),
@@ -2065,13 +2067,46 @@ pub async fn generate_auto_subtitles(
             )
             .await
             {
-                Ok(wc) => {
-                    dev_used = "GPU CUDA";
-                    streamed_word_total = wc;
-                    completed = true;
+                match res {
+                    Ok((j, wc)) => {
+                        dev_used = "GPU CUDA (Resident)";
+                        streamed_word_total = wc;
+                        resident_json_result = Some(j);
+                        completed = true;
+                    }
+                    Err(err) => {
+                        if cancel_tok.is_cancelled() {
+                            let _ = fs::remove_dir_all(&work_dir);
+                            return Err(err);
+                        }
+                        last_err = Some(err);
+                    }
                 }
-                Err(err) => {
-                    last_err = Some(err);
+            }
+            if !completed {
+                match run_whisper_cli(
+                    &app,
+                    cli,
+                    &model_path,
+                    &model_id,
+                    &wav_path,
+                    &out_prefix,
+                    &request.language,
+                    &whisper_prompt,
+                    Some("GPU CUDA"),
+                    dur,
+                    &cancel_tok,
+                )
+                .await
+                {
+                    Ok(wc) => {
+                        dev_used = "GPU CUDA";
+                        streamed_word_total = wc;
+                        completed = true;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
                 }
             }
             if cancel_tok.is_cancelled() {
@@ -2099,13 +2134,13 @@ pub async fn generate_auto_subtitles(
                 }
                 gpu_attempted = true;
                 whisper_started = Some(Instant::now());
-                match run_whisper_cli(
+                if let Some(res) = run_whisper_resident_inference(
                     &app,
+                    &state,
                     cli,
                     &model_path,
                     &model_id,
                     &wav_path,
-                    &out_prefix,
                     &request.language,
                     &whisper_prompt,
                     Some("GPU Vulkan"),
@@ -2114,13 +2149,46 @@ pub async fn generate_auto_subtitles(
                 )
                 .await
                 {
-                    Ok(wc) => {
-                        dev_used = "GPU Vulkan";
-                        streamed_word_total = wc;
-                        completed = true;
+                    match res {
+                        Ok((j, wc)) => {
+                            dev_used = "GPU Vulkan (Resident)";
+                            streamed_word_total = wc;
+                            resident_json_result = Some(j);
+                            completed = true;
+                        }
+                        Err(err) => {
+                            if cancel_tok.is_cancelled() {
+                                let _ = fs::remove_dir_all(&work_dir);
+                                return Err(err);
+                            }
+                            last_err = Some(err);
+                        }
                     }
-                    Err(err) => {
-                        last_err = Some(err);
+                }
+                if !completed {
+                    match run_whisper_cli(
+                        &app,
+                        cli,
+                        &model_path,
+                        &model_id,
+                        &wav_path,
+                        &out_prefix,
+                        &request.language,
+                        &whisper_prompt,
+                        Some("GPU Vulkan"),
+                        dur,
+                        &cancel_tok,
+                    )
+                    .await
+                    {
+                        Ok(wc) => {
+                            dev_used = "GPU Vulkan";
+                            streamed_word_total = wc;
+                            completed = true;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
                     }
                 }
                 if cancel_tok.is_cancelled() {
@@ -2179,10 +2247,14 @@ pub async fn generate_auto_subtitles(
             }
         }
 
-        let json_path = work_dir.join("words_out.json");
-        let fresh_json = tokio::fs::read_to_string(&json_path)
-            .await
-            .map_err(|_| "Hasil transkripsi Whisper tidak ditemukan.".to_string())?;
+        let fresh_json = if let Some(rj) = resident_json_result {
+            rj
+        } else {
+            let json_path = work_dir.join("words_out.json");
+            tokio::fs::read_to_string(&json_path)
+                .await
+                .map_err(|_| "Hasil transkripsi Whisper tidak ditemukan.".to_string())?
+        };
         let whisper_wall_ms = whisper_started
             .map(|s| s.elapsed().as_millis() as u64)
             .unwrap_or(0)

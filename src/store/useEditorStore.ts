@@ -80,6 +80,7 @@ import {
   listWhisperModels,
   loadAutosaveDraft,
   loadProjectFile,
+  prioritizeVideoProxy,
   pullModel,
   saveAutosaveDraft,
   saveProjectFile,
@@ -87,6 +88,23 @@ import {
   setStorageDirectory,
   snapTimelineToBeats,
 } from "../lib/tauriApi";
+import {
+  buildActiveAiConfig,
+  findMatchingInstalled,
+  loadSavedAiProviderSettings,
+  persistAiProviderSettings,
+  pickBestModel,
+  pickBestOpenAiModels,
+  pickPreferredInstalledWhisperModel,
+} from "./aiSettingsStorage";
+import {
+  getEffectiveMasterDuration,
+  getTimelineTotalDuration,
+  makeAudioClip,
+  recalculateTimeline,
+} from "./timelineMath";
+
+export { getEffectiveMasterDuration, getTimelineTotalDuration };
 
 export type LeftTab = "videos" | "audio" | "captions" | "visuals" | "transitions" | "rules";
 export type ModelManagerTab = "ollama" | "openai" | "whisper";
@@ -596,399 +614,7 @@ function persistCustomSubtitlePresets(all: SubtitleStylePreset[]): void {
   }
 }
 
-const AI_PROVIDER_STORAGE_KEY = "autocut_ai_provider_v1";
-
-interface SavedAiProviderSettings {
-  aiProvider: AiProviderMode;
-  visionProvider: AiProviderMode;
-  directorProvider: AiProviderMode;
-  openaiBaseUrl: string;
-  openaiApiKey: string;
-  openaiVisionModel: string;
-  openaiDirectorModel: string;
-  ollamaVisionModel: string;
-  ollamaDirectorModel: string;
-  openaiModels: OpenAiModelInfo[];
-  pexelsApiKey: string;
-  unsplashAccessKey: string;
-  visualStylePreset: VisualStylePreset;
-  aiImageGenFallback: boolean;
-  subtitleModelId: string;
-  subtitleLanguage: string;
-  subtitleDevice: WhisperComputeDevice;
-}
-
-const DEFAULT_AI_PROVIDER_SETTINGS: SavedAiProviderSettings = {
-  aiProvider: "ollama",
-  visionProvider: "ollama",
-  directorProvider: "ollama",
-  openaiBaseUrl: "http://localhost:20128/v1",
-  openaiApiKey: "",
-  openaiVisionModel: "",
-  openaiDirectorModel: "",
-  ollamaVisionModel: "",
-  ollamaDirectorModel: "",
-  openaiModels: [],
-  pexelsApiKey: "",
-  unsplashAccessKey: "",
-  visualStylePreset: "auto",
-  aiImageGenFallback: false,
-  subtitleModelId: "small",
-  subtitleLanguage: "id",
-  subtitleDevice: "auto",
-};
-
-const WHISPER_QUALITY_ORDER = [
-  "large-v3-turbo-q8_0",
-  "large-v3-turbo-q5_0",
-  "large-v3-turbo",
-  "large-v3-q5_0",
-  "large-v3",
-  "medium-q5_0",
-  "medium",
-  "small-q8_0",
-  "small",
-  "base",
-  "tiny",
-];
-
-function pickPreferredInstalledWhisperModel(
-  list: WhisperModelStatus[],
-  currentId: string
-): string {
-  if (list.some((m) => m.id === currentId && m.installed)) {
-    return currentId;
-  }
-  for (const id of WHISPER_QUALITY_ORDER) {
-    if (list.some((m) => m.id === id && m.installed)) {
-      return id;
-    }
-  }
-  return currentId || "small";
-}
-
-function loadSavedAiProviderSettings(): SavedAiProviderSettings {
-  try {
-    const raw = localStorage.getItem(AI_PROVIDER_STORAGE_KEY);
-    if (!raw) return DEFAULT_AI_PROVIDER_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<SavedAiProviderSettings>;
-    const validStyle =
-      parsed.visualStylePreset === "editorial" ||
-      parsed.visualStylePreset === "food" ||
-      parsed.visualStylePreset === "history" ||
-      parsed.visualStylePreset === "cinematic"
-        ? parsed.visualStylePreset
-        : "auto";
-    const fallbackProvider: AiProviderMode =
-      parsed.aiProvider === "openai" ? "openai" : "ollama";
-    const visionProvider: AiProviderMode =
-      parsed.visionProvider === "openai"
-        ? "openai"
-        : parsed.visionProvider === "ollama"
-        ? "ollama"
-        : fallbackProvider;
-    const directorProvider: AiProviderMode =
-      parsed.directorProvider === "openai"
-        ? "openai"
-        : parsed.directorProvider === "ollama"
-        ? "ollama"
-        : fallbackProvider;
-    return {
-      aiProvider:
-        visionProvider === "openai" || directorProvider === "openai"
-          ? "openai"
-          : "ollama",
-      visionProvider,
-      directorProvider,
-      openaiBaseUrl:
-        typeof parsed.openaiBaseUrl === "string" && parsed.openaiBaseUrl.trim()
-          ? parsed.openaiBaseUrl
-          : DEFAULT_AI_PROVIDER_SETTINGS.openaiBaseUrl,
-      openaiApiKey: typeof parsed.openaiApiKey === "string" ? parsed.openaiApiKey : "",
-      openaiVisionModel: typeof parsed.openaiVisionModel === "string" ? parsed.openaiVisionModel : "",
-      openaiDirectorModel: typeof parsed.openaiDirectorModel === "string" ? parsed.openaiDirectorModel : "",
-      ollamaVisionModel: typeof parsed.ollamaVisionModel === "string" ? parsed.ollamaVisionModel : "",
-      ollamaDirectorModel: typeof parsed.ollamaDirectorModel === "string" ? parsed.ollamaDirectorModel : "",
-      openaiModels: Array.isArray(parsed.openaiModels)
-        ? parsed.openaiModels.filter((m) => m && typeof m.id === "string")
-        : [],
-      pexelsApiKey: typeof parsed.pexelsApiKey === "string" ? parsed.pexelsApiKey : "",
-      unsplashAccessKey: typeof parsed.unsplashAccessKey === "string" ? parsed.unsplashAccessKey : "",
-      visualStylePreset: validStyle,
-      aiImageGenFallback: parsed.aiImageGenFallback === true,
-      subtitleModelId:
-        typeof parsed.subtitleModelId === "string" && parsed.subtitleModelId.trim()
-          ? parsed.subtitleModelId
-          : DEFAULT_AI_PROVIDER_SETTINGS.subtitleModelId,
-      subtitleLanguage:
-        typeof parsed.subtitleLanguage === "string" && parsed.subtitleLanguage.trim()
-          ? parsed.subtitleLanguage
-          : DEFAULT_AI_PROVIDER_SETTINGS.subtitleLanguage,
-      subtitleDevice:
-        parsed.subtitleDevice === "cuda" ||
-        parsed.subtitleDevice === "vulkan" ||
-        parsed.subtitleDevice === "cpu"
-          ? parsed.subtitleDevice
-          : "auto",
-    };
-  } catch {
-    return DEFAULT_AI_PROVIDER_SETTINGS;
-  }
-}
-
-function persistAiProviderSettings(settings: Partial<SavedAiProviderSettings>): void {
-  try {
-    const merged: SavedAiProviderSettings = {
-      ...loadSavedAiProviderSettings(),
-      ...settings,
-    };
-    localStorage.setItem(AI_PROVIDER_STORAGE_KEY, JSON.stringify(merged));
-  } catch {
-  }
-}
-
-function isLikelyVisionModelId(id: string): boolean {
-  const low = id.toLowerCase();
-  return (
-    low.includes("vision") ||
-    low.includes("vl") ||
-    low.includes("gpt-4o") ||
-    low.includes("gpt-4.1") ||
-    low.includes("gpt-5") ||
-    low.includes("o3") ||
-    low.includes("o4") ||
-    low.includes("claude-3") ||
-    low.includes("claude-sonnet-4") ||
-    low.includes("claude-opus-4") ||
-    low.includes("claude-haiku-4") ||
-    low.includes("gemini") ||
-    low.includes("pixtral") ||
-    low.includes("llava") ||
-    low.includes("moondream") ||
-    low.includes("minicpm") ||
-    low.includes("glm-4v") ||
-    low.includes("grok-2-vision")
-  );
-}
-
-function pickBestOpenAiModels(models: OpenAiModelInfo[]): { vision: string; director: string } {
-  if (models.length === 0) return { vision: "", director: "" };
-  const visionCandidate =
-    models.find((m) => {
-      const low = m.id.toLowerCase();
-      return low.includes("gpt-4o-mini") || low.includes("gemini-2") || low.includes("qwen2.5-vl");
-    }) ??
-    models.find((m) => isLikelyVisionModelId(m.id)) ??
-    models[0];
-  const directorCandidate =
-    models.find((m) => {
-      const low = m.id.toLowerCase();
-      return (
-        low.includes("gpt-4o") ||
-        low.includes("gpt-4.1") ||
-        low.includes("claude") ||
-        low.includes("gemini") ||
-        low.includes("qwen") ||
-        low.includes("deepseek") ||
-        low.includes("llama")
-      );
-    }) ?? models[0];
-  return {
-    vision: visionCandidate?.id ?? "",
-    director: directorCandidate?.id ?? "",
-  };
-}
-
-function buildActiveAiConfig(state: {
-  visionProvider: AiProviderMode;
-  directorProvider: AiProviderMode;
-  openaiBaseUrl: string;
-  openaiApiKey: string;
-}): OpenAiProviderConfig | undefined {
-  const useVisionApi = state.visionProvider === "openai";
-  const useDirectorApi = state.directorProvider === "openai";
-  if ((!useVisionApi && !useDirectorApi) || !state.openaiBaseUrl.trim()) {
-    return undefined;
-  }
-  return {
-    provider: useVisionApi || useDirectorApi ? "openai" : "ollama",
-    baseUrl: state.openaiBaseUrl.trim(),
-    apiKey: state.openaiApiKey.trim(),
-    visionProvider: state.visionProvider,
-    directorProvider: state.directorProvider,
-  };
-}
-
 const initialAiSettings = loadSavedAiProviderSettings();
-
-function makeAudioClip(
-  asset: MasterAudioAsset,
-  track: AudioTrackKind,
-  timelineStart: number,
-  targetDuration?: number
-): AudioTimelineClip {
-  const dur = Math.max(
-    0.5,
-    Math.min(asset.duration, targetDuration ?? asset.duration)
-  );
-  const roundedStart = Math.round(timelineStart * 1000) / 1000;
-  const roundedDur = Math.round(dur * 1000) / 1000;
-  return {
-    id: crypto.randomUUID ? crypto.randomUUID() : `aud_${Date.now()}_${Math.random()}`,
-    track,
-    name: asset.name,
-    path: asset.path,
-    sourceStart: 0,
-    duration: roundedDur,
-    maxDuration: asset.duration,
-    timelineStart: roundedStart,
-    timelineEnd: Math.round((roundedStart + roundedDur) * 1000) / 1000,
-    volume: track === "bgm" ? 0.35 : 1.0,
-    muted: false,
-    waveformPeaks: asset.waveformPeaks,
-  };
-}
-
-function recalculateTimeline(
-  clips: TimelineClip[],
-  audioDuration: number,
-  lockToAudio: boolean
-): TimelineClip[] {
-  if (clips.length === 0) {
-    return [];
-  }
-  const cloned = clips.map((c) => {
-    const hardLimit =
-      c.sourceDuration && c.sourceDuration > 0.1
-        ? Math.max(0.5, c.sourceDuration - c.sourceStart - 0.04)
-        : Math.max(0.5, c.maxDuration);
-    return {
-      ...c,
-      maxDuration: Math.min(c.maxDuration, hardLimit),
-    };
-  });
-
-  if (lockToAudio && audioDuration > 0) {
-    for (let pass = 0; pass < 6; pass++) {
-      const sum = cloned.reduce((acc, c) => acc + c.duration, 0);
-      const diff = audioDuration - sum;
-      if (Math.abs(diff) <= 0.002) break;
-      if (diff > 0) {
-        const slack = cloned.reduce(
-          (acc, c) => acc + Math.max(0, c.maxDuration - c.duration),
-          0
-        );
-        if (slack > 0.002) {
-          for (const item of cloned) {
-            const avail = Math.max(0, item.maxDuration - item.duration);
-            item.duration += diff * (avail / slack);
-          }
-        } else if (sum > 0) {
-          const factor = audioDuration / sum;
-          for (const item of cloned) {
-            item.duration = Math.max(0.5, item.duration * factor);
-          }
-          break;
-        }
-      } else {
-        const reducible = cloned.reduce(
-          (acc, c) => acc + Math.max(0, c.duration - 0.5),
-          0
-        );
-        if (reducible > 0.002) {
-          for (const item of cloned) {
-            const avail = Math.max(0, item.duration - 0.5);
-            item.duration += diff * (avail / reducible);
-          }
-        } else if (sum > 0) {
-          const factor = audioDuration / sum;
-          for (const item of cloned) {
-            item.duration = Math.max(0.4, item.duration * factor);
-          }
-          break;
-        }
-      }
-    }
-  }
-
-  let cursor = 0;
-  for (let i = 0; i < cloned.length; i++) {
-    const isLast = i === cloned.length - 1;
-    const dur =
-      isLast && lockToAudio && audioDuration > 0
-        ? Math.max(0.4, audioDuration - cursor)
-        : Math.round(cloned[i].duration * 1000) / 1000;
-    cloned[i].duration = dur;
-    cloned[i].timelineStart = Math.round(cursor * 1000) / 1000;
-    cursor += dur;
-    cloned[i].timelineEnd =
-      isLast && lockToAudio && audioDuration > 0
-        ? audioDuration
-        : Math.round(cursor * 1000) / 1000;
-  }
-
-  return cloned;
-}
-
-function findMatchingInstalled(target: string, installed: InstalledModel[]): string | null {
-  const low = target.toLowerCase();
-  const hit = installed.find(
-    (m) =>
-      m.name.toLowerCase() === low ||
-      m.name.toLowerCase() === `${low}:latest` ||
-      `${m.name.toLowerCase()}:latest` === low
-  );
-  return hit ? hit.name : null;
-}
-
-function pickBestModel(
-  installed: InstalledModel[],
-  preferredOrder: string[],
-  filterFn: (m: InstalledModel) => boolean
-): string {
-  const pool = installed.filter(filterFn);
-  const effectivePool = pool.length > 0 ? pool : installed;
-  for (const pref of preferredOrder) {
-    const matched = findMatchingInstalled(pref, effectivePool);
-    if (matched) return matched;
-  }
-  return effectivePool[0]?.name ?? "";
-}
-
-export function getEffectiveMasterDuration(
-  masterAudio: MasterAudioAsset | null,
-  audioClips: AudioTimelineClip[],
-  timelineClips: TimelineClip[]
-): number {
-  const masterClips = audioClips.filter((c) => c.track === "master");
-  if (masterClips.length > 0) {
-    return masterClips.reduce((max, c) => Math.max(max, c.timelineEnd), 0);
-  }
-  if (audioClips.length === 0 && masterAudio && masterAudio.duration > 0.2) {
-    return masterAudio.duration;
-  }
-  const anyAudioEnd = audioClips.reduce((max, c) => Math.max(max, c.timelineEnd), 0);
-  if (anyAudioEnd > 0.2) return anyAudioEnd;
-  if (timelineClips.length > 0) return timelineClips[timelineClips.length - 1].timelineEnd;
-  return 0;
-}
-
-export function getTimelineTotalDuration(
-  masterAudio: MasterAudioAsset | null,
-  audioClips: AudioTimelineClip[],
-  timelineClips: TimelineClip[]
-): number {
-  const hasMasterClips = audioClips.some((c) => c.track === "master");
-  const masterTrackEnd = audioClips
-    .filter((c) => c.track === "master")
-    .reduce((max, c) => Math.max(max, c.timelineEnd), 0);
-  const anyAudioEnd = audioClips.reduce((max, c) => Math.max(max, c.timelineEnd), 0);
-  const videoEnd =
-    timelineClips.length > 0 ? timelineClips[timelineClips.length - 1].timelineEnd : 0;
-  const fallbackMaster =
-    !hasMasterClips && audioClips.length === 0 ? (masterAudio?.duration ?? 0) : 0;
-  return Math.max(masterTrackEnd, anyAudioEnd, videoEnd, fallbackMaster);
-}
 
 function syncClipsWithAudioIfLocked(
   state: Pick<EditorState, "autoSyncAudioLock" | "lockedTracks" | "masterAudio">,
@@ -1572,7 +1198,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         [track]: !state.lockedTracks[track],
       },
     })),
-  setSelectedClipId: (id) =>
+  setSelectedClipId: (id) => {
+    const clip = id ? get().timelineClips.find((c) => c.id === id) : null;
+    if (clip?.videoId) {
+      void prioritizeVideoProxy(clip.videoId).catch(() => {});
+    }
     set({
       selectedClipId: id,
       selectedClipIds: id ? [id] : [],
@@ -1586,7 +1216,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedSubtitleIds: id ? [] : get().selectedSubtitleIds,
       selectedTransitionClipId: id ? null : get().selectedTransitionClipId,
       previewMode: "timeline",
-    }),
+    });
+  },
   setSelectedAudioClipId: (id) =>
     set({
       selectedAudioClipId: id,
@@ -1860,8 +1491,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setBgmTrackVolume: (vol) =>
     set({ bgmTrackVolume: Math.max(0, Math.min(2, vol)) }),
   setBgmTrackMuted: (muted) => set({ bgmTrackMuted: muted }),
-  setPreviewRawVideo: (videoId) =>
-    set({ activeRawPreviewId: videoId, previewMode: "raw", isPlaying: false }),
+  setPreviewRawVideo: (videoId) => {
+    if (videoId) {
+      void prioritizeVideoProxy(videoId).catch(() => {});
+    }
+    set({ activeRawPreviewId: videoId, previewMode: "raw", isPlaying: false });
+  },
   setPreviewTimeline: () => set({ previewMode: "timeline", isPlaying: false }),
   pushNotification: (type, text) =>
     set((state) => ({

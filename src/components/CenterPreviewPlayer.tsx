@@ -14,7 +14,16 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { getTimelineTotalDuration, useEditorStore, type SafeZoneMode, type TransitionMode } from "../store/useEditorStore";
 import { formatTimecode } from "../lib/formatters";
-import { ensureVideoProxy } from "../lib/tauriApi";
+import {
+  decodePreviewFrame,
+  ensureVideoProxy,
+  stopPreviewDecoders,
+} from "../lib/tauriApi";
+import {
+  parsePreviewFramePacket,
+  WebglPreviewRenderer,
+  type LayerShaderParams,
+} from "../lib/webglPreviewRenderer";
 import {
   computeTransitionPreviewFrame,
   getTransitionSpec,
@@ -233,6 +242,18 @@ export const CenterPreviewPlayer: React.FC = () => {
 
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const nativeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const webglRendererRef = useRef<WebglPreviewRenderer | null>(null);
+  const slotAReqRef = useRef<{
+    inFlight: boolean;
+    pending: { path: string; timeSec: number; maxDim: number; playing: boolean } | null;
+    lastKey: string;
+  }>({ inFlight: false, pending: null, lastKey: "" });
+  const slotBReqRef = useRef<{
+    inFlight: boolean;
+    pending: { path: string; timeSec: number; maxDim: number; playing: boolean } | null;
+    lastKey: string;
+  }>({ inFlight: false, pending: null, lastKey: "" });
   const previewRootRef = useRef<HTMLElement | null>(null);
   const canvasFrameRef = useRef<HTMLDivElement | null>(null);
   const audioPoolRef = useRef<Map<string, AudioElementHandle>>(new Map());
@@ -242,6 +263,7 @@ export const CenterPreviewPlayer: React.FC = () => {
   const blackProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const blackProbedSrcRef = useRef<Set<string>>(new Set());
   const [convertingPreviewLabel, setConvertingPreviewLabel] = useState<string | null>(null);
+  const [previewEngine, setPreviewEngine] = useState<"native" | "html5">("native");
   const [isPreviewFullscreen, setIsPreviewFullscreen] = useState(false);
   const [canvasHeight, setCanvasHeight] = useState<number>(430);
 
@@ -636,6 +658,166 @@ export const CenterPreviewPlayer: React.FC = () => {
     (previewMode === "raw" && Boolean(rawVideoSrc)) ||
     (previewMode === "timeline" && Boolean(activeClip));
 
+  const needsNativeAudioCarrier =
+    previewEngine === "html5" ||
+    (previewMode === "raw" && Boolean(rawVideoSrc)) ||
+    (previewMode === "timeline" && Boolean(activeClip) && !(activeClip?.muted ?? true));
+
+  const buildLayerShaderParams = (clip: TimelineClip | null): LayerShaderParams => ({
+    zoom: clip?.zoom ?? 1,
+    panX: clip?.panX ?? 0,
+    panY: clip?.panY ?? 0,
+    flipH: Boolean(clip?.flipH),
+    rotationDeg: clip?.rotation ?? 0,
+    colorPreset: (clip?.colorPreset ?? "none") as ColorPreset,
+  });
+
+  const renderNativeCanvas = () => {
+    const renderer = webglRendererRef.current;
+    if (!renderer || previewEngine !== "native") return;
+    const layerA = buildLayerShaderParams(previewMode === "timeline" ? activeClip : null);
+    const showTrans =
+      previewMode === "timeline" && Boolean(nextClip) && boundaryTransition.progress > 0;
+    const layerB = showTrans ? buildLayerShaderParams(nextClip) : null;
+    renderer.render(
+      scaleMode,
+      layerA,
+      layerB,
+      showTrans ? boundaryTransition : { id: "cut", progress: 0 }
+    );
+  };
+
+  useEffect(() => {
+    const canvas = nativeCanvasRef.current;
+    if (!canvas || previewEngine !== "native" || !hasActiveVideoEl) {
+      webglRendererRef.current?.dispose();
+      webglRendererRef.current = null;
+      return;
+    }
+    const renderer = new WebglPreviewRenderer(canvas);
+    webglRendererRef.current = renderer;
+    slotAReqRef.current.lastKey = "";
+    slotBReqRef.current.lastKey = "";
+    renderNativeCanvas();
+    return () => {
+      renderer.dispose();
+      if (webglRendererRef.current === renderer) {
+        webglRendererRef.current = null;
+      }
+      void stopPreviewDecoders().catch(() => {});
+    };
+  }, [previewEngine, hasActiveVideoEl]);
+
+  useEffect(() => {
+    if (previewEngine !== "native" || !isPlaying) {
+      void stopPreviewDecoders().catch(() => {});
+    }
+  }, [previewEngine, isPlaying]);
+
+  useEffect(() => {
+    renderNativeCanvas();
+  }, [
+    previewEngine,
+    scaleMode,
+    aspectRatio,
+    activeClip,
+    nextClip,
+    boundaryTransition,
+    previewMode,
+  ]);
+
+  const pumpSlotFrame = (
+    slot: "A" | "B",
+    path: string,
+    timeSec: number,
+    maxDim: number,
+    playing: boolean
+  ) => {
+    const reqState = slot === "A" ? slotAReqRef.current : slotBReqRef.current;
+    const bucket = Math.round(Math.max(0, timeSec) * 30);
+    const key = `${path}|${maxDim}|${bucket}`;
+    if (reqState.lastKey === key && !reqState.inFlight) {
+      renderNativeCanvas();
+      return;
+    }
+    if (reqState.inFlight) {
+      reqState.pending = { path, timeSec, maxDim, playing };
+      return;
+    }
+    reqState.inFlight = true;
+    reqState.lastKey = key;
+
+    void decodePreviewFrame(path, Math.max(0, timeSec), maxDim, playing, slot)
+      .then((buf) => {
+        const renderer = webglRendererRef.current;
+        if (!renderer) return;
+        const pkt = parsePreviewFramePacket(buf);
+        if (pkt) {
+          renderer.uploadFrame(slot, pkt);
+          renderNativeCanvas();
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        reqState.inFlight = false;
+        const nextReq = reqState.pending;
+        reqState.pending = null;
+        if (nextReq) {
+          pumpSlotFrame(
+            slot,
+            nextReq.path,
+            nextReq.timeSec,
+            nextReq.maxDim,
+            nextReq.playing
+          );
+        }
+      });
+  };
+
+  useEffect(() => {
+    if (previewEngine !== "native" || !hasActiveVideoEl) return;
+    const maxDim = isPreviewFullscreen ? 720 : 540;
+    if (previewMode === "raw" && rawTargetPath) {
+      pumpSlotFrame("A", rawTargetPath, currentTime, maxDim, isPlaying);
+      webglRendererRef.current?.clearSlot("B");
+      return;
+    }
+    if (previewMode === "timeline" && activeClip) {
+      const spd = activeClip.speed ?? 1;
+      const offsetA =
+        activeClip.sourceStart +
+        Math.max(0, Math.min(activeClip.duration, currentTime - activeClip.timelineStart)) * spd;
+      const pathA = resolvePreviewMediaPath(activeClip.videoId, activeClip.sourcePath, rawVideos);
+      pumpSlotFrame("A", pathA, offsetA, maxDim, isPlaying);
+
+      const rem = activeClip.timelineEnd - currentTime;
+      const prewarmWindow = Math.max(0.45, nextBoundaryMeta.dur + 0.2);
+      if (nextClip && rem <= prewarmWindow) {
+        const nextSpd = nextClip.speed ?? 1;
+        const offsetB =
+          nextClip.sourceStart +
+          Math.max(0, currentTime - activeClip.timelineEnd) * nextSpd;
+        const pathB = resolvePreviewMediaPath(nextClip.videoId, nextClip.sourcePath, rawVideos);
+        pumpSlotFrame("B", pathB, offsetB, maxDim, isPlaying);
+      } else {
+        webglRendererRef.current?.clearSlot("B");
+        slotBReqRef.current.lastKey = "";
+      }
+    }
+  }, [
+    previewEngine,
+    hasActiveVideoEl,
+    previewMode,
+    rawTargetPath,
+    activeClip,
+    nextClip,
+    nextBoundaryMeta,
+    currentTime,
+    isPlaying,
+    isPreviewFullscreen,
+    rawVideos,
+  ]);
+
   useEffect(() => {
     slotClipIdRef.current = { A: null, B: null };
     standbyPreparedKeyRef.current = "";
@@ -643,7 +825,13 @@ export const CenterPreviewPlayer: React.FC = () => {
   }, [previewMode, hasActiveVideoEl]);
 
   useEffect(() => {
-    if (previewMode !== "raw" || !rawTargetPath) return;
+    if (previewMode !== "raw" || !rawTargetPath || !needsNativeAudioCarrier) {
+      if (!needsNativeAudioCarrier) {
+        videoARef.current?.pause();
+        videoBRef.current?.pause();
+      }
+      return;
+    }
     const vidA = videoARef.current;
     const vidB = videoBRef.current;
     if (!vidA) return;
@@ -661,10 +849,10 @@ export const CenterPreviewPlayer: React.FC = () => {
         vidA.currentTime = clampedRaw;
       }
     }
-  }, [previewMode, rawTargetPath, activeSlot]);
+  }, [previewMode, rawTargetPath, activeSlot, needsNativeAudioCarrier]);
 
   useEffect(() => {
-    if (previewMode !== "timeline" || !activeClip) return;
+    if (previewMode !== "timeline" || !activeClip || !needsNativeAudioCarrier) return;
 
     const vidA = videoARef.current;
     const vidB = videoBRef.current;
@@ -759,6 +947,12 @@ export const CenterPreviewPlayer: React.FC = () => {
     const vidA = videoARef.current;
     const vidB = videoBRef.current;
 
+    if (!needsNativeAudioCarrier) {
+      vidA?.pause();
+      vidB?.pause();
+      return;
+    }
+
     if (previewMode === "raw") {
       const clampedRaw =
         vidA && Number.isFinite(vidA.duration) && vidA.duration > 0.08
@@ -822,6 +1016,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     nextBoundaryMeta,
     rawVideoSrc,
     currentTime,
+    needsNativeAudioCarrier,
   ]);
 
   useEffect(() => {
@@ -1372,6 +1567,31 @@ export const CenterPreviewPlayer: React.FC = () => {
 
           <div className="flex items-center gap-0.5 rounded-md border border-[#2c2c32] bg-[#1e1e22] p-0.5">
             <button
+              onClick={() => setPreviewEngine("native")}
+              title="Preview Native Rust FFmpeg + WebGL2 Shader (bebas bug decoder WebView2)"
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                previewEngine === "native"
+                  ? "bg-[#2c2c34] text-[#8dbec7]"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              WebGL2
+            </button>
+            <button
+              onClick={() => setPreviewEngine("html5")}
+              title="Preview HTML5 WebView2 standar"
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
+                previewEngine === "html5"
+                  ? "bg-[#2c2c34] text-[#8dbec7]"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              HTML5
+            </button>
+          </div>
+
+          <div className="flex items-center gap-0.5 rounded-md border border-[#2c2c32] bg-[#1e1e22] p-0.5">
+            <button
               onClick={() => setExportFps(30)}
               className={`rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition ${
                 exportFps === 30
@@ -1485,55 +1705,97 @@ export const CenterPreviewPlayer: React.FC = () => {
         >
           {hasActiveVideoEl ? (
             <>
-              <video
-                ref={videoARef}
-                muted={previewMode === "timeline" ? (slotAIsActive ? (clipForSlotA?.muted ?? true) : true) : false}
-                playsInline
-                preload="auto"
-                onLoadedMetadata={(e) => {
-                  const v = e.currentTarget;
-                  if (v.videoWidth === 0 || v.videoHeight === 0) {
-                    handleVideoDecodeError("A");
-                  }
-                }}
-                onLoadedData={(e) => {
-                  setConvertingPreviewLabel(null);
-                  probeBlackFrameAndRepair("A", e.currentTarget);
-                }}
-                onSeeked={(e) => probeBlackFrameAndRepair("A", e.currentTarget)}
-                onError={() => handleVideoDecodeError("A")}
-                style={styleSlotA}
-                className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
-              />
-              <video
-                ref={videoBRef}
-                muted={previewMode === "timeline" ? (slotBIsActive ? (clipForSlotB?.muted ?? true) : true) : true}
-                playsInline
-                preload="auto"
-                onLoadedMetadata={(e) => {
-                  const v = e.currentTarget;
-                  if (v.videoWidth === 0 || v.videoHeight === 0) {
-                    handleVideoDecodeError("B");
-                  }
-                }}
-                onLoadedData={(e) => {
-                  setConvertingPreviewLabel(null);
-                  probeBlackFrameAndRepair("B", e.currentTarget);
-                }}
-                onSeeked={(e) => probeBlackFrameAndRepair("B", e.currentTarget)}
-                onError={() => handleVideoDecodeError("B")}
-                style={styleSlotB}
-                className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
-              />
-              {inTransition && transFrame.overlayOpacity !== undefined && transFrame.overlayOpacity > 0.01 && (
-                <div
-                  style={{
-                    backgroundColor: transFrame.overlayColor ?? "#000000",
-                    opacity: transFrame.overlayOpacity,
-                  }}
-                  className="pointer-events-none absolute inset-0 z-[4]"
+              {previewEngine === "native" && (
+                <canvas
+                  ref={nativeCanvasRef}
+                  onClick={() => clearTimelineSelection()}
+                  className="absolute inset-0 z-[2] h-full w-full"
                 />
               )}
+              {needsNativeAudioCarrier && (
+                <>
+                  <video
+                    ref={videoARef}
+                    muted={previewMode === "timeline" ? (slotAIsActive ? (clipForSlotA?.muted ?? true) : true) : false}
+                    playsInline
+                    preload="auto"
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      if (previewEngine === "html5" && (v.videoWidth === 0 || v.videoHeight === 0)) {
+                        handleVideoDecodeError("A");
+                      }
+                    }}
+                    onLoadedData={(e) => {
+                      setConvertingPreviewLabel(null);
+                      if (previewEngine === "html5") {
+                        probeBlackFrameAndRepair("A", e.currentTarget);
+                      }
+                    }}
+                    onSeeked={(e) => {
+                      if (previewEngine === "html5") {
+                        probeBlackFrameAndRepair("A", e.currentTarget);
+                      }
+                    }}
+                    onError={() => {
+                      if (previewEngine === "html5") {
+                        handleVideoDecodeError("A");
+                      }
+                    }}
+                    style={
+                      previewEngine === "native"
+                        ? { opacity: 0, pointerEvents: "none", zIndex: 0 }
+                        : styleSlotA
+                    }
+                    className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
+                  />
+                  <video
+                    ref={videoBRef}
+                    muted={previewMode === "timeline" ? (slotBIsActive ? (clipForSlotB?.muted ?? true) : true) : true}
+                    playsInline
+                    preload="auto"
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      if (previewEngine === "html5" && (v.videoWidth === 0 || v.videoHeight === 0)) {
+                        handleVideoDecodeError("B");
+                      }
+                    }}
+                    onLoadedData={(e) => {
+                      setConvertingPreviewLabel(null);
+                      if (previewEngine === "html5") {
+                        probeBlackFrameAndRepair("B", e.currentTarget);
+                      }
+                    }}
+                    onSeeked={(e) => {
+                      if (previewEngine === "html5") {
+                        probeBlackFrameAndRepair("B", e.currentTarget);
+                      }
+                    }}
+                    onError={() => {
+                      if (previewEngine === "html5") {
+                        handleVideoDecodeError("B");
+                      }
+                    }}
+                    style={
+                      previewEngine === "native"
+                        ? { opacity: 0, pointerEvents: "none", zIndex: 0 }
+                        : styleSlotB
+                    }
+                    className={`absolute inset-0 h-full w-full ${mediaFitClass}`}
+                  />
+                </>
+              )}
+              {previewEngine === "html5" &&
+                inTransition &&
+                transFrame.overlayOpacity !== undefined &&
+                transFrame.overlayOpacity > 0.01 && (
+                  <div
+                    style={{
+                      backgroundColor: transFrame.overlayColor ?? "#000000",
+                      opacity: transFrame.overlayOpacity,
+                    }}
+                    className="pointer-events-none absolute inset-0 z-[4]"
+                  />
+                )}
               {convertingPreviewLabel && (
                 <div className="pointer-events-none absolute inset-x-3 bottom-12 z-20 flex justify-center">
                   <span className="rounded bg-black/80 border border-[#5a9ca8]/40 px-2.5 py-1 text-[10px] text-[#8dbec7]">

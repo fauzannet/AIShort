@@ -1,6 +1,7 @@
 use crate::env_manager::{
     create_cancel_token, create_tokio_command, ensure_ollama_daemon_running, get_ffmpeg_and_ffprobe,
-    get_storage_root, is_ollama_api_online, resolve_ollama_binary, AppState, CancelToken,
+    get_storage_root, is_ollama_api_online, resolve_ollama_binary, shutdown_whisper_daemon,
+    AppState, CancelToken,
 };
 use crate::ollama_manager::{
     build_openai_http_client, call_openai_chat_completion, call_openai_chat_completion_with_schema,
@@ -10,7 +11,8 @@ use crate::ollama_manager::{
     stream_ollama_endpoint, unload_model, OpenAiProviderConfig, UNIFIED_OLLAMA_NUM_CTX,
 };
 use crate::subtitle_engine::SubtitleCue;
-use crate::video_engine::extract_audio_waveform_and_beats;
+use crate::audio_dsp::extract_audio_waveform_and_beats;
+use crate::image_engine::{compose_vision_comparison_grid_native, normalize_image_bytes_native};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use futures_util::future::join_all;
@@ -2680,6 +2682,26 @@ async fn download_and_normalize_image(
     }
 
     let is_png = content_type.contains("png") || hit.url.to_lowercase().contains(".png");
+    let out_ext = if is_png { "png" } else { "jpg" };
+    let out_path = visual_cache_dir.join(format!("vis_url_{url_key}.{out_ext}"));
+    let bytes_clone = bytes.to_vec();
+    let out_clone = out_path.clone();
+    if let Ok(Some((nw, nh))) = tokio::task::spawn_blocking(move || {
+        normalize_image_bytes_native(&bytes_clone, &out_clone, is_png, 900)
+    })
+    .await
+    {
+        return Some(VisualCandidate {
+            id: format!("url_{url_key}"),
+            title: hit.title.clone(),
+            image_url: hit.url.clone(),
+            local_path: out_path.to_string_lossy().to_string(),
+            source_name: hit.source_name.clone(),
+            width: if hit.width > 0 { hit.width } else { nw },
+            height: if hit.height > 0 { hit.height } else { nh },
+        });
+    }
+
     let raw_ext = if is_png {
         "png"
     } else if content_type.contains("webp") {
@@ -2692,8 +2714,6 @@ async fn download_and_normalize_image(
         return None;
     }
 
-    let out_ext = if is_png { "png" } else { "jpg" };
-    let out_path = visual_cache_dir.join(format!("vis_url_{url_key}.{out_ext}"));
     let tmp_out = visual_cache_dir.join(format!("tmp_vis_{tmp_id}.{out_ext}"));
     let vf = if is_png {
         "scale='min(900,iw)':'min(900,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
@@ -3179,6 +3199,19 @@ async fn compose_vision_comparison_grid(
     if candidates.len() < 2 {
         return None;
     }
+    let cache_c = visual_cache_dir.to_path_buf();
+    let paths: Vec<String> = candidates
+        .iter()
+        .take(4)
+        .map(|c| c.local_path.clone())
+        .collect();
+    if let Ok(Some(native_grid)) =
+        tokio::task::spawn_blocking(move || compose_vision_comparison_grid_native(&cache_c, &paths))
+            .await
+    {
+        return Some(native_grid);
+    }
+
     let count = candidates.len().min(4);
     let grid_path = visual_cache_dir.join(format!("grid_{}.jpg", Uuid::new_v4()));
     let mut cmd = create_tokio_command(ffmpeg_bin);
@@ -4004,6 +4037,9 @@ pub async fn generate_visual_sfx_overlays(
         ollama_ai_client.clone().unwrap()
     };
 
+    if !use_director_openai || !use_vision_openai {
+        shutdown_whisper_daemon(&state);
+    }
     if (!use_director_openai || !use_vision_openai) && !is_ollama_api_online().await {
         if let Some(ollama_bin) = resolve_ollama_binary(&storage_root) {
             let models_dir = storage_root.join("ollama-models");

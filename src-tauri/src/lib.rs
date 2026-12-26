@@ -1,12 +1,19 @@
+mod audio_dsp;
 mod clip_scorer;
 mod env_manager;
+mod image_engine;
 mod ollama_manager;
+mod preview_engine;
 mod subtitle_engine;
 mod updater_engine;
 mod video_engine;
 mod visual_sfx_engine;
+mod whisper_engine;
 
-use env_manager::{clear_runtime_cache_on_lifecycle, shutdown_ollama_daemon, AppState};
+use env_manager::{
+    clear_runtime_cache_on_lifecycle, shutdown_ollama_daemon, shutdown_preview_decoders,
+    shutdown_whisper_daemon, AppState,
+};
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -46,6 +53,9 @@ pub fn run() {
             ollama_manager::benchmark_ollama_model,
             video_engine::import_raw_videos,
             video_engine::ensure_video_proxy,
+            preview_engine::decode_preview_frame,
+            preview_engine::stop_preview_decoders,
+            preview_engine::prioritize_video_proxy,
             video_engine::import_master_audio,
             video_engine::list_default_bgm_assets,
             video_engine::list_default_bgm_catalog,
@@ -57,7 +67,7 @@ pub fn run() {
             video_engine::save_project_file,
             video_engine::load_project_file,
             video_engine::export_vertical_video,
-            video_engine::detect_speech_segments,
+            audio_dsp::detect_speech_segments,
             subtitle_engine::list_whisper_models,
             subtitle_engine::download_whisper_model,
             subtitle_engine::cancel_whisper_download,
@@ -76,6 +86,8 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
+            shutdown_preview_decoders(&state);
+            shutdown_whisper_daemon(&state);
             shutdown_ollama_daemon(&state);
             clear_runtime_cache_on_lifecycle(app_handle, &state);
         }

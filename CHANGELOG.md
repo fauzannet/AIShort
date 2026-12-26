@@ -2,6 +2,13 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.8] - 2026-12-26
+### Pembaruan Utama
+- **Arsitektur Hybrid Native Rust Core + WebGL2 Preview Canvas**: Memperkenalkan `preview_engine.rs` (`decode_preview_frame`, ring buffer playback 10 frame, dan LRU seek cache 48 frame via IPC biner `tauri::ipc::Response`) serta `WebglPreviewRenderer` (`webglPreviewRenderer.ts`) berbasis shader GLSL `#version 300 es` untuk dekode YUV420p BT.709 di GPU lengkap dengan preset warna, crop/fit, transform, dan transisi 2-layer bebas bug decoder Edge WebView2 (beserta toggle cepat **WebGL2 / HTML5** di bar preview).
+- **Persistent Resident Whisper (`whisper-server`)**: Menambahkan `whisper_engine.rs` untuk menjaga `whisper-server` tetap hidup di memori/VRAM GPU (CUDA/Vulkan) antar proses transkripsi dengan fallback otomatis ke `whisper-cli` serta pembersihan VRAM otomatis saat AI lokal Ollama dimulai atau aplikasi ditutup.
+- **Native Rust Image Engine (`image` + `rayon`) & Audio DSP**: Mengganti komposisi grid `2×2` Vision dan normalisasi gambar JPEG/PNG/WebP ke pemrosesan in-memory Rust (`image_engine.rs`) tanpa spawn proses FFmpeg berulang, serta memisahkan modul `audio_dsp.rs` (`extract_audio_waveform_and_beats`, `has_audio_stream`, `detect_speech_segments`).
+- **Modularisasi Frontend & Prioritas Antrean Proxy**: Memecah helper AI settings (`aiSettingsStorage.ts`) dan matematika timeline (`timelineMath.ts`) dari `useEditorStore.ts`, serta menambahkan `prioritize_video_proxy` agar video yang sedang dipilih atau di-preview langsung diprioritaskan di antrean transcode latar belakang.
+
 ## [v1.4.7] - 2026-12-24
 ### Pembaruan Utama
 - **Pengaturan AI Universal (Kombinasi Hybrid Lokal & API)**: Memisahkan konfigurasi provider **Vision** dan **Director** (`visionProvider` & `directorProvider`) baik di popover header maupun **AI Model Manager** lengkap dengan preset cepat (**Semua Lokal**, **Hybrid / Vision API + Dir Lokal / Vision Lokal + Dir API**, **Semua API**).

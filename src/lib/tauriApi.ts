@@ -130,6 +130,30 @@ export async function ensureVideoProxy(
   return invoke<string>("ensure_video_proxy", { videoId, path });
 }
 
+export async function decodePreviewFrame(
+  path: string,
+  timeSec: number,
+  maxDim: number,
+  isPlaying: boolean,
+  slot: "A" | "B"
+): Promise<ArrayBuffer> {
+  return invoke<ArrayBuffer>("decode_preview_frame", {
+    path,
+    timeSec,
+    maxDim,
+    isPlaying,
+    slot,
+  });
+}
+
+export async function stopPreviewDecoders(): Promise<void> {
+  return invoke<void>("stop_preview_decoders");
+}
+
+export async function prioritizeVideoProxy(videoId: string): Promise<void> {
+  return invoke<void>("prioritize_video_proxy", { videoId });
+}
+
 export async function importMasterAudio(path: string): Promise<MasterAudioAsset> {
   return invoke<MasterAudioAsset>("import_master_audio", { path });
 }

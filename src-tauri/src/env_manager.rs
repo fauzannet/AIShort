@@ -37,6 +37,11 @@ pub struct AppState {
     pub cancel_notify: Arc<tokio::sync::Notify>,
     pub active_pids: Arc<Mutex<Vec<u32>>>,
     pub export_pid: Mutex<Option<u32>>,
+    pub whisper_server_pid: Mutex<Option<u32>>,
+    pub whisper_server_port: Mutex<Option<u16>>,
+    pub whisper_server_key: Mutex<Option<String>>,
+    pub preview_pids: Arc<Mutex<Vec<u32>>>,
+    pub proxy_priority_ids: Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for AppState {
@@ -59,6 +64,11 @@ impl Default for AppState {
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             active_pids: Arc::new(Mutex::new(Vec::new())),
             export_pid: Mutex::new(None),
+            whisper_server_pid: Mutex::new(None),
+            whisper_server_port: Mutex::new(None),
+            whisper_server_key: Mutex::new(Option::None),
+            preview_pids: Arc::new(Mutex::new(Vec::new())),
+            proxy_priority_ids: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -309,6 +319,28 @@ pub fn shutdown_ollama_daemon(state: &AppState) {
         }
     }
     cleanup_orphan_llama_servers();
+}
+
+pub fn shutdown_whisper_daemon(state: &AppState) {
+    if let Ok(mut guard) = state.whisper_server_pid.lock() {
+        if let Some(pid) = guard.take() {
+            kill_pid_tree(pid);
+        }
+    }
+    if let Ok(mut guard) = state.whisper_server_port.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = state.whisper_server_key.lock() {
+        *guard = None;
+    }
+}
+
+pub fn shutdown_preview_decoders(state: &AppState) {
+    if let Ok(mut guard) = state.preview_pids.lock() {
+        for pid in guard.drain(..) {
+            kill_pid_tree(pid);
+        }
+    }
 }
 
 fn exe_suffix() -> &'static str {
@@ -1582,6 +1614,7 @@ pub fn cancel_all_processes(state: State<'_, AppState>) {
         }
     }
     state.cancel_notify.notify_waiters();
+    shutdown_whisper_daemon(&state);
     spawn_kill_all_active_pids(&state);
 }
 
