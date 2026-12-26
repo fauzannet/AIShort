@@ -672,18 +672,50 @@ export const CenterPreviewPlayer: React.FC = () => {
     colorPreset: (clip?.colorPreset ?? "none") as ColorPreset,
   });
 
+  const nativeFailCountRef = useRef<number>(0);
+  const wasNativePlayingRef = useRef<boolean>(false);
+  const renderParamsRef = useRef<{
+    previewEngine: "native" | "html5";
+    previewMode: "timeline" | "raw";
+    scaleMode: "crop" | "fit";
+    activeClip: TimelineClip | null;
+    nextClip: TimelineClip | null;
+    boundaryTransition: { id: string; progress: number };
+  }>({
+    previewEngine: "native",
+    previewMode: "timeline",
+    scaleMode: "crop",
+    activeClip: null,
+    nextClip: null,
+    boundaryTransition: { id: "cut", progress: 0 },
+  });
+
+  renderParamsRef.current = {
+    previewEngine,
+    previewMode,
+    scaleMode,
+    activeClip,
+    nextClip,
+    boundaryTransition,
+  };
+
   const renderNativeCanvas = () => {
     const renderer = webglRendererRef.current;
-    if (!renderer || previewEngine !== "native") return;
-    const layerA = buildLayerShaderParams(previewMode === "timeline" ? activeClip : null);
+    const params = renderParamsRef.current;
+    if (!renderer || params.previewEngine !== "native") return;
+    const layerA = buildLayerShaderParams(
+      params.previewMode === "timeline" ? params.activeClip : null
+    );
     const showTrans =
-      previewMode === "timeline" && Boolean(nextClip) && boundaryTransition.progress > 0;
-    const layerB = showTrans ? buildLayerShaderParams(nextClip) : null;
+      params.previewMode === "timeline" &&
+      Boolean(params.nextClip) &&
+      params.boundaryTransition.progress > 0;
+    const layerB = showTrans ? buildLayerShaderParams(params.nextClip) : null;
     renderer.render(
-      scaleMode,
+      params.scaleMode,
       layerA,
       layerB,
-      showTrans ? boundaryTransition : { id: "cut", progress: 0 }
+      showTrans ? params.boundaryTransition : { id: "cut", progress: 0 }
     );
   };
 
@@ -698,6 +730,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     webglRendererRef.current = renderer;
     slotAReqRef.current.lastKey = "";
     slotBReqRef.current.lastKey = "";
+    nativeFailCountRef.current = 0;
     renderNativeCanvas();
     return () => {
       renderer.dispose();
@@ -709,7 +742,10 @@ export const CenterPreviewPlayer: React.FC = () => {
   }, [previewEngine, hasActiveVideoEl]);
 
   useEffect(() => {
-    if (previewEngine !== "native" || !isPlaying) {
+    if (previewEngine === "native" && isPlaying) {
+      wasNativePlayingRef.current = true;
+    } else if (wasNativePlayingRef.current) {
+      wasNativePlayingRef.current = false;
       void stopPreviewDecoders().catch(() => {});
     }
   }, [previewEngine, isPlaying]);
@@ -724,6 +760,8 @@ export const CenterPreviewPlayer: React.FC = () => {
     nextClip,
     boundaryTransition,
     previewMode,
+    canvasHeight,
+    isPreviewFullscreen,
   ]);
 
   const pumpSlotFrame = (
@@ -753,16 +791,24 @@ export const CenterPreviewPlayer: React.FC = () => {
         if (!renderer) return;
         const pkt = parsePreviewFramePacket(buf);
         if (pkt) {
+          nativeFailCountRef.current = 0;
           renderer.uploadFrame(slot, pkt);
           renderNativeCanvas();
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        if (slot === "A") {
+          nativeFailCountRef.current += 1;
+          if (nativeFailCountRef.current >= 3) {
+            setPreviewEngine("html5");
+          }
+        }
+      })
       .finally(() => {
         reqState.inFlight = false;
         const nextReq = reqState.pending;
         reqState.pending = null;
-        if (nextReq) {
+        if (nextReq && renderParamsRef.current.previewEngine === "native") {
           pumpSlotFrame(
             slot,
             nextReq.path,
@@ -794,9 +840,11 @@ export const CenterPreviewPlayer: React.FC = () => {
       const prewarmWindow = Math.max(0.45, nextBoundaryMeta.dur + 0.2);
       if (nextClip && rem <= prewarmWindow) {
         const nextSpd = nextClip.speed ?? 1;
-        const offsetB =
-          nextClip.sourceStart +
-          Math.max(0, currentTime - activeClip.timelineEnd) * nextSpd;
+        const rawOffsetB =
+          nextBoundaryMeta.preRollTimeline > 0
+            ? nextClip.sourceStart - rem * nextSpd
+            : nextClip.sourceStart + Math.max(0, nextBoundaryMeta.dur - rem) * nextSpd;
+        const offsetB = Math.max(0, rawOffsetB);
         const pathB = resolvePreviewMediaPath(nextClip.videoId, nextClip.sourcePath, rawVideos);
         pumpSlotFrame("B", pathB, offsetB, maxDim, isPlaying);
       } else {
@@ -822,7 +870,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     slotClipIdRef.current = { A: null, B: null };
     standbyPreparedKeyRef.current = "";
     setConvertingPreviewLabel(null);
-  }, [previewMode, hasActiveVideoEl]);
+  }, [previewMode, hasActiveVideoEl, previewEngine]);
 
   useEffect(() => {
     if (previewMode !== "raw" || !rawTargetPath || !needsNativeAudioCarrier) {
@@ -941,7 +989,7 @@ export const CenterPreviewPlayer: React.FC = () => {
     } else {
       standbyPreparedKeyRef.current = "";
     }
-  }, [activeClip, nextClip, nextBoundaryMeta, currentTime, previewMode, isPlaying, activeSlot, rawVideos]);
+  }, [activeClip, nextClip, nextBoundaryMeta, currentTime, previewMode, isPlaying, activeSlot, rawVideos, needsNativeAudioCarrier, previewEngine]);
 
   useEffect(() => {
     const vidA = videoARef.current;

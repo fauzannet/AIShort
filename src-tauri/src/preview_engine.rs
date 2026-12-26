@@ -303,36 +303,45 @@ async fn extract_single_seek_frame(
 ) -> Result<Vec<u8>, String> {
     let frame_bytes = (out_w as usize) * (out_h as usize) * 3 / 2;
     let vf = format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p");
-    let mut cmd = create_tokio_command(ffmpeg_bin);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-ss"])
-        .arg(format!("{seek_t:.4}"))
-        .args(["-i"])
-        .arg(path)
-        .args([
-            "-an",
-            "-sn",
-            "-frames:v",
-            "1",
-            "-vf",
-            &vf,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let attempts: [f64; 2] = if seek_t > 0.25 {
+        [seek_t, (seek_t - 0.25).max(0.0)]
+    } else {
+        [seek_t, 0.0]
+    };
 
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Gagal decode frame preview: {e}"))?;
-    if !out.status.success() || out.stdout.len() < frame_bytes {
-        return Err("Frame preview kosong dari FFmpeg.".to_string());
+    for (idx, try_t) in attempts.iter().enumerate() {
+        if idx > 0 && (*try_t - attempts[0]).abs() < 0.01 {
+            break;
+        }
+        let mut cmd = create_tokio_command(ffmpeg_bin);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-ss"])
+            .arg(format!("{try_t:.4}"))
+            .args(["-i"])
+            .arg(path)
+            .args([
+                "-an",
+                "-sn",
+                "-frames:v",
+                "1",
+                "-vf",
+                &vf,
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        if let Ok(out) = cmd.output().await {
+            if out.status.success() && out.stdout.len() >= frame_bytes {
+                return Ok(out.stdout[..frame_bytes].to_vec());
+            }
+        }
     }
-    Ok(out.stdout[..frame_bytes].to_vec())
+    Err("Frame preview kosong dari FFmpeg.".to_string())
 }
 
 #[tauri::command]
@@ -409,7 +418,7 @@ pub async fn decode_preview_frame(
                 if let Some(front) = g.frames.front() {
                     if front.pts_sec <= safe_t + 0.05 || g.eof {
                         picked = g.frames.pop_front();
-                    } else if picked.is_none() && (front.pts_sec - safe_t).abs() < 0.15 {
+                    } else if (front.pts_sec - safe_t).abs() < 0.15 {
                         picked = Some(StreamFrame {
                             pts_sec: front.pts_sec,
                             yuv: front.yuv.clone(),
@@ -446,11 +455,12 @@ pub async fn decode_preview_frame(
 }
 
 #[tauri::command]
-pub async fn stop_preview_decoders(state: State<'_, AppState>) {
+pub async fn stop_preview_decoders(state: State<'_, AppState>) -> Result<(), String> {
     let mut streams = slot_streams().lock().await;
     for (_, s) in streams.drain() {
         shutdown_slot_stream(&state, s);
     }
+    Ok(())
 }
 
 #[tauri::command]

@@ -53,8 +53,9 @@ pub async fn run_whisper_resident_inference(
     let server_bin = resolve_whisper_server_for_cli(cli_path)?;
     let use_gpu = gpu_label.is_some();
     let device_label = gpu_label.unwrap_or("CPU");
-    let server_key = format!("{}|{}", server_bin.to_string_lossy(), use_gpu);
+    let base_key = format!("{}|{}", server_bin.to_string_lossy(), use_gpu);
     let model_str = model_path.to_string_lossy().to_string();
+    let full_key = format!("{base_key}|{model_str}");
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -63,39 +64,54 @@ pub async fn run_whisper_resident_inference(
         .build()
         .ok()?;
 
-    let existing_port = {
+    let existing_match = {
         let pid_opt = state.whisper_server_pid.lock().ok().and_then(|g| *g);
         let port_opt = state.whisper_server_port.lock().ok().and_then(|g| *g);
         let key_opt = state.whisper_server_key.lock().ok().and_then(|g| g.clone());
         match (pid_opt, port_opt, key_opt) {
-            (Some(pid), Some(port), Some(k)) if k == server_key && is_whisper_pid_alive(pid) => {
-                Some(port)
+            (Some(pid), Some(port), Some(k)) if is_whisper_pid_alive(pid) => {
+                if k == full_key {
+                    Some((port, true))
+                } else if k.starts_with(&format!("{base_key}|")) {
+                    Some((port, false))
+                } else {
+                    None
+                }
             }
             _ => None,
         }
     };
 
-    let port = if let Some(p) = existing_port {
-        let load_form = Form::new().text("model", model_str.clone());
-        let load_url = format!("http://127.0.0.1:{p}/load");
-        match client.post(&load_url).multipart(load_form).send().await {
-            Ok(resp) if resp.status().is_success() => p,
-            _ => {
-                shutdown_whisper_daemon(state);
-                let Some(fresh_port) = spawn_whisper_server_process(
-                    state,
-                    &server_bin,
-                    model_path,
-                    use_gpu,
-                    &server_key,
-                    &client,
-                    cancel,
-                )
-                .await
-                else {
-                    return None;
-                };
-                fresh_port
+    let port = if let Some((p, same_model)) = existing_match {
+        if same_model {
+            p
+        } else {
+            let load_form = Form::new().text("model", model_str.clone());
+            let load_url = format!("http://127.0.0.1:{p}/load");
+            match client.post(&load_url).multipart(load_form).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(mut g) = state.whisper_server_key.lock() {
+                        *g = Some(full_key.clone());
+                    }
+                    p
+                }
+                _ => {
+                    shutdown_whisper_daemon(state);
+                    let Some(fresh_port) = spawn_whisper_server_process(
+                        state,
+                        &server_bin,
+                        model_path,
+                        use_gpu,
+                        &full_key,
+                        &client,
+                        cancel,
+                    )
+                    .await
+                    else {
+                        return None;
+                    };
+                    fresh_port
+                }
             }
         }
     } else {
@@ -105,7 +121,7 @@ pub async fn run_whisper_resident_inference(
             &server_bin,
             model_path,
             use_gpu,
-            &server_key,
+            &full_key,
             &client,
             cancel,
         )
@@ -137,6 +153,7 @@ pub async fn run_whisper_resident_inference(
         )
         .text("temperature", "0.0")
         .text("response_format", "verbose_json")
+        .text("word_timestamps", "true")
         .text("language", lang_arg.to_string());
 
     if !initial_prompt.trim().is_empty() {
@@ -340,7 +357,27 @@ fn convert_server_verbose_json(val: &Value) -> Option<(String, u64)> {
             }
         }
         if tokens_json.is_empty() {
-            return None;
+            let parts: Vec<&str> = seg_text.split_whitespace().collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let total_chars: usize = parts.iter().map(|p| p.chars().count().max(1)).sum();
+            let seg_span = (seg_to_ms - seg_from_ms).max(60);
+            let mut cur_ms = seg_from_ms;
+            for (idx, part) in parts.iter().enumerate() {
+                let weight = part.chars().count().max(1) as f64 / total_chars.max(1) as f64;
+                let end_ms = if idx + 1 == parts.len() {
+                    seg_to_ms
+                } else {
+                    (cur_ms + ((seg_span as f64) * weight).round() as i64).min(seg_to_ms)
+                };
+                total_words += 1;
+                tokens_json.push(serde_json::json!({
+                    "text": format!(" {part}"),
+                    "offsets": { "from": cur_ms, "to": end_ms.max(cur_ms + 30) }
+                }));
+                cur_ms = end_ms;
+            }
         }
         out_segments.push(serde_json::json!({
             "offsets": { "from": seg_from_ms, "to": seg_to_ms },

@@ -90,15 +90,17 @@ uniform int u_transMode;
 uniform float u_transProgress;
 
 vec2 computeMediaUv(vec2 screenUv, vec2 srcRes, float zoom, vec2 pan, float flipH, float rotDeg, vec2 extraShift) {
+  float canvasAr = u_canvasRes.x / max(1.0, u_canvasRes.y);
   vec2 centered = screenUv - 0.5;
+  vec2 aspectPt = vec2(centered.x * canvasAr, centered.y);
   float c = cos(radians(rotDeg));
   float s = sin(radians(rotDeg));
-  vec2 rotated = vec2(centered.x * c + centered.y * s, -centered.x * s + centered.y * c);
+  vec2 rotatedAspect = vec2(aspectPt.x * c + aspectPt.y * s, -aspectPt.x * s + aspectPt.y * c);
+  vec2 rotated = vec2(rotatedAspect.x / max(0.001, canvasAr), rotatedAspect.y);
   vec2 shifted = rotated + extraShift;
   vec2 transformed = (shifted - vec2(-pan.x * 0.18, -pan.y * 0.18)) / max(0.05, zoom);
   transformed.x *= flipH;
 
-  float canvasAr = u_canvasRes.x / max(1.0, u_canvasRes.y);
   float srcAr = srcRes.x / max(1.0, srcRes.y);
   vec2 fitted = transformed;
   if (u_scaleMode == 0) {
@@ -269,6 +271,7 @@ export class WebglPreviewRenderer {
   private vao: WebGLVertexArrayObject | null = null;
   private texA: [WebGLTexture, WebGLTexture, WebGLTexture] | null = null;
   private texB: [WebGLTexture, WebGLTexture, WebGLTexture] | null = null;
+  private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private resA: [number, number] = [0, 0];
   private resB: [number, number] = [0, 0];
   private hasA = false;
@@ -364,6 +367,35 @@ export class WebglPreviewRenderer {
     this.vao = vao;
     this.texA = [tA0, tA1, tA2];
     this.texB = [tB0, tB1, tB2];
+    const names = [
+      "u_yA",
+      "u_uA",
+      "u_vA",
+      "u_yB",
+      "u_uB",
+      "u_vB",
+      "u_canvasRes",
+      "u_srcResA",
+      "u_srcResB",
+      "u_hasA",
+      "u_hasB",
+      "u_scaleMode",
+      "u_zoomA",
+      "u_panA",
+      "u_flipA",
+      "u_rotA",
+      "u_presetA",
+      "u_zoomB",
+      "u_panB",
+      "u_flipB",
+      "u_rotB",
+      "u_presetB",
+      "u_transMode",
+      "u_transProgress",
+    ];
+    for (const name of names) {
+      this.uniforms[name] = gl.getUniformLocation(prog, name);
+    }
   }
 
   public isWebGL2(): boolean {
@@ -451,6 +483,9 @@ export class WebglPreviewRenderer {
       return;
     }
 
+    if (this.canvas.clientWidth < 2 || this.canvas.clientHeight < 2) {
+      return;
+    }
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const targetW = Math.max(2, Math.round(this.canvas.clientWidth * dpr));
     const targetH = Math.max(2, Math.round(this.canvas.clientHeight * dpr));
@@ -468,31 +503,31 @@ export class WebglPreviewRenderer {
     for (let i = 0; i < 6; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, units[i]);
-      gl.uniform1i(gl.getUniformLocation(prog, uniformNames[i]), i);
+      gl.uniform1i(this.uniforms[uniformNames[i]], i);
     }
 
-    gl.uniform2f(gl.getUniformLocation(prog, "u_canvasRes"), this.canvas.width, this.canvas.height);
-    gl.uniform2f(gl.getUniformLocation(prog, "u_srcResA"), this.resA[0], this.resA[1]);
-    gl.uniform2f(gl.getUniformLocation(prog, "u_srcResB"), this.resB[0], this.resB[1]);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_hasA"), this.hasA ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_hasB"), this.hasB && layerB ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_scaleMode"), scaleMode === "fit" ? 1 : 0);
+    gl.uniform2f(this.uniforms.u_canvasRes, this.canvas.width, this.canvas.height);
+    gl.uniform2f(this.uniforms.u_srcResA, this.resA[0], this.resA[1]);
+    gl.uniform2f(this.uniforms.u_srcResB, this.resB[0], this.resB[1]);
+    gl.uniform1i(this.uniforms.u_hasA, this.hasA ? 1 : 0);
+    gl.uniform1i(this.uniforms.u_hasB, this.hasB && layerB ? 1 : 0);
+    gl.uniform1i(this.uniforms.u_scaleMode, scaleMode === "fit" ? 1 : 0);
 
-    gl.uniform1f(gl.getUniformLocation(prog, "u_zoomA"), layerA.zoom);
-    gl.uniform2f(gl.getUniformLocation(prog, "u_panA"), layerA.panX, layerA.panY);
-    gl.uniform1f(gl.getUniformLocation(prog, "u_flipA"), layerA.flipH ? -1 : 1);
-    gl.uniform1f(gl.getUniformLocation(prog, "u_rotA"), layerA.rotationDeg);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_presetA"), presetToIndex(layerA.colorPreset));
+    gl.uniform1f(this.uniforms.u_zoomA, layerA.zoom);
+    gl.uniform2f(this.uniforms.u_panA, layerA.panX, layerA.panY);
+    gl.uniform1f(this.uniforms.u_flipA, layerA.flipH ? -1 : 1);
+    gl.uniform1f(this.uniforms.u_rotA, layerA.rotationDeg);
+    gl.uniform1i(this.uniforms.u_presetA, presetToIndex(layerA.colorPreset));
 
     const b = layerB ?? layerA;
-    gl.uniform1f(gl.getUniformLocation(prog, "u_zoomB"), b.zoom);
-    gl.uniform2f(gl.getUniformLocation(prog, "u_panB"), b.panX, b.panY);
-    gl.uniform1f(gl.getUniformLocation(prog, "u_flipB"), b.flipH ? -1 : 1);
-    gl.uniform1f(gl.getUniformLocation(prog, "u_rotB"), b.rotationDeg);
-    gl.uniform1i(gl.getUniformLocation(prog, "u_presetB"), presetToIndex(b.colorPreset));
+    gl.uniform1f(this.uniforms.u_zoomB, b.zoom);
+    gl.uniform2f(this.uniforms.u_panB, b.panX, b.panY);
+    gl.uniform1f(this.uniforms.u_flipB, b.flipH ? -1 : 1);
+    gl.uniform1f(this.uniforms.u_rotB, b.rotationDeg);
+    gl.uniform1i(this.uniforms.u_presetB, presetToIndex(b.colorPreset));
 
-    gl.uniform1i(gl.getUniformLocation(prog, "u_transMode"), transitionToIndex(transition.id));
-    gl.uniform1f(gl.getUniformLocation(prog, "u_transProgress"), transition.progress);
+    gl.uniform1i(this.uniforms.u_transMode, transitionToIndex(transition.id));
+    gl.uniform1f(this.uniforms.u_transProgress, transition.progress);
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     gl.bindVertexArray(null);
