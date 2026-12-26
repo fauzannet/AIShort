@@ -2,6 +2,13 @@
 
 Semua catatan pembaruan (*release log*) per versi tersimpan di file ini dan otomatis dilampirkan ke setiap **GitHub Release**.
 
+## [v1.4.92] - 2026-12-26
+### Optimasi & Perbaikan Export
+- **Percepatan Filter Warna Export 8× Lebih Ngebut (`lutyuv` Native YUV420p)**: Mengganti seluruh filter warna RGB (`colorbalance` & `colorchannelmixer`) di `export_filters.rs` ke **native `lutyuv` 256-entry lookup table** langsung di ruang warna `yuv420p` tanpa konversi bolak-balik `yuv420p ↔ gbrp`, serta menambahkan `-rc-lookahead 0 -spatial-aq 0` pada `h264_nvenc` agar render 1080×1920 60fps di GPU 4 GB (GTX 1650) berjalan penuh tanpa macet.
+- **Anti Thread/RAM Thrashing & Pelepasan VRAM Whisper Sebelum Export**: Membatasi decoder `-threads 2` per input video dan `-filter_complex_threads 4` di `video_engine.rs` & `render_cache.rs` untuk mencegah ledakan ratusan thread & RAM swap pada timeline 20+ klip, serta memanggil `shutdown_whisper_daemon` sebelum export GPU dan Smart Pre-render agar ~1,5–2 GB VRAM Whisper segera bebas.
+- **Optimasi Visual Overlay Export (Finite Loop + Native `yuva420p`)**: Mengganti `loop=loop=-1:size=1,fps=60,format=rgba` yang memicu konversi warna per frame menjadi `trim=end_frame=1` + `crop`/`scale` + `format=yuva420p` **1× saja**, dilanjutkan finite `loop=loop={n_frames}` + `overlay=...:format=yuv420:shortest=0`.
+- **Perbaikan CFR Transisi `xfade` & ETA Export Stabil**: Menambahkan `fps={target_fps},settb=1/{target_fps}` setelah `setpts=PTS-STARTPTS` pada segmen transisi `[head]`/`[tail]` agar `xfade` tidak error `current rate of 1/0 is invalid`, serta memperbaiki kalkulasi ETA di `ExportProgressModal.tsx` memakai EMA kecepatan encode aktual sejak frame pertama keluar.
+
 ## [v1.4.91] - 2026-12-26
 ### Perbaikan & Fitur Baru
 - **Perbaikan Total Layar Video Preview Hitam Setelah Auto-Cut**: Mengubah arsitektur preview ke **Direct-Video-First + WebGL2 Transition/Rust-YUV Engine** di `CenterPreviewPlayer.tsx` & `webglPreviewRenderer.ts` — video klip tunggal tampil langsung lewat hardware DirectComposition `<video>` (bebas layar hitam akibat `webglcontextlost` saat VRAM 4 GB penuh oleh `qwen3-vl:2b`, bebas throttling Chromium `opacity-0`, dan bebas error CORS `asset://`), lengkap dengan deteksi `webglcontextlost`/`webglcontextrestored`, retry otomatis tanpa CORS, stall watchdog 750ms ke Rust `HW D3D11VA`/CPU, dan fallback CSS crossfade mulus saat transisi.

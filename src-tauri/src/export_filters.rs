@@ -8,12 +8,14 @@ pub(crate) fn encoder_args_for(encoder: &str, target_fps: u32) -> Vec<&'static s
             if is_60 {
                 vec![
                     "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "20", "-b:v",
-                    "12M", "-maxrate", "16M", "-pix_fmt", "yuv420p",
+                    "12M", "-maxrate", "16M", "-rc-lookahead", "0", "-spatial-aq", "0", "-pix_fmt",
+                    "yuv420p",
                 ]
             } else {
                 vec![
                     "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v",
-                    "8M", "-maxrate", "12M", "-pix_fmt", "yuv420p",
+                    "8M", "-maxrate", "12M", "-rc-lookahead", "0", "-spatial-aq", "0", "-pix_fmt",
+                    "yuv420p",
                 ]
             }
         }
@@ -180,151 +182,32 @@ fn resolve_xfade_name(transition_mode: Option<&str>) -> Option<&'static str> {
     }
 }
 
+fn format_lutyuv_filter(contrast: f64, y_shift: f64, sat: f64, u_shift: f64, v_shift: f64) -> String {
+    format!(
+        "lutyuv=y='clip((val-128)*{contrast:.3}+128+({y_shift:.2}),16,235)':u='clip((val-128)*{sat:.3}+128+({u_shift:.2}),16,240)':v='clip((val-128)*{sat:.3}+128+({v_shift:.2}),16,240)'"
+    )
+}
+
 pub(crate) fn build_ffmpeg_color_filter(preset: &str, intensity: f64) -> Option<String> {
     let t = intensity.clamp(0.0, 1.0);
     if preset == "none" || t <= 0.01 {
         return None;
     }
     match preset {
-        "vibrant" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:brightness={:.3}",
-            1.0 + 0.32 * t,
-            1.0 + 0.07 * t,
-            0.02 * t
-        )),
-        "warm" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3},colorbalance=rs={:.3}:gs={:.3}:bs={:.3}",
-            1.0 + 0.18 * t,
-            1.0 + 0.05 * t,
-            0.07 * t,
-            0.02 * t,
-            -0.06 * t
-        )),
-        "crisp" => Some(format!(
-            "eq=contrast={:.3}:brightness={:.3}:saturation={:.3}",
-            1.0 + 0.16 * t,
-            0.015 * t,
-            1.0 + 0.12 * t
-        )),
-        "cool" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3},colorbalance=rs={:.3}:bs={:.3}",
-            1.0 - 0.06 * t,
-            1.0 + 0.06 * t,
-            -0.06 * t,
-            0.08 * t
-        )),
-        "vintage" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:brightness={:.3}:gamma={:.3},colorbalance=rs={:.3}:gs={:.3}:bs={:.3}:rh={:.3}:bh={:.3}",
-            1.0 - 0.24 * t,
-            1.0 - 0.08 * t,
-            0.035 * t,
-            1.0 + 0.06 * t,
-            0.11 * t,
-            0.04 * t,
-            -0.12 * t,
-            0.08 * t,
-            -0.09 * t
-        )),
-        "kodak" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:gamma={:.3},colorbalance=rs={:.3}:gs={:.3}:bs={:.3}:rm={:.3}:bm={:.3}:rh={:.3}:gh={:.3}:bh={:.3}",
-            1.0 + 0.12 * t,
-            1.0 + 0.10 * t,
-            1.0 - 0.03 * t,
-            0.06 * t,
-            0.02 * t,
-            -0.05 * t,
-            0.05 * t,
-            -0.06 * t,
-            0.07 * t,
-            0.03 * t,
-            -0.04 * t
-        )),
-        "vhs" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:brightness={:.3},colorbalance=rs={:.3}:gs={:.3}:bs={:.3}:rh={:.3}:bh={:.3}",
-            1.0 - 0.18 * t,
-            1.0 - 0.10 * t,
-            0.04 * t,
-            0.07 * t,
-            -0.05 * t,
-            0.09 * t,
-            0.05 * t,
-            -0.04 * t
-        )),
-        "sepia" => Some(format!(
-            "eq=contrast={:.3},colorchannelmixer=rr={:.3}:rg={:.3}:rb={:.3}:gr={:.3}:gg={:.3}:gb={:.3}:br={:.3}:bg={:.3}:bb={:.3}",
-            1.0 + 0.05 * t,
-            1.0 - 0.607 * t,
-            0.769 * t,
-            0.189 * t,
-            0.349 * t,
-            1.0 - 0.314 * t,
-            0.168 * t,
-            0.272 * t,
-            0.534 * t,
-            1.0 - 0.869 * t
-        )),
-        "cinematic" => Some(format!(
-            "eq=contrast={:.3}:saturation={:.3}:brightness={:.3},colorbalance=rs={:.3}:gs={:.3}:bs={:.3}:rm={:.3}:bm={:.3}:rh={:.3}:gh={:.3}:bh={:.3}",
-            1.0 + 0.14 * t,
-            1.0 + 0.08 * t,
-            -0.01 * t,
-            -0.10 * t,
-            0.02 * t,
-            0.11 * t,
-            0.06 * t,
-            -0.04 * t,
-            0.09 * t,
-            0.02 * t,
-            -0.08 * t
-        )),
-        "moody" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:brightness={:.3}:gamma={:.3},colorbalance=rs={:.3}:bs={:.3}",
-            1.0 - 0.32 * t,
-            1.0 + 0.18 * t,
-            -0.05 * t,
-            1.0 - 0.07 * t,
-            -0.04 * t,
-            0.05 * t
-        )),
-        "noir" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:brightness={:.3}",
-            (1.0 - t).max(0.0),
-            1.0 + 0.26 * t,
-            -0.02 * t
-        )),
-        "golden" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:brightness={:.3},colorbalance=rs={:.3}:gs={:.3}:bs={:.3}:rh={:.3}:gh={:.3}:bh={:.3}",
-            1.0 + 0.22 * t,
-            1.0 + 0.04 * t,
-            0.025 * t,
-            0.12 * t,
-            0.05 * t,
-            -0.10 * t,
-            0.10 * t,
-            0.04 * t,
-            -0.06 * t
-        )),
-        "pastel" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:brightness={:.3}:gamma={:.3},colorbalance=rs={:.3}:gs={:.3}:bs={:.3}",
-            1.0 - 0.12 * t,
-            1.0 - 0.12 * t,
-            0.055 * t,
-            1.0 + 0.08 * t,
-            0.04 * t,
-            0.02 * t,
-            0.05 * t
-        )),
-        "cyber" => Some(format!(
-            "eq=saturation={:.3}:contrast={:.3}:brightness={:.3},colorbalance=rs={:.3}:gs={:.3}:bs={:.3}:rh={:.3}:bh={:.3}",
-            1.0 + 0.26 * t,
-            1.0 + 0.16 * t,
-            -0.01 * t,
-            0.06 * t,
-            -0.06 * t,
-            0.14 * t,
-            0.07 * t,
-            0.10 * t
-        )),
+        "vibrant" => Some(format_lutyuv_filter(1.0 + 0.07 * t, 3.0 * t, 1.0 + 0.32 * t, 0.0, 0.0)),
+        "warm" => Some(format_lutyuv_filter(1.0 + 0.05 * t, 2.0 * t, 1.0 + 0.18 * t, -9.0 * t, 9.0 * t)),
+        "crisp" => Some(format_lutyuv_filter(1.0 + 0.16 * t, 3.0 * t, 1.0 + 0.12 * t, 0.0, 0.0)),
+        "cool" => Some(format_lutyuv_filter(1.0 + 0.06 * t, 0.0, 1.0 - 0.06 * t, 10.0 * t, -7.0 * t)),
+        "vintage" => Some(format_lutyuv_filter(1.0 - 0.08 * t, 9.0 * t, 1.0 - 0.24 * t, -12.0 * t, 10.0 * t)),
+        "kodak" => Some(format_lutyuv_filter(1.0 + 0.10 * t, 2.0 * t, 1.0 + 0.12 * t, -8.0 * t, 7.0 * t)),
+        "vhs" => Some(format_lutyuv_filter(1.0 - 0.10 * t, 10.0 * t, 1.0 - 0.18 * t, 8.0 * t, 8.0 * t)),
+        "sepia" => Some(format_lutyuv_filter(1.0 + 0.05 * t, 2.0 * t, (1.0 - 0.85 * t).max(0.0), -16.0 * t, 14.0 * t)),
+        "cinematic" => Some(format_lutyuv_filter(1.0 + 0.15 * t, -2.0 * t, 1.0 + 0.08 * t, -4.0 * t, 7.0 * t)),
+        "moody" => Some(format_lutyuv_filter(1.0 + 0.18 * t, -12.0 * t, 1.0 - 0.32 * t, 6.0 * t, -4.0 * t)),
+        "noir" => Some(format_lutyuv_filter(1.0 + 0.26 * t, -4.0 * t, (1.0 - t).max(0.0), 0.0, 0.0)),
+        "golden" => Some(format_lutyuv_filter(1.0 + 0.04 * t, 5.0 * t, 1.0 + 0.22 * t, -14.0 * t, 12.0 * t)),
+        "pastel" => Some(format_lutyuv_filter(1.0 - 0.12 * t, 13.0 * t, 1.0 - 0.12 * t, 3.0 * t, 4.0 * t)),
+        "cyber" => Some(format_lutyuv_filter(1.0 + 0.16 * t, -2.0 * t, 1.0 + 0.26 * t, 14.0 * t, 10.0 * t)),
         _ => None,
     }
 }
@@ -458,20 +341,20 @@ pub(crate) fn build_timeline_base_video_filters(
             if need_head && need_tail {
                 filter_parts.push(format!("[v{i}]split=3[vh{i}][vb{i}][vt{i}]"));
                 filter_parts.push(format!(
-                    "[vh{i}]trim=start=0:duration={:.4},setpts=PTS-STARTPTS[head{i}]",
+                    "[vh{i}]trim=start=0:duration={:.4},setpts=PTS-STARTPTS,fps={target_fps},settb=1/{target_fps}[head{i}]",
                     d_in + 0.04
                 ));
                 filter_parts.push(format!(
                     "[vb{i}]trim=start={d_in:.4}:end={dur:.4},setpts=PTS-STARTPTS[body{i}]"
                 ));
                 filter_parts.push(format!(
-                    "[vt{i}]trim=start={dur:.4}:duration={:.4},setpts=PTS-STARTPTS[tail{i}]",
+                    "[vt{i}]trim=start={dur:.4}:duration={:.4},setpts=PTS-STARTPTS,fps={target_fps},settb=1/{target_fps}[tail{i}]",
                     d_out + 0.04
                 ));
             } else if need_head {
                 filter_parts.push(format!("[v{i}]split=2[vh{i}][vb{i}]"));
                 filter_parts.push(format!(
-                    "[vh{i}]trim=start=0:duration={:.4},setpts=PTS-STARTPTS[head{i}]",
+                    "[vh{i}]trim=start=0:duration={:.4},setpts=PTS-STARTPTS,fps={target_fps},settb=1/{target_fps}[head{i}]",
                     d_in + 0.04
                 ));
                 filter_parts.push(format!(
@@ -483,7 +366,7 @@ pub(crate) fn build_timeline_base_video_filters(
                     "[vb{i}]trim=start=0:end={dur:.4},setpts=PTS-STARTPTS[body{i}]"
                 ));
                 filter_parts.push(format!(
-                    "[vt{i}]trim=start={dur:.4}:duration={:.4},setpts=PTS-STARTPTS[tail{i}]",
+                    "[vt{i}]trim=start={dur:.4}:duration={:.4},setpts=PTS-STARTPTS,fps={target_fps},settb=1/{target_fps}[tail{i}]",
                     d_out + 0.04
                 ));
             }

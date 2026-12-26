@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Cpu, Film, FolderOpen, Loader2, Play, X, XCircle } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "../store/useEditorStore";
@@ -31,12 +31,32 @@ export const ExportProgressModal: React.FC = () => {
   const [exportStartedAt, setExportStartedAt] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [cancelling, setCancelling] = useState(false);
+  const etaTrackRef = useRef<{
+    firstFrameAt: number | null;
+    firstOutSec: number;
+    lastAt: number;
+    lastOutSec: number;
+    emaSpeed: number;
+  }>({
+    firstFrameAt: null,
+    firstOutSec: 0,
+    lastAt: 0,
+    lastOutSec: 0,
+    emaSpeed: 0,
+  });
 
   useEffect(() => {
     if (isExporting) {
       setExportStartedAt((prev) => prev ?? Date.now());
       setNowMs(Date.now());
       setCancelling(false);
+      etaTrackRef.current = {
+        firstFrameAt: null,
+        firstOutSec: 0,
+        lastAt: 0,
+        lastOutSec: 0,
+        emaSpeed: 0,
+      };
       const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
       return () => window.clearInterval(timer);
     } else {
@@ -45,15 +65,47 @@ export const ExportProgressModal: React.FC = () => {
     }
   }, [isExporting]);
 
+  useEffect(() => {
+    if (!isExporting || !exportProgress) return;
+    const outSec = exportProgress.outTimeSeconds;
+    if (outSec < 0.25) return;
+    const now = Date.now();
+    const tr = etaTrackRef.current;
+    if (tr.firstFrameAt === null || outSec < tr.lastOutSec) {
+      tr.firstFrameAt = now;
+      tr.firstOutSec = outSec;
+      tr.lastAt = now;
+      tr.lastOutSec = outSec;
+      tr.emaSpeed = 0;
+      return;
+    }
+    const dtWall = (now - tr.lastAt) / 1000;
+    const dtOut = outSec - tr.lastOutSec;
+    if (dtWall >= 0.4 && dtOut > 0.01) {
+      const instSpeed = dtOut / dtWall;
+      tr.emaSpeed = tr.emaSpeed > 0 ? tr.emaSpeed * 0.72 + instSpeed * 0.28 : instSpeed;
+      tr.lastAt = now;
+      tr.lastOutSec = outSec;
+    }
+  }, [isExporting, exportProgress]);
+
   if (!exportModalOpen) return null;
 
   const elapsedSecTotal = exportStartedAt ? Math.max(0, (nowMs - exportStartedAt) / 1000) : 0;
   let etaLabel = "";
-  if (isExporting && exportStartedAt && exportProgress && exportProgress.percent >= 2) {
-    const elapsedSec = Math.max(0.5, elapsedSecTotal);
-    const totalEst = elapsedSec / (exportProgress.percent / 100);
-    const rem = Math.max(0, Math.round(totalEst - elapsedSec));
-    etaLabel = rem >= 60 ? `~${Math.floor(rem / 60)}m ${rem % 60}s tersisa` : `~${rem}s tersisa`;
+  if (isExporting && exportStartedAt && exportProgress && exportProgress.outTimeSeconds >= 0.5) {
+    const tr = etaTrackRef.current;
+    const remOut = Math.max(0, exportProgress.totalSeconds - exportProgress.outTimeSeconds);
+    let speed = tr.emaSpeed;
+    if (speed <= 0.01 && tr.firstFrameAt !== null) {
+      const encodeWall = Math.max(0.5, (nowMs - tr.firstFrameAt) / 1000);
+      const encodedOut = Math.max(0.1, exportProgress.outTimeSeconds - tr.firstOutSec);
+      speed = encodedOut / encodeWall;
+    }
+    if (speed > 0.01) {
+      const rem = Math.max(0, Math.round(remOut / speed));
+      etaLabel = rem >= 60 ? `~${Math.floor(rem / 60)}m ${rem % 60}s tersisa` : `~${rem}s tersisa`;
+    }
   }
 
   return (

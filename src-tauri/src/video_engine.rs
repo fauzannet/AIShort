@@ -2910,10 +2910,8 @@ async fn run_ffmpeg_export_attempt(
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
-        .arg("-threads")
-        .arg("0")
         .arg("-filter_complex_threads")
-        .arg("0");
+        .arg("4");
 
     let (out_w, out_h) = resolve_export_dimensions(request.aspect_ratio.as_deref());
     let boundary_transitions =
@@ -2942,7 +2940,7 @@ async fn run_ffmpeg_export_attempt(
 
     let mut video_has_audio = Vec::with_capacity(request.clips.len());
     let video_input_count = if let Some(ref base_path) = cached_base_mp4 {
-        cmd.arg("-i").arg(base_path);
+        cmd.args(["-threads", "2", "-i"]).arg(base_path);
         for _ in 0..request.clips.len() {
             video_has_audio.push(false);
         }
@@ -2951,6 +2949,7 @@ async fn run_ffmpeg_export_attempt(
         let mut audio_probe_cache: std::collections::HashMap<String, bool> =
             std::collections::HashMap::new();
         for (i, clip) in request.clips.iter().enumerate() {
+            cmd.args(["-threads", "2"]);
             if use_hw_decode && encoder != "libx264" {
                 cmd.arg("-hwaccel").arg(hwaccel_backend);
             }
@@ -3143,11 +3142,12 @@ async fn run_ffmpeg_export_attempt(
 
             if anim == "none" {
                 filter_parts.push(format!(
-                    "[{in_idx}:v]{crop_prefix}scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba{scaled_label}"
+                    "[{in_idx}:v]trim=end_frame=1,{crop_prefix}scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bilinear,format=yuva420p{scaled_label}"
                 ));
             } else {
+                let n_frames = ((vis_dur * (target_fps as f64)).ceil() as u64).max(2);
                 filter_parts.push(format!(
-                    "[{in_idx}:v]{crop_prefix}scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba,loop=loop=-1:size=1:start=0,fps={target_fps},trim=duration={vis_dur:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d={fade_d:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}:alpha=1,setpts=PTS+{ts:.4}/TB{scaled_label}"
+                    "[{in_idx}:v]trim=end_frame=1,{crop_prefix}scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bilinear,format=yuva420p,loop=loop={n_frames}:size=1:start=0,setpts=N/({target_fps}*TB),fade=t=in:st=0:d={fade_d:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}:alpha=1,setpts=PTS+{ts:.4}/TB{scaled_label}"
                 ));
             }
 
@@ -3190,7 +3190,7 @@ async fn run_ffmpeg_export_attempt(
             };
 
             filter_parts.push(format!(
-                "{current_v_label}{scaled_label}overlay=x={x_expr}:y={y_expr}:eof_action={eof_mode}:enable='between(t,{ts:.3},{te:.3})'{next_label}"
+                "{current_v_label}{scaled_label}overlay=x={x_expr}:y={y_expr}:eof_action={eof_mode}:format=yuv420:shortest=0:enable='between(t,{ts:.3},{te:.3})'{next_label}"
             ));
             current_v_label = next_label;
         }
@@ -3612,10 +3612,11 @@ pub async fn export_vertical_video(
     let mut fallback_triggered = false;
 
     if primary_encoder != "libx264" {
+        shutdown_whisper_daemon(&state);
         unload_all_loaded_models().await;
     }
 
-    let allow_hw_decode = primary_encoder != "libx264" && request.clips.len() <= 8;
+    let allow_hw_decode = primary_encoder != "libx264" && request.clips.len() <= 3;
     let gpu_res = run_ffmpeg_export_attempt(
         &app,
         &state,

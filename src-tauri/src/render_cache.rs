@@ -1,6 +1,6 @@
 use crate::env_manager::{
     create_cancel_token, create_tokio_command, ffmpeg_fps_mode_flag, get_ffmpeg_and_ffprobe,
-    get_storage_root, kill_pid_tree, AppState, CancelToken,
+    get_storage_root, kill_pid_tree, shutdown_whisper_daemon, AppState, CancelToken,
 };
 use crate::ollama_manager::unload_all_loaded_models;
 use crate::export_filters::{
@@ -675,13 +675,11 @@ async fn stitch_cached_segments(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-threads",
-        "0",
         "-filter_complex_threads",
-        "0",
+        "4",
     ]);
     for p in clip_paths {
-        cmd.arg("-i").arg(p);
+        cmd.args(["-threads", "2", "-i"]).arg(p);
     }
 
     let n_clips = clips.len();
@@ -706,20 +704,20 @@ async fn stitch_cached_segments(
         if need_head && need_tail {
             filter_parts.push(format!("[{i}:v]setpts=PTS-STARTPTS,split=3[vh{i}][vb{i}][vt{i}]"));
             filter_parts.push(format!(
-                "[vh{i}]trim=start=0:duration={:.4},setpts=PTS-STARTPTS[head{i}]",
+                "[vh{i}]trim=start=0:duration={:.4},setpts=PTS-STARTPTS,fps={target_fps},settb=1/{target_fps}[head{i}]",
                 d_in + 0.04
             ));
             filter_parts.push(format!(
                 "[vb{i}]trim=start={d_in:.4}:end={dur:.4},setpts=PTS-STARTPTS[body{i}]"
             ));
             filter_parts.push(format!(
-                "[vt{i}]trim=start={dur:.4}:duration={:.4},setpts=PTS-STARTPTS[tail{i}]",
+                "[vt{i}]trim=start={dur:.4}:duration={:.4},setpts=PTS-STARTPTS,fps={target_fps},settb=1/{target_fps}[tail{i}]",
                 d_out + 0.04
             ));
         } else if need_head {
             filter_parts.push(format!("[{i}:v]setpts=PTS-STARTPTS,split=2[vh{i}][vb{i}]"));
             filter_parts.push(format!(
-                "[vh{i}]trim=start=0:duration={:.4},setpts=PTS-STARTPTS[head{i}]",
+                "[vh{i}]trim=start=0:duration={:.4},setpts=PTS-STARTPTS,fps={target_fps},settb=1/{target_fps}[head{i}]",
                 d_in + 0.04
             ));
             filter_parts.push(format!(
@@ -731,7 +729,7 @@ async fn stitch_cached_segments(
                 "[vb{i}]trim=start=0:end={dur:.4},setpts=PTS-STARTPTS[body{i}]"
             ));
             filter_parts.push(format!(
-                "[vt{i}]trim=start={dur:.4}:duration={:.4},setpts=PTS-STARTPTS[tail{i}]",
+                "[vt{i}]trim=start={dur:.4}:duration={:.4},setpts=PTS-STARTPTS,fps={target_fps},settb=1/{target_fps}[tail{i}]",
                 d_out + 0.04
             ));
         }
@@ -840,6 +838,7 @@ pub async fn prerender_timeline_cache(
         .map(|g| g.clone())
         .unwrap_or_else(|_| "libx264".to_string());
     if primary_encoder != "libx264" {
+        shutdown_whisper_daemon(&state);
         unload_all_loaded_models().await;
     }
 
