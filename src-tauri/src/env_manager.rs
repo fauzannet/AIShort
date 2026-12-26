@@ -31,6 +31,7 @@ pub struct AppState {
     pub cancel_subtitles: Arc<AtomicBool>,
     pub cancel_visual_sfx: Arc<AtomicBool>,
     pub cancel_export: Arc<AtomicBool>,
+    pub cancel_render_cache: Arc<AtomicBool>,
     pub cancel_setup: Arc<AtomicBool>,
     pub active_model_pulls: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub cancel_all_gen: Arc<AtomicU64>,
@@ -58,6 +59,7 @@ impl Default for AppState {
             cancel_subtitles: Arc::new(AtomicBool::new(false)),
             cancel_visual_sfx: Arc::new(AtomicBool::new(false)),
             cancel_export: Arc::new(AtomicBool::new(false)),
+            cancel_render_cache: Arc::new(AtomicBool::new(false)),
             cancel_setup: Arc::new(AtomicBool::new(false)),
             active_model_pulls: Arc::new(Mutex::new(HashMap::new())),
             cancel_all_gen: Arc::new(AtomicU64::new(0)),
@@ -1607,6 +1609,7 @@ pub fn cancel_all_processes(state: State<'_, AppState>) {
     state.cancel_subtitles.store(true, Ordering::SeqCst);
     state.cancel_visual_sfx.store(true, Ordering::SeqCst);
     state.cancel_export.store(true, Ordering::SeqCst);
+    state.cancel_render_cache.store(true, Ordering::SeqCst);
     state.cancel_setup.store(true, Ordering::SeqCst);
     if let Ok(guard) = state.active_model_pulls.lock() {
         for flag in guard.values() {
@@ -1640,6 +1643,12 @@ pub fn cancel_export(state: State<'_, AppState>) {
             });
         }
     }
+}
+
+#[tauri::command]
+pub fn cancel_render_cache(state: State<'_, AppState>) {
+    state.cancel_render_cache.store(true, Ordering::SeqCst);
+    state.cancel_notify.notify_waiters();
 }
 
 #[tauri::command]

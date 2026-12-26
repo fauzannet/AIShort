@@ -1,4 +1,5 @@
 import type { ColorPreset } from "../types/editor";
+import { getFilterSpec } from "./filters";
 
 export interface DecodedPreviewPacket {
   width: number;
@@ -17,12 +18,15 @@ export interface LayerShaderParams {
   flipH: boolean;
   rotationDeg: number;
   colorPreset: ColorPreset;
+  filterIntensity: number;
 }
 
 export interface TransitionShaderParams {
   id: string;
   progress: number;
 }
+
+export type VideoUploadResult = "ok" | "pending" | "error";
 
 export function parsePreviewFramePacket(buf: ArrayBuffer): DecodedPreviewPacket | null {
   if (buf.byteLength < 16) return null;
@@ -66,12 +70,16 @@ uniform sampler2D u_vA;
 uniform sampler2D u_yB;
 uniform sampler2D u_uB;
 uniform sampler2D u_vB;
+uniform sampler2D u_rgbaA;
+uniform sampler2D u_rgbaB;
 
 uniform vec2 u_canvasRes;
 uniform vec2 u_srcResA;
 uniform vec2 u_srcResB;
 uniform int u_hasA;
 uniform int u_hasB;
+uniform int u_modeA;
+uniform int u_modeB;
 uniform int u_scaleMode;
 
 uniform float u_zoomA;
@@ -79,12 +87,14 @@ uniform vec2 u_panA;
 uniform float u_flipA;
 uniform float u_rotA;
 uniform int u_presetA;
+uniform float u_intensityA;
 
 uniform float u_zoomB;
 uniform vec2 u_panB;
 uniform float u_flipB;
 uniform float u_rotB;
 uniform int u_presetB;
+uniform float u_intensityB;
 
 uniform int u_transMode;
 uniform float u_transProgress;
@@ -134,32 +144,82 @@ vec3 sampleYuv(sampler2D tY, sampler2D tU, sampler2D tV, vec2 uv) {
   return clamp(rgb, 0.0, 1.0);
 }
 
-vec3 applyColorPreset(vec3 col, int preset) {
-  if (preset == 0) return col;
+vec3 sampleSlot(int mode, sampler2D tRgba, sampler2D tY, sampler2D tU, sampler2D tV, vec2 uv) {
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    return vec3(0.0);
+  }
+  if (mode == 1) {
+    return texture(tRgba, uv).rgb;
+  }
+  return sampleYuv(tY, tU, tV, uv);
+}
+
+vec3 applyColorPreset(vec3 orig, int preset, float intensity) {
+  if (preset == 0 || intensity <= 0.005) return orig;
+  vec3 col = orig;
   float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
   if (preset == 1) {
-    col = mix(vec3(luma), col, 1.28);
-    col = (col - 0.5) * 1.06 + 0.5;
+    col = mix(vec3(luma), col, 1.32);
+    col = (col - 0.5) * 1.07 + 0.5;
     col *= 1.02;
   } else if (preset == 2) {
     col = mix(vec3(luma), col, 1.18);
     col = (col - 0.5) * 1.05 + 0.5;
-    vec3 sepia = vec3(
+    col *= vec3(1.06, 1.02, 0.94);
+  } else if (preset == 3) {
+    col = (col - 0.5) * 1.16 + 0.5;
+    col *= 1.02;
+    col = mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, 1.12);
+  } else if (preset == 4) {
+    col = mix(vec3(luma), col, 0.94);
+    col = (col - 0.5) * 1.06 + 0.5;
+    col *= vec3(0.94, 1.0, 1.07);
+  } else if (preset == 5) {
+    col = mix(vec3(luma), col, 0.76);
+    col = (col - 0.5) * 0.92 + 0.5 + 0.04;
+    col *= vec3(1.09, 1.02, 0.86);
+  } else if (preset == 6) {
+    col = mix(vec3(luma), col, 1.12);
+    col = (col - 0.5) * 1.10 + 0.5;
+    col *= vec3(1.06, 1.02, 0.92);
+  } else if (preset == 7) {
+    col = mix(vec3(luma), col, 0.82);
+    col = (col - 0.5) * 0.90 + 0.5 + 0.045;
+    col *= vec3(1.05, 0.95, 1.07);
+  } else if (preset == 8) {
+    col = (col - 0.5) * 1.05 + 0.5;
+    col = vec3(
       dot(col, vec3(0.393, 0.769, 0.189)),
       dot(col, vec3(0.349, 0.686, 0.168)),
       dot(col, vec3(0.272, 0.534, 0.131))
     );
-    col = mix(col, sepia, 0.14);
-  } else if (preset == 3) {
-    col = (col - 0.5) * 1.15 + 0.5;
-    col *= 1.01;
-    col = mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, 1.10);
-  } else if (preset == 4) {
-    col = mix(vec3(luma), col, 0.95);
-    col = (col - 0.5) * 1.06 + 0.5;
-    col *= vec3(0.95, 1.0, 1.06);
+  } else if (preset == 9) {
+    col = mix(vec3(luma), col, 1.08);
+    col = (col - 0.5) * 1.14 + 0.5;
+    vec3 shadowTeal = vec3(-0.08, 0.02, 0.10) * (1.0 - luma);
+    vec3 highOrange = vec3(0.10, 0.03, -0.08) * luma;
+    col += shadowTeal + highOrange;
+  } else if (preset == 10) {
+    col = mix(vec3(luma), col, 0.68);
+    col = (col - 0.5) * 1.18 + 0.5;
+    col = col * 0.92 + vec3(-0.02, 0.0, 0.03) * (1.0 - luma);
+  } else if (preset == 11) {
+    float bw = (luma - 0.5) * 1.26 + 0.5 - 0.02;
+    col = vec3(bw);
+  } else if (preset == 12) {
+    col = mix(vec3(luma), col, 1.22);
+    col = (col - 0.5) * 1.04 + 0.5 + 0.02;
+    col *= vec3(1.12, 1.04, 0.88);
+  } else if (preset == 13) {
+    col = mix(vec3(luma), col, 0.88);
+    col = (col - 0.5) * 0.88 + 0.5 + 0.06;
+    col *= vec3(1.03, 1.01, 1.04);
+  } else if (preset == 14) {
+    col = mix(vec3(luma), col, 1.26);
+    col = (col - 0.5) * 1.16 + 0.5;
+    col *= vec3(1.05, 0.94, 1.14);
   }
-  return clamp(col, 0.0, 1.0);
+  return clamp(mix(orig, clamp(col, 0.0, 1.0), clamp(intensity, 0.0, 1.0)), 0.0, 1.0);
 }
 
 void main() {
@@ -184,7 +244,7 @@ void main() {
   }
 
   vec2 uvA = computeMediaUv(uv, u_srcResA, u_zoomA * extraZoomA, u_panA, u_flipA, u_rotA, shiftA);
-  vec3 colA = applyColorPreset(sampleYuv(u_yA, u_uA, u_vA, uvA), u_presetA);
+  vec3 colA = applyColorPreset(sampleSlot(u_modeA, u_rgbaA, u_yA, u_uA, u_vA, uvA), u_presetA, u_intensityA);
 
   if (u_hasB == 0 || p <= 0.001 || u_transMode == 0) {
     outColor = vec4(colA, 1.0);
@@ -192,7 +252,7 @@ void main() {
   }
 
   vec2 uvB = computeMediaUv(uv, u_srcResB, u_zoomB * extraZoomB, u_panB, u_flipB, u_rotB, shiftB);
-  vec3 colB = applyColorPreset(sampleYuv(u_yB, u_uB, u_vB, uvB), u_presetB);
+  vec3 colB = applyColorPreset(sampleSlot(u_modeB, u_rgbaB, u_yB, u_uB, u_vB, uvB), u_presetB, u_intensityB);
 
   vec3 finalCol = colA;
   if (u_transMode == 1 || u_transMode == 7) {
@@ -224,18 +284,7 @@ void main() {
 }`;
 
 function presetToIndex(p: ColorPreset): number {
-  switch (p) {
-    case "vibrant":
-      return 1;
-    case "warm":
-      return 2;
-    case "crisp":
-      return 3;
-    case "cool":
-      return 4;
-    default:
-      return 0;
-  }
+  return getFilterSpec(p).shaderIndex;
 }
 
 function transitionToIndex(id: string): number {
@@ -271,12 +320,19 @@ export class WebglPreviewRenderer {
   private vao: WebGLVertexArrayObject | null = null;
   private texA: [WebGLTexture, WebGLTexture, WebGLTexture] | null = null;
   private texB: [WebGLTexture, WebGLTexture, WebGLTexture] | null = null;
+  private texRgbaA: WebGLTexture | null = null;
+  private texRgbaB: WebGLTexture | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private resA: [number, number] = [0, 0];
   private resB: [number, number] = [0, 0];
+  private texAllocA: [number, number] = [0, 0];
+  private texAllocB: [number, number] = [0, 0];
+  private modeA = 0;
+  private modeB = 0;
   private hasA = false;
   private hasB = false;
   private fallback2dPacketA: DecodedPreviewPacket | null = null;
+  private fallback2dPacketB: DecodedPreviewPacket | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -360,13 +416,17 @@ export class WebglPreviewRenderer {
     const tB0 = this.createPlaneTexture(gl);
     const tB1 = this.createPlaneTexture(gl);
     const tB2 = this.createPlaneTexture(gl);
-    if (!tA0 || !tA1 || !tA2 || !tB0 || !tB1 || !tB2) return;
+    const tRgbaA = this.createPlaneTexture(gl);
+    const tRgbaB = this.createPlaneTexture(gl);
+    if (!tA0 || !tA1 || !tA2 || !tB0 || !tB1 || !tB2 || !tRgbaA || !tRgbaB) return;
 
     this.gl = gl;
     this.program = prog;
     this.vao = vao;
     this.texA = [tA0, tA1, tA2];
     this.texB = [tB0, tB1, tB2];
+    this.texRgbaA = tRgbaA;
+    this.texRgbaB = tRgbaB;
     const names = [
       "u_yA",
       "u_uA",
@@ -374,22 +434,28 @@ export class WebglPreviewRenderer {
       "u_yB",
       "u_uB",
       "u_vB",
+      "u_rgbaA",
+      "u_rgbaB",
       "u_canvasRes",
       "u_srcResA",
       "u_srcResB",
       "u_hasA",
       "u_hasB",
+      "u_modeA",
+      "u_modeB",
       "u_scaleMode",
       "u_zoomA",
       "u_panA",
       "u_flipA",
       "u_rotA",
       "u_presetA",
+      "u_intensityA",
       "u_zoomB",
       "u_panB",
       "u_flipB",
       "u_rotB",
       "u_presetB",
+      "u_intensityB",
       "u_transMode",
       "u_transProgress",
     ];
@@ -405,6 +471,8 @@ export class WebglPreviewRenderer {
   public uploadFrame(slot: "A" | "B", pkt: DecodedPreviewPacket): void {
     if (slot === "A") {
       this.fallback2dPacketA = pkt;
+    } else {
+      this.fallback2dPacketB = pkt;
     }
     const gl = this.gl;
     if (!gl) return;
@@ -414,51 +482,104 @@ export class WebglPreviewRenderer {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     const halfW = pkt.width >> 1;
     const halfH = pkt.height >> 1;
+    const alloc = slot === "A" ? this.texAllocA : this.texAllocB;
+    const sameDims = alloc[0] === pkt.width && alloc[1] === pkt.height;
 
-    gl.bindTexture(gl.TEXTURE_2D, textures[0]);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.R8,
-      pkt.width,
-      pkt.height,
-      0,
-      gl.RED,
-      gl.UNSIGNED_BYTE,
-      pkt.y
-    );
-    gl.bindTexture(gl.TEXTURE_2D, textures[1]);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.R8,
-      halfW,
-      halfH,
-      0,
-      gl.RED,
-      gl.UNSIGNED_BYTE,
-      pkt.u
-    );
-    gl.bindTexture(gl.TEXTURE_2D, textures[2]);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.R8,
-      halfW,
-      halfH,
-      0,
-      gl.RED,
-      gl.UNSIGNED_BYTE,
-      pkt.v
-    );
+    if (sameDims) {
+      gl.bindTexture(gl.TEXTURE_2D, textures[0]);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pkt.width, pkt.height, gl.RED, gl.UNSIGNED_BYTE, pkt.y);
+      gl.bindTexture(gl.TEXTURE_2D, textures[1]);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, halfW, halfH, gl.RED, gl.UNSIGNED_BYTE, pkt.u);
+      gl.bindTexture(gl.TEXTURE_2D, textures[2]);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, halfW, halfH, gl.RED, gl.UNSIGNED_BYTE, pkt.v);
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, textures[0]);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.R8,
+        pkt.width,
+        pkt.height,
+        0,
+        gl.RED,
+        gl.UNSIGNED_BYTE,
+        pkt.y
+      );
+      gl.bindTexture(gl.TEXTURE_2D, textures[1]);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.R8,
+        halfW,
+        halfH,
+        0,
+        gl.RED,
+        gl.UNSIGNED_BYTE,
+        pkt.u
+      );
+      gl.bindTexture(gl.TEXTURE_2D, textures[2]);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.R8,
+        halfW,
+        halfH,
+        0,
+        gl.RED,
+        gl.UNSIGNED_BYTE,
+        pkt.v
+      );
+      if (slot === "A") {
+        this.texAllocA = [pkt.width, pkt.height];
+      } else {
+        this.texAllocB = [pkt.width, pkt.height];
+      }
+    }
 
     if (slot === "A") {
       this.resA = [pkt.width, pkt.height];
+      this.modeA = 0;
       this.hasA = true;
     } else {
       this.resB = [pkt.width, pkt.height];
+      this.modeB = 0;
       this.hasB = true;
     }
+  }
+
+  public uploadVideoElement(slot: "A" | "B", video: HTMLVideoElement): VideoUploadResult {
+    if (video.readyState < 2 || video.videoWidth < 2 || video.videoHeight < 2) {
+      return "pending";
+    }
+    const gl = this.gl;
+    if (!gl) return "error";
+    const tex = slot === "A" ? this.texRgbaA : this.texRgbaB;
+    if (!tex) return "error";
+
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        video
+      );
+    } catch {
+      return "error";
+    }
+
+    if (slot === "A") {
+      this.resA = [video.videoWidth, video.videoHeight];
+      this.modeA = 1;
+      this.hasA = true;
+    } else {
+      this.resB = [video.videoWidth, video.videoHeight];
+      this.modeB = 1;
+      this.hasB = true;
+    }
+    return "ok";
   }
 
   public clearSlot(slot: "A" | "B"): void {
@@ -467,7 +588,32 @@ export class WebglPreviewRenderer {
       this.fallback2dPacketA = null;
     } else {
       this.hasB = false;
+      this.fallback2dPacketB = null;
     }
+  }
+
+  public promoteBToA(): boolean {
+    if (!this.hasB) return false;
+    if (this.texA && this.texB) {
+      const tmp = this.texA;
+      this.texA = this.texB;
+      this.texB = tmp;
+    }
+    if (this.texRgbaA && this.texRgbaB) {
+      const tmpRgba = this.texRgbaA;
+      this.texRgbaA = this.texRgbaB;
+      this.texRgbaB = tmpRgba;
+    }
+    const tmpAlloc = this.texAllocA;
+    this.texAllocA = this.texAllocB;
+    this.texAllocB = tmpAlloc;
+    this.resA = [this.resB[0], this.resB[1]];
+    this.modeA = this.modeB;
+    this.hasA = true;
+    this.hasB = false;
+    this.fallback2dPacketA = this.fallback2dPacketB;
+    this.fallback2dPacketB = null;
+    return true;
   }
 
   public render(
@@ -478,7 +624,7 @@ export class WebglPreviewRenderer {
   ): void {
     const gl = this.gl;
     const prog = this.program;
-    if (!gl || !prog || !this.vao || !this.texA || !this.texB) {
+    if (!gl || !prog || !this.vao || !this.texA || !this.texB || !this.texRgbaA || !this.texRgbaB) {
       this.renderFallback2d();
       return;
     }
@@ -498,9 +644,18 @@ export class WebglPreviewRenderer {
     gl.useProgram(prog);
     gl.bindVertexArray(this.vao);
 
-    const units = [this.texA[0], this.texA[1], this.texA[2], this.texB[0], this.texB[1], this.texB[2]];
-    const uniformNames = ["u_yA", "u_uA", "u_vA", "u_yB", "u_uB", "u_vB"];
-    for (let i = 0; i < 6; i++) {
+    const units = [
+      this.texA[0],
+      this.texA[1],
+      this.texA[2],
+      this.texB[0],
+      this.texB[1],
+      this.texB[2],
+      this.texRgbaA,
+      this.texRgbaB,
+    ];
+    const uniformNames = ["u_yA", "u_uA", "u_vA", "u_yB", "u_uB", "u_vB", "u_rgbaA", "u_rgbaB"];
+    for (let i = 0; i < 8; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, units[i]);
       gl.uniform1i(this.uniforms[uniformNames[i]], i);
@@ -511,6 +666,8 @@ export class WebglPreviewRenderer {
     gl.uniform2f(this.uniforms.u_srcResB, this.resB[0], this.resB[1]);
     gl.uniform1i(this.uniforms.u_hasA, this.hasA ? 1 : 0);
     gl.uniform1i(this.uniforms.u_hasB, this.hasB && layerB ? 1 : 0);
+    gl.uniform1i(this.uniforms.u_modeA, this.modeA);
+    gl.uniform1i(this.uniforms.u_modeB, this.modeB);
     gl.uniform1i(this.uniforms.u_scaleMode, scaleMode === "fit" ? 1 : 0);
 
     gl.uniform1f(this.uniforms.u_zoomA, layerA.zoom);
@@ -518,6 +675,7 @@ export class WebglPreviewRenderer {
     gl.uniform1f(this.uniforms.u_flipA, layerA.flipH ? -1 : 1);
     gl.uniform1f(this.uniforms.u_rotA, layerA.rotationDeg);
     gl.uniform1i(this.uniforms.u_presetA, presetToIndex(layerA.colorPreset));
+    gl.uniform1f(this.uniforms.u_intensityA, layerA.filterIntensity);
 
     const b = layerB ?? layerA;
     gl.uniform1f(this.uniforms.u_zoomB, b.zoom);
@@ -525,6 +683,7 @@ export class WebglPreviewRenderer {
     gl.uniform1f(this.uniforms.u_flipB, b.flipH ? -1 : 1);
     gl.uniform1f(this.uniforms.u_rotB, b.rotationDeg);
     gl.uniform1i(this.uniforms.u_presetB, presetToIndex(b.colorPreset));
+    gl.uniform1f(this.uniforms.u_intensityB, b.filterIntensity);
 
     gl.uniform1i(this.uniforms.u_transMode, transitionToIndex(transition.id));
     gl.uniform1f(this.uniforms.u_transProgress, transition.progress);
@@ -568,7 +727,12 @@ export class WebglPreviewRenderer {
   public dispose(): void {
     const gl = this.gl;
     if (!gl) return;
-    for (const tex of [...(this.texA ?? []), ...(this.texB ?? [])]) {
+    for (const tex of [
+      ...(this.texA ?? []),
+      ...(this.texB ?? []),
+      ...(this.texRgbaA ? [this.texRgbaA] : []),
+      ...(this.texRgbaB ? [this.texRgbaB] : []),
+    ]) {
       gl.deleteTexture(tex);
     }
     if (this.vao) gl.deleteVertexArray(this.vao);

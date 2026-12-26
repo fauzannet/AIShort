@@ -9,8 +9,10 @@ import type {
   AudioTrackKind,
   AutoCutProgressEvent,
   CandidateScene,
+  ColorPreset,
   DefaultBgmCatalogItem,
   DefaultBgmProgressEvent,
+  YtAudioTrackItem,
   EnvironmentStatus,
   ExportProgressEvent,
   ExportVideoResult,
@@ -59,10 +61,12 @@ import {
   clearDownloadCache,
   deleteModel,
   deleteDefaultBgmTrack,
+  deleteYtAudioTrack,
   deleteWhisperModel,
   detectSpeechSegments,
   downloadAndInstallUpdate,
   downloadDefaultBgmTracks,
+  downloadYtAudioTrack,
   downloadWhisperModel,
   exportVerticalVideo,
   generateAutoSubtitles,
@@ -75,16 +79,19 @@ import {
   installMissingEngines,
   listDefaultBgmAssets,
   listDefaultBgmCatalog,
+  listYtAudioLibrary,
   listInstalledModels,
   listOpenAiModels,
   listWhisperModels,
   loadAutosaveDraft,
+  loadDownloadedYtAudioAsset,
   loadProjectFile,
   prioritizeVideoProxy,
   pullModel,
   saveAutosaveDraft,
   saveProjectFile,
   searchVisualCandidates,
+  searchYtAudioLibraryOnline,
   setStorageDirectory,
   snapTimelineToBeats,
 } from "../lib/tauriApi";
@@ -106,7 +113,7 @@ import {
 
 export { getEffectiveMasterDuration, getTimelineTotalDuration };
 
-export type LeftTab = "videos" | "audio" | "captions" | "visuals" | "transitions" | "rules";
+export type LeftTab = "videos" | "audio" | "yt_audio" | "captions" | "visuals" | "filters" | "transitions" | "rules";
 export type ModelManagerTab = "ollama" | "openai" | "whisper";
 export type ScaleMode = "crop" | "fit";
 export type PreviewMode = "timeline" | "raw";
@@ -193,6 +200,12 @@ interface EditorState {
   defaultBgmCatalog: DefaultBgmCatalogItem[];
   isDownloadingDefaultBgm: boolean;
   defaultBgmProgress: DefaultBgmProgressEvent | null;
+  ytAudioCatalog: YtAudioTrackItem[];
+  ytAudioOnlineResults: YtAudioTrackItem[];
+  ytAudioLoading: boolean;
+  ytAudioSearchingOnline: boolean;
+  downloadingYtAudioIds: string[];
+  ytAudioError: string | null;
   directorRules: string;
   suggestedVisualWords: string[];
   storylineSummary: string;
@@ -337,6 +350,7 @@ interface EditorState {
     recordHistory?: boolean
   ) => void;
   applyTransitionToAllClips: (transitionIn: string, duration?: number) => void;
+  applyFilterToAllClips: (colorPreset: ColorPreset, filterIntensity?: number) => void;
   previewTransitionBoundary: (clipId: string) => void;
   selectTimelineItem: (
     kind: "video" | "audio" | "visual" | "text" | "subtitle",
@@ -451,6 +465,12 @@ interface EditorState {
   refreshDefaultBgmCatalog: () => Promise<void>;
   downloadDefaultBgm: (ids?: string[]) => Promise<void>;
   deleteDefaultBgmTrackFromDisk: (id: string, localPath: string | null) => Promise<void>;
+  loadYtAudioLibrary: () => Promise<void>;
+  searchYtAudioOnline: (query: string) => Promise<void>;
+  clearYtAudioOnlineResults: () => void;
+  downloadYtAudioTrackItem: (track: YtAudioTrackItem) => Promise<MasterAudioAsset | null>;
+  addYtAudioToTimeline: (track: YtAudioTrackItem, targetTrack?: AudioTrackKind) => Promise<void>;
+  deleteYtAudioTrackItem: (id: string, localPath: string | null) => Promise<void>;
   removeBgmFromLibrary: (path: string) => void;
   addAudioClipToTrack: (asset: MasterAudioAsset, track: AudioTrackKind) => void;
 
@@ -684,6 +704,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   defaultBgmCatalog: [],
   isDownloadingDefaultBgm: false,
   defaultBgmProgress: null,
+  ytAudioCatalog: [],
+  ytAudioOnlineResults: [],
+  ytAudioLoading: false,
+  ytAudioSearchingOnline: false,
+  downloadingYtAudioIds: [],
+  ytAudioError: null,
   directorRules:
     "Fokus pada adegan memasak yang menggugah selera, jadikan hasil akhir makanan atau momen paling dramatis sebagai Hook 3 detik pertama, lanjutkan dengan proses persiapan hingga penyajian secara dinamis.",
   suggestedVisualWords: [],
@@ -1332,6 +1358,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
               transitionDuration: cleanType === "cut" ? 0 : nextDur,
             }
       ),
+    }));
+  },
+  applyFilterToAllClips: (colorPreset, filterIntensity) => {
+    const state = get();
+    if (state.lockedTracks.video || state.timelineClips.length === 0) return;
+    get().pushUndoSnapshot();
+    const clampedIntensity =
+      filterIntensity !== undefined ? Math.max(0, Math.min(1, filterIntensity)) : undefined;
+    set((curr) => ({
+      timelineClips: curr.timelineClips.map((c) => ({
+        ...c,
+        colorPreset,
+        filterIntensity:
+          colorPreset === "none"
+            ? 1
+            : clampedIntensity !== undefined
+              ? clampedIntensity
+              : c.filterIntensity ?? 1,
+      })),
     }));
   },
   previewTransitionBoundary: (clipId) => {
@@ -2471,6 +2516,149 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         bgmLibrary: localPath
           ? state.bgmLibrary.filter((b) => b.path !== localPath)
           : state.bgmLibrary,
+      }));
+    } catch {
+    }
+  },
+
+  loadYtAudioLibrary: async () => {
+    set({ ytAudioLoading: true, ytAudioError: null });
+    try {
+      const items = await listYtAudioLibrary();
+      set({ ytAudioCatalog: items, ytAudioLoading: false });
+    } catch (err) {
+      set({ ytAudioLoading: false, ytAudioError: String(err) });
+    }
+  },
+
+  searchYtAudioOnline: async (query) => {
+    const q = query.trim();
+    if (!q) {
+      set({ ytAudioOnlineResults: [], ytAudioError: null });
+      return;
+    }
+    set({ ytAudioSearchingOnline: true, ytAudioError: null });
+    try {
+      const items = await searchYtAudioLibraryOnline(q);
+      set({
+        ytAudioOnlineResults: items,
+        ytAudioSearchingOnline: false,
+        ytAudioError: items.length === 0 ? `Tidak ditemukan audio untuk "${q}".` : null,
+      });
+    } catch (err) {
+      set({ ytAudioSearchingOnline: false, ytAudioError: String(err) });
+    }
+  },
+
+  clearYtAudioOnlineResults: () => set({ ytAudioOnlineResults: [], ytAudioError: null }),
+
+  downloadYtAudioTrackItem: async (track) => {
+    const state = get();
+    if (state.downloadingYtAudioIds.includes(track.id)) return null;
+    set((curr) => ({
+      downloadingYtAudioIds: [...curr.downloadingYtAudioIds, track.id],
+      ytAudioError: null,
+    }));
+    try {
+      const asset = await downloadYtAudioTrack({
+        id: track.id,
+        title: track.title,
+        artist: track.artist,
+        genre: track.genre,
+        mood: track.mood,
+        durationSec: track.durationSec,
+        sizeLabel: track.sizeLabel,
+        downloadUrl: track.downloadUrl,
+      });
+      const updatedCatalog = await listYtAudioLibrary().catch(() => null);
+      set((curr) => {
+        const nextOnline = curr.ytAudioOnlineResults.map((item) =>
+          item.id === track.id
+            ? { ...item, downloaded: true, localPath: asset.path, durationSec: asset.duration }
+            : item
+        );
+        const existingBgm = curr.bgmLibrary.some((b) => b.path === asset.path);
+        return {
+          downloadingYtAudioIds: curr.downloadingYtAudioIds.filter((x) => x !== track.id),
+          ytAudioCatalog:
+            updatedCatalog ??
+            curr.ytAudioCatalog.map((item) =>
+              item.id === track.id
+                ? { ...item, downloaded: true, localPath: asset.path, durationSec: asset.duration }
+                : item
+            ),
+          ytAudioOnlineResults: nextOnline,
+          bgmLibrary: existingBgm ? curr.bgmLibrary : [...curr.bgmLibrary, asset],
+          notifications: appendNotification(
+            curr.notifications,
+            "success",
+            `Audio "${track.title}" berhasil diunduh dan siap diputar.`
+          ),
+        };
+      });
+      return asset;
+    } catch (err) {
+      set((curr) => ({
+        downloadingYtAudioIds: curr.downloadingYtAudioIds.filter((x) => x !== track.id),
+        ytAudioError: String(err),
+        notifications: appendNotification(
+          curr.notifications,
+          "error",
+          `Gagal mengunduh "${track.title}": ${String(err)}`
+        ),
+      }));
+      return null;
+    }
+  },
+
+  addYtAudioToTimeline: async (track, targetTrack = "bgm") => {
+    const localPath = track.localPath;
+    if (!localPath) return;
+    const state = get();
+    const cached = state.bgmLibrary.find((b) => b.path === localPath);
+    if (cached) {
+      state.addAudioClipToTrack(cached, targetTrack);
+      return;
+    }
+    try {
+      const displayName =
+        track.artist && track.artist !== "YouTube Audio Library"
+          ? `${track.title} - ${track.artist}.mp3`
+          : `${track.title}.mp3`;
+      const asset = await loadDownloadedYtAudioAsset(localPath, displayName);
+      set((curr) => ({
+        bgmLibrary: curr.bgmLibrary.some((b) => b.path === asset.path)
+          ? curr.bgmLibrary
+          : [...curr.bgmLibrary, asset],
+      }));
+      get().addAudioClipToTrack(asset, targetTrack);
+    } catch (err) {
+      set((curr) => ({
+        notifications: appendNotification(
+          curr.notifications,
+          "error",
+          `Gagal memuat audio "${track.title}": ${String(err)}`
+        ),
+      }));
+    }
+  },
+
+  deleteYtAudioTrackItem: async (id, localPath) => {
+    try {
+      await deleteYtAudioTrack(id);
+      const updatedCatalog = await listYtAudioLibrary().catch(() => null);
+      set((curr) => ({
+        ytAudioCatalog:
+          updatedCatalog ??
+          curr.ytAudioCatalog.map((item) =>
+            item.id === id ? { ...item, downloaded: false, localPath: null } : item
+          ),
+        ytAudioOnlineResults: curr.ytAudioOnlineResults.map((item) =>
+          item.id === id ? { ...item, downloaded: false, localPath: null } : item
+        ),
+        bgmLibrary: localPath
+          ? curr.bgmLibrary.filter((b) => b.path !== localPath)
+          : curr.bgmLibrary,
       }));
     } catch {
     }

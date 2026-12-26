@@ -8,6 +8,11 @@ use crate::env_manager::{
     ffmpeg_fps_mode_flag, get_ffmpeg_and_ffprobe, get_storage_root, is_ollama_api_online,
     kill_pid_tree, resolve_ollama_binary, shutdown_whisper_daemon, AppState, CancelToken,
 };
+use crate::export_filters::{
+    build_timeline_base_video_filters, encoder_args_for, escape_drawtext_text,
+    resolve_boundary_transitions, resolve_drawtext_font_for_style, resolve_export_dimensions,
+    resolve_hwaccel_for_encoder,
+};
 use crate::ollama_manager::{
     analyze_frame_vision, build_openai_http_client, generate_storyline_json, is_director_openai,
     is_vision_openai, keep_alive_for_role, next_random_unit, normalize_openai_base_url,
@@ -20,13 +25,14 @@ use crate::subtitle_engine::{
 };
 use crate::visual_sfx_engine::VisualOverlayCue;
 use futures_util::future::join_all;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
@@ -144,6 +150,8 @@ pub struct TimelineClip {
     pub pan_y: Option<f64>,
     #[serde(default)]
     pub color_preset: Option<String>,
+    #[serde(default)]
+    pub filter_intensity: Option<f64>,
     #[serde(default)]
     pub transition_in: Option<String>,
     #[serde(default)]
@@ -318,8 +326,8 @@ struct FfprobeStream {
     avg_frame_rate: Option<String>,
 }
 
-struct MediaProbeInfo {
-    duration: f64,
+pub(crate) struct MediaProbeInfo {
+    pub(crate) duration: f64,
     width: u32,
     height: u32,
     fps: f64,
@@ -380,7 +388,7 @@ fn parse_fps(rate_str: Option<&str>) -> f64 {
     raw.trim().parse::<f64>().unwrap_or(30.0).max(1.0)
 }
 
-fn probe_media(ffprobe_bin: &Path, path: &Path) -> Result<MediaProbeInfo, String> {
+pub(crate) fn probe_media(ffprobe_bin: &Path, path: &Path) -> Result<MediaProbeInfo, String> {
     let output = create_std_command(ffprobe_bin)
         .args([
             "-v",
@@ -728,57 +736,71 @@ fn transcode_webview_proxy_sync(ffmpeg_bin: &Path, src_path: &Path, dest_proxy: 
             .and_then(|s| s.to_str())
             .unwrap_or("proxy.mp4")
     ));
-    let mut cmd = create_std_command(ffmpeg_bin);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(src_path)
-        .args([
-            "-vf",
-            "scale='if(gt(iw,ih),min(iw,720),-2)':'if(gt(iw,ih),-2,min(ih,720))',scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
-            "-c:v",
-            "libx264",
-            "-profile:v",
-            "main",
-            "-level:v",
-            "4.0",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "26",
-            "-g",
-            "15",
-            "-keyint_min",
-            "15",
-            "-bf",
-            "0",
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "96k",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&tmp_proxy)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Ok(status) = cmd.status() {
-        if status.success() && tmp_proxy.is_file() {
-            if fs::rename(&tmp_proxy, dest_proxy).is_ok() {
-                return true;
+    let hw_attempts: [Option<&str>; 2] = if cfg!(target_os = "windows") {
+        [Some("d3d11va"), None]
+    } else {
+        [None, None]
+    };
+    for (attempt_idx, hw_opt) in hw_attempts.iter().enumerate() {
+        if attempt_idx > 0 && hw_opt.is_none() && hw_attempts[0].is_none() {
+            break;
+        }
+        let mut cmd = create_std_command(ffmpeg_bin);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        if let Some(hw) = hw_opt {
+            cmd.args(["-hwaccel", hw]);
+        }
+        cmd.arg("-i")
+            .arg(src_path)
+            .args([
+                "-vf",
+                "scale='if(gt(iw,ih),min(iw,720),-2)':'if(gt(iw,ih),-2,min(ih,720))',scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "main",
+                "-level:v",
+                "4.0",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "26",
+                "-g",
+                "15",
+                "-keyint_min",
+                "15",
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&tmp_proxy)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(status) = cmd.status() {
+            if status.success() && tmp_proxy.is_file() {
+                if fs::rename(&tmp_proxy, dest_proxy).is_ok() {
+                    return true;
+                }
             }
         }
+        let _ = fs::remove_file(&tmp_proxy);
     }
-    let _ = fs::remove_file(&tmp_proxy);
     false
 }
 
@@ -799,61 +821,80 @@ pub async fn import_raw_videos(
     let fp_clone = ffprobe_bin.clone();
     let proxies_clone = proxies_dir.clone();
     let (assets, mut pending_proxies) = tokio::task::spawn_blocking(move || {
-        let mut assets = Vec::new();
-        let mut pending: Vec<(bool, String, PathBuf, PathBuf)> = Vec::new();
-        for raw_path in paths {
-            let path_buf = PathBuf::from(&raw_path);
-            if !path_buf.exists() {
-                continue;
-            }
-            let info = probe_media(&fp_clone, &path_buf)?;
-            let id = Uuid::new_v4().to_string();
-            let name = path_buf
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("video.mp4")
-                .to_string();
-            let thumb_path = thumbs_dir.join(format!("{id}.jpg"));
-            let thumb_ts = (info.duration * 0.15).min(2.0).max(0.0);
-            let _ = generate_thumbnail(&ff_clone, &path_buf, thumb_ts, &thumb_path);
-
-            let file_size = fs::metadata(&path_buf).map(|m| m.len()).unwrap_or(0);
-            let cached_proxy = compute_proxy_cache_path(&proxies_clone, &path_buf, file_size);
-            let mut existing_proxy = if cached_proxy.is_file()
-                && fs::metadata(&cached_proxy).map(|m| m.len()).unwrap_or(0) > 10_000
-            {
-                Some(cached_proxy.to_string_lossy().to_string())
-            } else {
-                None
-            };
-            let needs_compat = needs_webview_compat_proxy(&info, &path_buf);
-            if existing_proxy.is_none() {
-                if needs_compat && file_size <= 45_000_000 {
-                    if transcode_webview_proxy_sync(&ff_clone, &path_buf, &cached_proxy) {
-                        existing_proxy = Some(cached_proxy.to_string_lossy().to_string());
+        let processed: Vec<Result<(RawVideoAsset, Option<(bool, String, PathBuf, PathBuf)>), String>> =
+            paths
+                .into_par_iter()
+                .filter_map(|raw_path| {
+                    let path_buf = PathBuf::from(&raw_path);
+                    if !path_buf.exists() {
+                        return None;
                     }
-                } else if needs_compat
-                    || info.width >= 1080
-                    || info.height >= 1080
-                    || file_size >= 20_000_000
-                {
-                    pending.push((needs_compat, id.clone(), path_buf.clone(), cached_proxy));
-                }
-            }
+                    let info = match probe_media(&fp_clone, &path_buf) {
+                        Ok(i) => i,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let id = Uuid::new_v4().to_string();
+                    let name = path_buf
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("video.mp4")
+                        .to_string();
+                    let thumb_path = thumbs_dir.join(format!("{id}.jpg"));
+                    let thumb_ts = (info.duration * 0.15).min(2.0).max(0.0);
+                    let _ = generate_thumbnail(&ff_clone, &path_buf, thumb_ts, &thumb_path);
 
-            assets.push(RawVideoAsset {
-                id,
-                name,
-                path: raw_path,
-                duration: (info.duration * 1000.0).round() / 1000.0,
-                width: info.width,
-                height: info.height,
-                fps: info.fps,
-                thumbnail_path: thumb_path.to_string_lossy().to_string(),
-                proxy_path: existing_proxy,
-                ai_status: "idle".to_string(),
-                scene_count: 0,
-            });
+                    let file_size = fs::metadata(&path_buf).map(|m| m.len()).unwrap_or(0);
+                    let cached_proxy = compute_proxy_cache_path(&proxies_clone, &path_buf, file_size);
+                    let mut existing_proxy = if cached_proxy.is_file()
+                        && fs::metadata(&cached_proxy).map(|m| m.len()).unwrap_or(0) > 10_000
+                    {
+                        Some(cached_proxy.to_string_lossy().to_string())
+                    } else {
+                        None
+                    };
+                    let mut pending_item = None;
+                    let needs_compat = needs_webview_compat_proxy(&info, &path_buf);
+                    if existing_proxy.is_none() {
+                        if needs_compat && file_size <= 45_000_000 {
+                            if transcode_webview_proxy_sync(&ff_clone, &path_buf, &cached_proxy) {
+                                existing_proxy = Some(cached_proxy.to_string_lossy().to_string());
+                            }
+                        } else if needs_compat
+                            || info.width >= 1080
+                            || info.height >= 1080
+                            || file_size >= 20_000_000
+                        {
+                            pending_item = Some((needs_compat, id.clone(), path_buf.clone(), cached_proxy));
+                        }
+                    }
+
+                    Some(Ok((
+                        RawVideoAsset {
+                            id,
+                            name,
+                            path: raw_path,
+                            duration: (info.duration * 1000.0).round() / 1000.0,
+                            width: info.width,
+                            height: info.height,
+                            fps: info.fps,
+                            thumbnail_path: thumb_path.to_string_lossy().to_string(),
+                            proxy_path: existing_proxy,
+                            ai_status: "idle".to_string(),
+                            scene_count: 0,
+                        },
+                        pending_item,
+                    )))
+                })
+                .collect();
+
+        let mut assets = Vec::with_capacity(processed.len());
+        let mut pending: Vec<(bool, String, PathBuf, PathBuf)> = Vec::new();
+        for item in processed {
+            let (asset, pend) = item?;
+            assets.push(asset);
+            if let Some(p) = pend {
+                pending.push(p);
+            }
         }
         Ok::<_, String>((assets, pending))
     })
@@ -970,416 +1011,6 @@ pub async fn import_master_audio(
     })
     .await
     .map_err(|e| format!("Gagal memproses file audio: {e}"))?
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CachedDefaultBgmEntry {
-    size: u64,
-    duration: f64,
-    waveform_peaks: Vec<f32>,
-    beat_times: Vec<f64>,
-}
-
-fn is_supported_bgm_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(ext.as_str(), "m4a" | "mp3" | "wav" | "ogg" | "aac" | "flac")
-}
-
-fn dir_has_audio_files(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    rd.flatten().any(|entry| is_supported_bgm_file(&entry.path()))
-}
-
-fn resolve_default_bgm_dir(app: &AppHandle, storage_root: &Path) -> Option<PathBuf> {
-    let custom_dir = storage_root.join("default-bgm");
-    if dir_has_audio_files(&custom_dir) {
-        return Some(custom_dir);
-    }
-
-    if let Ok(res_dir) = app.path().resource_dir() {
-        let cand = res_dir.join("default-bgm");
-        if dir_has_audio_files(&cand) {
-            return Some(cand);
-        }
-    }
-
-    if let Ok(curr_exe) = std::env::current_exe() {
-        for anc in curr_exe.ancestors().take(5) {
-            for cand in [anc.join("default-bgm"), anc.join("resources").join("default-bgm")] {
-                if dir_has_audio_files(&cand) {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefaultBgmCatalogItem {
-    pub id: String,
-    pub name: String,
-    pub label: String,
-    pub duration_sec: f64,
-    pub size_label: String,
-    pub downloaded: bool,
-    pub local_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DefaultBgmProgressEvent {
-    pct: u32,
-    message: String,
-    current_id: Option<String>,
-    done: bool,
-}
-
-struct DefaultBgmSpec {
-    id: &'static str,
-    label: &'static str,
-    file_name: &'static str,
-    duration_sec: f64,
-    size_label: &'static str,
-}
-
-const DEFAULT_BGM_CATALOG: &[DefaultBgmSpec] = &[
-    DefaultBgmSpec {
-        id: "medieval",
-        label: "Medieval",
-        file_name: "Medieval.m4a",
-        duration_sec: 215.1,
-        size_label: "~3.3 MB",
-    },
-    DefaultBgmSpec {
-        id: "acoustic-story",
-        label: "Acoustic Story",
-        file_name: "Acoustic Story.m4a",
-        duration_sec: 192.5,
-        size_label: "~3.0 MB",
-    },
-    DefaultBgmSpec {
-        id: "arabian-oud",
-        label: "Arabian Oud",
-        file_name: "Arabian Oud.m4a",
-        duration_sec: 164.0,
-        size_label: "~2.5 MB",
-    },
-    DefaultBgmSpec {
-        id: "chill-ambient",
-        label: "Chill Ambient",
-        file_name: "Chill Ambient.m4a",
-        duration_sec: 164.6,
-        size_label: "~2.5 MB",
-    },
-    DefaultBgmSpec {
-        id: "european-folk",
-        label: "European Folk",
-        file_name: "European Folk.m4a",
-        duration_sec: 204.1,
-        size_label: "~3.2 MB",
-    },
-    DefaultBgmSpec {
-        id: "oriental-guzheng",
-        label: "Oriental Guzheng",
-        file_name: "Oriental Guzheng.m4a",
-        duration_sec: 268.1,
-        size_label: "~4.1 MB",
-    },
-];
-
-fn build_default_bgm_catalog_list(storage_root: &Path) -> Vec<DefaultBgmCatalogItem> {
-    let target_dir = storage_root.join("default-bgm");
-    DEFAULT_BGM_CATALOG
-        .iter()
-        .map(|spec| {
-            let p = target_dir.join(spec.file_name);
-            let exists = p.is_file() && fs::metadata(&p).map(|m| m.len() > 10_000).unwrap_or(false);
-            DefaultBgmCatalogItem {
-                id: spec.id.to_string(),
-                name: spec.file_name.to_string(),
-                label: spec.label.to_string(),
-                duration_sec: spec.duration_sec,
-                size_label: spec.size_label.to_string(),
-                downloaded: exists,
-                local_path: if exists {
-                    Some(p.to_string_lossy().to_string())
-                } else {
-                    None
-                },
-            }
-        })
-        .collect()
-}
-
-async fn load_bgm_dir_assets(
-    bgm_dir: &Path,
-    storage_root: &Path,
-    ffmpeg_bin: &Path,
-    ffprobe_bin: &Path,
-) -> Vec<MasterAudioAsset> {
-    let Ok(rd) = fs::read_dir(bgm_dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if !is_supported_bgm_file(&p) {
-            continue;
-        }
-        let Some(name) = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
-            continue;
-        };
-        let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        files.push((name, p, size));
-    }
-    if files.is_empty() {
-        return Vec::new();
-    }
-
-    files.sort_by(|a, b| {
-        let a_med = a.0.to_ascii_lowercase().starts_with("medieval");
-        let b_med = b.0.to_ascii_lowercase().starts_with("medieval");
-        b_med
-            .cmp(&a_med)
-            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
-    });
-
-    let cache_dir = storage_root.join("cache");
-    let cache_file = cache_dir.join("default_bgm_cache.json");
-    let mut cache_map: HashMap<String, CachedDefaultBgmEntry> = fs::read_to_string(&cache_file)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-
-    let mut ready_by_name: HashMap<String, MasterAudioAsset> = HashMap::new();
-    let mut to_probe: Vec<(String, PathBuf, u64)> = Vec::new();
-
-    for (name, p, size) in &files {
-        if let Some(cached) = cache_map.get(name) {
-            if cached.size == *size && cached.duration > 0.1 {
-                ready_by_name.insert(
-                    name.clone(),
-                    MasterAudioAsset {
-                        name: name.clone(),
-                        path: p.to_string_lossy().to_string(),
-                        duration: cached.duration,
-                        waveform_peaks: cached.waveform_peaks.clone(),
-                        beat_times: cached.beat_times.clone(),
-                    },
-                );
-                continue;
-            }
-        }
-        to_probe.push((name.clone(), p.clone(), *size));
-    }
-
-    if !to_probe.is_empty() {
-        let tasks = to_probe.into_iter().map(|(name, p, size)| {
-            let ff = ffmpeg_bin.to_path_buf();
-            let fp = ffprobe_bin.to_path_buf();
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let info = probe_media(&fp, &p).ok()?;
-                    let (waveform_peaks, beat_times) =
-                        extract_audio_waveform_and_beats(&ff, &p, 720);
-                    let dur = (info.duration * 1000.0).round() / 1000.0;
-                    Some((name, p, size, dur, waveform_peaks, beat_times))
-                })
-                .await
-                .ok()
-                .flatten()
-            }
-        });
-
-        let results = join_all(tasks).await;
-        let mut cache_updated = false;
-        for item in results.into_iter().flatten() {
-            let (name, p, size, dur, peaks, beats) = item;
-            cache_map.insert(
-                name.clone(),
-                CachedDefaultBgmEntry {
-                    size,
-                    duration: dur,
-                    waveform_peaks: peaks.clone(),
-                    beat_times: beats.clone(),
-                },
-            );
-            ready_by_name.insert(
-                name.clone(),
-                MasterAudioAsset {
-                    name,
-                    path: p.to_string_lossy().to_string(),
-                    duration: dur,
-                    waveform_peaks: peaks,
-                    beat_times: beats,
-                },
-            );
-            cache_updated = true;
-        }
-        if cache_updated {
-            let _ = fs::create_dir_all(&cache_dir);
-            if let Ok(json_str) = serde_json::to_string(&cache_map) {
-                let _ = fs::write(&cache_file, json_str);
-            }
-        }
-    }
-
-    files
-        .into_iter()
-        .filter_map(|(name, _, _)| ready_by_name.remove(&name))
-        .collect()
-}
-
-#[tauri::command]
-pub async fn list_default_bgm_assets(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Vec<MasterAudioAsset>, String> {
-    let storage_root = get_storage_root(&app, &state)?;
-    let Some(bgm_dir) = resolve_default_bgm_dir(&app, &storage_root) else {
-        return Ok(Vec::new());
-    };
-    let Ok((ffmpeg_bin, ffprobe_bin)) = get_ffmpeg_and_ffprobe(&app, &state) else {
-        return Ok(Vec::new());
-    };
-    Ok(load_bgm_dir_assets(&bgm_dir, &storage_root, &ffmpeg_bin, &ffprobe_bin).await)
-}
-
-#[tauri::command]
-pub async fn list_default_bgm_catalog(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Vec<DefaultBgmCatalogItem>, String> {
-    let storage_root = get_storage_root(&app, &state)?;
-    Ok(build_default_bgm_catalog_list(&storage_root))
-}
-
-#[tauri::command]
-pub async fn download_default_bgm_tracks(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    ids: Option<Vec<String>>,
-) -> Result<Vec<MasterAudioAsset>, String> {
-    let storage_root = get_storage_root(&app, &state)?;
-    let target_dir = storage_root.join("default-bgm");
-    fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Gagal membuat folder default-bgm: {e}"))?;
-    let (ffmpeg_bin, ffprobe_bin) = get_ffmpeg_and_ffprobe(&app, &state)?;
-
-    let wanted_ids: Option<HashSet<String>> = ids.and_then(|v| {
-        let s: HashSet<String> = v.into_iter().map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect();
-        if s.is_empty() { None } else { Some(s) }
-    });
-
-    let targets: Vec<&DefaultBgmSpec> = DEFAULT_BGM_CATALOG
-        .iter()
-        .filter(|spec| match &wanted_ids {
-            Some(set) => set.contains(spec.id),
-            None => !target_dir.join(spec.file_name).is_file(),
-        })
-        .collect();
-
-    if targets.is_empty() {
-        return Ok(load_bgm_dir_assets(&target_dir, &storage_root, &ffmpeg_bin, &ffprobe_bin).await);
-    }
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .tcp_nodelay(true)
-        .user_agent("AIShort-BgmFetcher/1.4")
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client BGM: {e}"))?;
-
-    let total = targets.len();
-    for (idx, spec) in targets.iter().enumerate() {
-        let dest = target_dir.join(spec.file_name);
-        if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 10_000).unwrap_or(false) {
-            continue;
-        }
-        let pct = ((idx * 100) / total.max(1)) as u32;
-        let _ = app.emit(
-            "default-bgm-progress",
-            DefaultBgmProgressEvent {
-                pct,
-                message: format!("Mengunduh {} ({}/{})...", spec.label, idx + 1, total),
-                current_id: Some(spec.id.to_string()),
-                done: false,
-            },
-        );
-
-        let encoded_name = spec.file_name.replace(' ', "%20");
-        let urls = [
-            format!("https://raw.githubusercontent.com/fauzannet/AIShort/main/assets/default-bgm/{encoded_name}"),
-            format!("https://cdn.jsdelivr.net/gh/fauzannet/AIShort@main/assets/default-bgm/{encoded_name}"),
-        ];
-
-        let mut downloaded_bytes: Option<Vec<u8>> = None;
-        for u in &urls {
-            if let Ok(resp) = client.get(u).send().await {
-                if resp.status().is_success() {
-                    if let Ok(b) = resp.bytes().await {
-                        if b.len() > 10_000 {
-                            downloaded_bytes = Some(b.to_vec());
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let Some(bytes) = downloaded_bytes else {
-            return Err(format!("Gagal mengunduh musik \"{}\" dari server GitHub.", spec.label));
-        };
-
-        let tmp = target_dir.join(format!("{}.part", spec.file_name));
-        fs::write(&tmp, &bytes).map_err(|e| format!("Gagal menyimpan {}: {e}", spec.file_name))?;
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
-        }
-        fs::rename(&tmp, &dest).map_err(|e| format!("Gagal memindahkan {}: {e}", spec.file_name))?;
-    }
-
-    let _ = app.emit(
-        "default-bgm-progress",
-        DefaultBgmProgressEvent {
-            pct: 100,
-            message: "Musik backsound selesai diunduh!".to_string(),
-            current_id: None,
-            done: true,
-        },
-    );
-
-    Ok(load_bgm_dir_assets(&target_dir, &storage_root, &ffmpeg_bin, &ffprobe_bin).await)
-}
-
-#[tauri::command]
-pub async fn delete_default_bgm_track(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Vec<DefaultBgmCatalogItem>, String> {
-    let storage_root = get_storage_root(&app, &state)?;
-    let target_dir = storage_root.join("default-bgm");
-    if let Some(spec) = DEFAULT_BGM_CATALOG.iter().find(|s| s.id.eq_ignore_ascii_case(id.trim())) {
-        let p = target_dir.join(spec.file_name);
-        if p.is_file() {
-            let _ = fs::remove_file(&p);
-        }
-    }
-    Ok(build_default_bgm_catalog_list(&storage_root))
 }
 
 fn analyze_audio_vibe(
@@ -2064,6 +1695,7 @@ fn make_timeline_clip_from_scene(
         pan_x: Some(auto_pan_x),
         pan_y: Some(0.0),
         color_preset: Some("none".to_string()),
+        filter_intensity: Some(1.0),
         transition_in: None,
         transition_duration: None,
     }
@@ -3267,218 +2899,6 @@ pub async fn auto_generate_cut(
     })
 }
 
-fn encoder_args_for(encoder: &str, target_fps: u32) -> Vec<&'static str> {
-    let is_60 = target_fps >= 60;
-    match encoder {
-        "h264_nvenc" => {
-            if is_60 {
-                vec![
-                    "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "20", "-b:v",
-                    "12M", "-maxrate", "16M", "-pix_fmt", "yuv420p",
-                ]
-            } else {
-                vec![
-                    "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v",
-                    "8M", "-maxrate", "12M", "-pix_fmt", "yuv420p",
-                ]
-            }
-        }
-        "h264_amf" => vec![
-            "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "21", "-qp_p", "21",
-            "-pix_fmt", "yuv420p",
-        ],
-        "h264_qsv" => vec!["-c:v", "h264_qsv", "-global_quality", "21", "-pix_fmt", "nv12"],
-        "h264_videotoolbox" => vec![
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            if is_60 { "12M" } else { "8M" },
-            "-allow_sw",
-            "1",
-            "-pix_fmt",
-            "yuv420p",
-        ],
-        _ => vec![
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-threads", "0", "-pix_fmt",
-            "yuv420p",
-        ],
-    }
-}
-
-fn resolve_drawtext_font_for_style(family: Option<&str>, bold: bool, italic: bool) -> Option<String> {
-    let fam = family.unwrap_or("Arial").trim().to_lowercase();
-    let mut candidates: Vec<&str> = Vec::new();
-    if fam.contains("impact") {
-        candidates.push("C:\\Windows\\Fonts\\impact.ttf");
-    } else if fam.contains("georgia") {
-        match (bold, italic) {
-            (true, true) => candidates.push("C:\\Windows\\Fonts\\georgiaz.ttf"),
-            (true, false) => candidates.push("C:\\Windows\\Fonts\\georgiab.ttf"),
-            (false, true) => candidates.push("C:\\Windows\\Fonts\\georgiai.ttf"),
-            _ => candidates.push("C:\\Windows\\Fonts\\georgia.ttf"),
-        }
-    } else if fam.contains("trebuchet") {
-        match (bold, italic) {
-            (true, true) => candidates.push("C:\\Windows\\Fonts\\trebucbi.ttf"),
-            (true, false) => candidates.push("C:\\Windows\\Fonts\\trebucbd.ttf"),
-            (false, true) => candidates.push("C:\\Windows\\Fonts\\trebucit.ttf"),
-            _ => candidates.push("C:\\Windows\\Fonts\\trebuc.ttf"),
-        }
-    } else if fam.contains("courier") {
-        match (bold, italic) {
-            (true, true) => candidates.push("C:\\Windows\\Fonts\\courbi.ttf"),
-            (true, false) => candidates.push("C:\\Windows\\Fonts\\courbd.ttf"),
-            (false, true) => candidates.push("C:\\Windows\\Fonts\\couri.ttf"),
-            _ => candidates.push("C:\\Windows\\Fonts\\cour.ttf"),
-        }
-    } else if fam.contains("segoe") {
-        match (bold, italic) {
-            (true, true) => candidates.push("C:\\Windows\\Fonts\\segoeuiz.ttf"),
-            (true, false) => candidates.push("C:\\Windows\\Fonts\\segoeuib.ttf"),
-            (false, true) => candidates.push("C:\\Windows\\Fonts\\segoeuii.ttf"),
-            _ => candidates.push("C:\\Windows\\Fonts\\segoeui.ttf"),
-        }
-    } else {
-        match (bold, italic) {
-            (true, true) => candidates.push("C:\\Windows\\Fonts\\arialbi.ttf"),
-            (true, false) => candidates.push("C:\\Windows\\Fonts\\arialbd.ttf"),
-            (false, true) => candidates.push("C:\\Windows\\Fonts\\ariali.ttf"),
-            _ => candidates.push("C:\\Windows\\Fonts\\arial.ttf"),
-        }
-    }
-    candidates.extend_from_slice(&[
-        "C:\\Windows\\Fonts\\arialbd.ttf",
-        "C:\\Windows\\Fonts\\segoeuib.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]);
-    for c in candidates {
-        if Path::new(c).exists() {
-            return Some(c.replace('\\', "/").replace(':', "\\:"));
-        }
-    }
-    None
-}
-
-fn escape_drawtext_text(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
-        .replace('%', "\\%")
-}
-
-fn resolve_export_dimensions(aspect_ratio: Option<&str>) -> (u32, u32) {
-    match aspect_ratio.unwrap_or("9:16").trim() {
-        "16:9" => (1920, 1080),
-        "1:1" => (1080, 1080),
-        "4:5" => (1080, 1350),
-        _ => (1080, 1920),
-    }
-}
-
-fn resolve_xfade_name(transition_mode: Option<&str>) -> Option<&'static str> {
-    match transition_mode.unwrap_or("cut").trim().to_lowercase().as_str() {
-        "fade" => Some("fade"),
-        "fadefast" => Some("fadefast"),
-        "fadeslow" => Some("fadeslow"),
-        "fadeblack" => Some("fadeblack"),
-        "fadewhite" => Some("fadewhite"),
-        "fadegrays" => Some("fadegrays"),
-        "dissolve" => Some("dissolve"),
-        "slide" | "slideleft" => Some("slideleft"),
-        "slideright" => Some("slideright"),
-        "slideup" => Some("slideup"),
-        "slidedown" => Some("slidedown"),
-        "smoothleft" => Some("smoothleft"),
-        "smoothright" => Some("smoothright"),
-        "smoothup" => Some("smoothup"),
-        "smoothdown" => Some("smoothdown"),
-        "coverleft" => Some("coverleft"),
-        "coverright" => Some("coverright"),
-        "coverup" => Some("coverup"),
-        "coverdown" => Some("coverdown"),
-        "revealleft" => Some("revealleft"),
-        "revealright" => Some("revealright"),
-        "revealup" => Some("revealup"),
-        "revealdown" => Some("revealdown"),
-        "wipeleft" => Some("wipeleft"),
-        "wiperight" => Some("wiperight"),
-        "wipeup" => Some("wipeup"),
-        "wipedown" => Some("wipedown"),
-        "wipetl" => Some("wipetl"),
-        "wipetr" => Some("wipetr"),
-        "wipebl" => Some("wipebl"),
-        "wipebr" => Some("wipebr"),
-        "diagtl" => Some("diagtl"),
-        "diagtr" => Some("diagtr"),
-        "diagbl" => Some("diagbl"),
-        "diagbr" => Some("diagbr"),
-        "hlslice" => Some("hlslice"),
-        "hrslice" => Some("hrslice"),
-        "vuslice" => Some("vuslice"),
-        "vdslice" => Some("vdslice"),
-        "zoom" | "zoomin" => Some("zoomin"),
-        "circleopen" => Some("circleopen"),
-        "circleclose" => Some("circleclose"),
-        "circlecrop" => Some("circlecrop"),
-        "rectcrop" => Some("rectcrop"),
-        "distance" => Some("distance"),
-        "radial" => Some("radial"),
-        "horzopen" => Some("horzopen"),
-        "horzclose" => Some("horzclose"),
-        "vertopen" => Some("vertopen"),
-        "vertclose" => Some("vertclose"),
-        "hblur" => Some("hblur"),
-        "pixelize" => Some("pixelize"),
-        "squeezeh" => Some("squeezeh"),
-        "squeezev" => Some("squeezev"),
-        "hlwind" => Some("hlwind"),
-        "hrwind" => Some("hrwind"),
-        "vuwind" => Some("vuwind"),
-        "vdwind" => Some("vdwind"),
-        _ => None,
-    }
-}
-
-fn resolve_boundary_transitions(
-    clips: &[TimelineClip],
-    global_mode: Option<&str>,
-) -> Vec<Option<(&'static str, f64)>> {
-    let mut out = Vec::with_capacity(clips.len());
-    for (i, clip) in clips.iter().enumerate() {
-        if i == 0 {
-            out.push(None);
-            continue;
-        }
-        let prev = &clips[i - 1];
-        let mode_ref = clip.transition_in.as_deref().or(global_mode);
-        let max_safe = (prev.duration.min(clip.duration) * 0.45).max(0.0);
-        if max_safe < 0.12 {
-            out.push(None);
-            continue;
-        }
-        if let Some(xf) = resolve_xfade_name(mode_ref) {
-            let dur = clip.transition_duration.unwrap_or(0.35).clamp(0.12, max_safe);
-            out.push(Some((xf, dur)));
-        } else {
-            out.push(None);
-        }
-    }
-    out
-}
-
-fn resolve_hwaccel_for_encoder(encoder: &str) -> &'static str {
-    match encoder {
-        "h264_nvenc" => "cuda",
-        "h264_qsv" => "qsv",
-        "h264_videotoolbox" => "videotoolbox",
-        "h264_amf" => "d3d11va",
-        _ => "auto",
-    }
-}
-
 async fn run_ffmpeg_export_attempt(
     app: &AppHandle,
     state: &AppState,
@@ -3506,47 +2926,76 @@ async fn run_ffmpeg_export_attempt(
         resolve_boundary_transitions(&request.clips, request.transition_mode.as_deref());
 
     let hwaccel_backend = resolve_hwaccel_for_encoder(encoder);
-    let mut video_has_audio = Vec::with_capacity(request.clips.len());
-    let mut audio_probe_cache: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
-    for (i, clip) in request.clips.iter().enumerate() {
-        if use_hw_decode && encoder != "libx264" {
-            cmd.arg("-hwaccel").arg(hwaccel_backend);
-        }
-        let speed = clip.speed.unwrap_or(1.0).clamp(0.5, 2.0);
-        let next_fade = if i + 1 < request.clips.len() {
-            boundary_transitions[i + 1].map(|(_, d)| d).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let extra = if next_fade > 0.0 {
-            next_fade + 0.15
-        } else {
-            0.08
-        };
-        let input_dur = (clip.duration + extra) * speed;
-        cmd.arg("-ss")
-            .arg(format!("{:.4}", clip.source_start))
-            .arg("-t")
-            .arg(format!("{:.4}", input_dur))
-            .arg("-i")
-            .arg(&clip.source_path);
+    let any_unmuted_clip_audio = request
+        .clips
+        .iter()
+        .any(|c| !c.muted.unwrap_or(true) && c.volume.unwrap_or(1.0) > 0.01);
+    let cached_base_mp4 = if !any_unmuted_clip_audio {
+        get_storage_root(app, state).ok().and_then(|root| {
+            crate::render_cache::find_cached_timeline_base(
+                &root,
+                &request.clips,
+                &request.scale_mode,
+                request.aspect_ratio.as_deref(),
+                target_fps,
+                request.transition_mode.as_deref(),
+                request.audio_duration,
+            )
+        })
+    } else {
+        None
+    };
 
-        let want_clip_audio =
-            !clip.muted.unwrap_or(true) && clip.volume.unwrap_or(1.0) > 0.01;
-        let has_aud = if want_clip_audio {
-            if let Some(&cached) = audio_probe_cache.get(&clip.source_path) {
-                cached
-            } else {
-                let probed = has_audio_stream(ffprobe_bin, Path::new(&clip.source_path));
-                audio_probe_cache.insert(clip.source_path.clone(), probed);
-                probed
+    let mut video_has_audio = Vec::with_capacity(request.clips.len());
+    let video_input_count = if let Some(ref base_path) = cached_base_mp4 {
+        cmd.arg("-i").arg(base_path);
+        for _ in 0..request.clips.len() {
+            video_has_audio.push(false);
+        }
+        1usize
+    } else {
+        let mut audio_probe_cache: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        for (i, clip) in request.clips.iter().enumerate() {
+            if use_hw_decode && encoder != "libx264" {
+                cmd.arg("-hwaccel").arg(hwaccel_backend);
             }
-        } else {
-            false
-        };
-        video_has_audio.push(has_aud);
-    }
+            let speed = clip.speed.unwrap_or(1.0).clamp(0.5, 2.0);
+            let next_fade = if i + 1 < request.clips.len() {
+                boundary_transitions[i + 1].map(|(_, d)| d).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let extra = if next_fade > 0.0 {
+                next_fade + 0.20
+            } else {
+                0.08
+            };
+            let input_dur = (clip.duration + extra) * speed;
+            cmd.arg("-ss")
+                .arg(format!("{:.4}", clip.source_start))
+                .arg("-t")
+                .arg(format!("{:.4}", input_dur))
+                .arg("-i")
+                .arg(&clip.source_path);
+
+            let want_clip_audio =
+                !clip.muted.unwrap_or(true) && clip.volume.unwrap_or(1.0) > 0.01;
+            let has_aud = if want_clip_audio {
+                if let Some(&cached) = audio_probe_cache.get(&clip.source_path) {
+                    cached
+                } else {
+                    let probed = has_audio_stream(ffprobe_bin, Path::new(&clip.source_path));
+                    audio_probe_cache.insert(clip.source_path.clone(), probed);
+                    probed
+                }
+            } else {
+                false
+            };
+            video_has_audio.push(has_aud);
+        }
+        request.clips.len()
+    };
 
     let active_visuals: Vec<&VisualOverlayCue> = request
         .visual_cues
@@ -3559,7 +3008,7 @@ async fn run_ffmpeg_export_attempt(
                 && v.timeline_end > v.timeline_start + 0.05
         })
         .collect();
-    let visual_input_start = request.clips.len();
+    let visual_input_start = video_input_count;
     for vc in &active_visuals {
         cmd.arg("-i").arg(&vc.active_path);
     }
@@ -3613,7 +3062,7 @@ async fn run_ffmpeg_export_attempt(
         ));
     }
 
-    let audio_input_start = request.clips.len() + active_visuals.len();
+    let audio_input_start = video_input_count + active_visuals.len();
     for (ac, _) in &active_audio {
         cmd.arg("-ss")
             .arg(format!("{:.4}", ac.source_start))
@@ -3621,72 +3070,6 @@ async fn run_ffmpeg_export_attempt(
             .arg(format!("{:.4}", ac.duration))
             .arg("-i")
             .arg(&ac.path);
-    }
-
-    let mut filter_parts = Vec::with_capacity(
-        request.clips.len() * 2 + active_visuals.len() * 2 + active_audio.len() + 8,
-    );
-
-    for (i, clip) in request.clips.iter().enumerate() {
-        let speed = clip.speed.unwrap_or(1.0).clamp(0.5, 2.0);
-        let zoom = clip.zoom.unwrap_or(1.0).clamp(1.0, 2.0);
-        let pan_x = clip.pan_x.unwrap_or(0.0).clamp(-1.0, 1.0);
-        let pan_y = clip.pan_y.unwrap_or(0.0).clamp(-1.0, 1.0);
-
-        let mut xforms: Vec<String> = Vec::new();
-        if clip.flip_h.unwrap_or(false) {
-            xforms.push("hflip".to_string());
-        }
-        match clip.rotation.unwrap_or(0) {
-            90 => xforms.push("transpose=1".to_string()),
-            180 => xforms.push("hflip,vflip".to_string()),
-            270 => xforms.push("transpose=2".to_string()),
-            _ => {}
-        }
-
-        let target_w = ((((out_w as f64) * zoom) / 2.0).round() as i32 * 2).max(out_w as i32);
-        let target_h = ((((out_h as f64) * zoom) / 2.0).round() as i32 * 2).max(out_h as i32);
-        let scale_filter = if request.scale_mode == "fit" && zoom <= 1.01 {
-            format!("scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=bilinear,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black")
-        } else if request.scale_mode == "fit" {
-            format!(
-                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=bilinear,pad=max(iw\\,{out_w}):max(ih\\,{out_h}):(ow-iw)/2:(oh-ih)/2:color=black,crop={out_w}:{out_h}:'max(0,min(iw-{out_w},(iw-{out_w})/2+({pan_x:.3})*(iw-{out_w})/2))':'max(0,min(ih-{out_h},(ih-{out_h})/2+({pan_y:.3})*(ih-{out_h})/2))'"
-            )
-        } else {
-            format!(
-                "scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=bilinear,crop={out_w}:{out_h}:'max(0,min(iw-{out_w},(iw-{out_w})/2+({pan_x:.3})*(iw-{out_w})/2))':'max(0,min(ih-{out_h},(ih-{out_h})/2+({pan_y:.3})*(ih-{out_h})/2))'"
-            )
-        };
-        xforms.push(scale_filter);
-
-        match clip.color_preset.as_deref().unwrap_or("none") {
-            "vibrant" => xforms.push("eq=saturation=1.28:contrast=1.06:brightness=0.02".to_string()),
-            "warm" => xforms.push("eq=saturation=1.18:contrast=1.05,colorbalance=rs=0.06:gs=0.02:bs=-0.05".to_string()),
-            "crisp" => xforms.push("eq=contrast=1.15:brightness=0.01:saturation=1.10".to_string()),
-            "cool" => xforms.push("eq=saturation=0.95:contrast=1.06,colorbalance=rs=-0.05:bs=0.07".to_string()),
-            _ => {}
-        }
-
-        let next_fade = if i + 1 < request.clips.len() {
-            boundary_transitions[i + 1].map(|(_, d)| d).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let clip_trim = clip.duration + next_fade;
-        let xform_chain = xforms.join(",");
-        let pad_tail = if next_fade > 0.0 {
-            format!(",tpad=stop_mode=clone:stop_duration={:.3}", next_fade + 0.05)
-        } else {
-            String::new()
-        };
-        let pts_prefix = if (speed - 1.0).abs() <= 0.005 {
-            "setpts=PTS-STARTPTS".to_string()
-        } else {
-            format!("setpts=(PTS-STARTPTS)/{speed:.4}")
-        };
-        filter_parts.push(format!(
-            "[{i}:v]{pts_prefix},fps={target_fps}{pad_tail},trim=duration={clip_trim:.4},setpts=PTS-STARTPTS,{xform_chain},setsar=1,format=yuv420p[v{i}]"
-        ));
     }
 
     let text_list: Vec<&TextOverlayClip> = request
@@ -3699,73 +3082,30 @@ async fn run_ffmpeg_export_attempt(
     let sub_cues = request.subtitle_cues.as_deref().unwrap_or(&[]);
     let has_subs = !sub_cues.is_empty();
     let has_visuals = !active_visuals.is_empty();
+    let can_stream_copy_cached_video =
+        cached_base_mp4.is_some() && !has_visuals && text_list.is_empty() && !has_subs;
     let v_base_label = if !has_visuals && text_list.is_empty() && !has_subs {
         "[vout]"
     } else {
         "[vbase]"
     };
 
-    let has_any_xfade = boundary_transitions.iter().any(|t| t.is_some());
-    if has_any_xfade && request.clips.len() >= 2 {
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut run_start = 0usize;
-        for i in 1..request.clips.len() {
-            if boundary_transitions[i].is_none() {
-                runs.push((run_start, i - 1));
-                run_start = i;
-            }
-        }
-        runs.push((run_start, request.clips.len() - 1));
-
-        let mut run_labels: Vec<String> = Vec::with_capacity(runs.len());
-        for (run_idx, (s_idx, e_idx)) in runs.iter().copied().enumerate() {
-            if s_idx == e_idx {
-                run_labels.push(format!("[v{s_idx}]"));
-                continue;
-            }
-            let mut prev_label = format!("[v{s_idx}]");
-            let mut offset = request.clips[s_idx].duration;
-            for i in (s_idx + 1)..=e_idx {
-                let (xf_name, d) = boundary_transitions[i].unwrap();
-                let out_label = if i == e_idx {
-                    format!("[run{run_idx}]")
-                } else {
-                    format!("[xf{run_idx}_{i}]")
-                };
-                filter_parts.push(format!(
-                    "{prev_label}[v{i}]xfade=transition={xf_name}:duration={d:.3}:offset={offset:.4}{out_label}"
-                ));
-                prev_label = out_label;
-                offset += request.clips[i].duration;
-            }
-            run_labels.push(format!("[run{run_idx}]"));
-        }
-
-        if run_labels.len() == 1 {
-            let lbl = &run_labels[0];
-            filter_parts.push(format!(
-                "{lbl}trim=duration={:.6},setpts=PTS-STARTPTS{v_base_label}",
-                request.audio_duration
-            ));
-        } else {
-            let joined_runs = run_labels.concat();
-            filter_parts.push(format!(
-                "{joined_runs}concat=n={}:v=1:a=0,trim=duration={:.6},setpts=PTS-STARTPTS{v_base_label}",
-                run_labels.len(),
-                request.audio_duration
-            ));
-        }
+    let mut filter_parts = if can_stream_copy_cached_video {
+        Vec::new()
+    } else if cached_base_mp4.is_some() {
+        vec![format!("[0:v]setpts=PTS-STARTPTS{v_base_label}")]
     } else {
-        let mut concat_inputs = String::new();
-        for i in 0..request.clips.len() {
-            concat_inputs.push_str(&format!("[v{i}]"));
-        }
-        filter_parts.push(format!(
-            "{concat_inputs}concat=n={}:v=1:a=0,trim=duration={:.6},setpts=PTS-STARTPTS{v_base_label}",
-            request.clips.len(),
-            request.audio_duration
-        ));
-    }
+        build_timeline_base_video_filters(
+            &request.clips,
+            &boundary_transitions,
+            &request.scale_mode,
+            out_w,
+            out_h,
+            target_fps,
+            request.audio_duration,
+            v_base_label,
+        )
+    };
 
     let mut current_v_label = "[vbase]".to_string();
     if has_visuals {
@@ -4074,14 +3414,19 @@ async fn run_ffmpeg_export_attempt(
 
     let filter_complex = filter_parts.join(";");
     cmd.arg("-filter_complex").arg(&filter_complex);
-    cmd.arg("-map").arg("[vout]").arg("-map").arg("[aout]");
-    cmd.arg("-r")
-        .arg(target_fps.to_string())
-        .arg(ffmpeg_fps_mode_flag(ffmpeg_bin))
-        .arg("cfr");
+    if can_stream_copy_cached_video {
+        cmd.arg("-map").arg("0:v:0").arg("-map").arg("[aout]");
+        cmd.args(["-c:v", "copy", "-shortest"]);
+    } else {
+        cmd.arg("-map").arg("[vout]").arg("-map").arg("[aout]");
+        cmd.arg("-r")
+            .arg(target_fps.to_string())
+            .arg(ffmpeg_fps_mode_flag(ffmpeg_bin))
+            .arg("cfr");
 
-    for arg in encoder_args_for(encoder, target_fps) {
-        cmd.arg(arg);
+        for arg in encoder_args_for(encoder, target_fps) {
+            cmd.arg(arg);
+        }
     }
 
     cmd.args([
@@ -4253,7 +3598,7 @@ pub async fn export_vertical_video(
         unload_all_loaded_models().await;
     }
 
-    let allow_hw_decode = primary_encoder != "libx264" && request.clips.len() <= 3;
+    let allow_hw_decode = primary_encoder != "libx264" && request.clips.len() <= 8;
     let gpu_res = run_ffmpeg_export_attempt(
         &app,
         &state,
@@ -4350,6 +3695,46 @@ pub async fn export_vertical_video(
             })?;
         } else {
             return Err(primary_err);
+        }
+    }
+
+    let has_overlays = request
+        .visual_cues
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|v| !v.active_path.trim().is_empty())
+        || request
+            .text_clips
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|t| !t.text.trim().is_empty())
+        || !request.subtitle_cues.as_deref().unwrap_or(&[]).is_empty();
+
+    if !has_overlays {
+        if let Ok(storage_root) = get_storage_root(&app, &state) {
+            let ff_cache = ffmpeg_bin.clone();
+            let clips_c = request.clips.clone();
+            let scale_c = request.scale_mode.clone();
+            let aspect_c = request.aspect_ratio.clone();
+            let trans_c = request.transition_mode.clone();
+            let dur_c = request.audio_duration;
+            let exported_path = PathBuf::from(&request.output_path);
+            tokio::spawn(async move {
+                crate::render_cache::store_exported_as_base_cache(
+                    &ff_cache,
+                    &storage_root,
+                    &exported_path,
+                    &clips_c,
+                    &scale_c,
+                    aspect_c.as_deref(),
+                    target_fps,
+                    trans_c.as_deref(),
+                    dur_c,
+                )
+                .await;
+            });
         }
     }
 

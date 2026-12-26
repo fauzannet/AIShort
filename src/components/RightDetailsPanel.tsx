@@ -47,6 +47,7 @@ import type {
 import { formatBytes, formatShortDuration } from "../lib/formatters";
 import { EditableNumber } from "./EditableNumber";
 import { getTransitionSpec, TRANSITION_CATALOG } from "../lib/transitions";
+import { FILTER_CATALOG } from "../lib/filters";
 import { TransitionMiniPreview } from "./TransitionMiniPreview";
 
 export const RightDetailsPanel: React.FC = () => {
@@ -73,6 +74,7 @@ export const RightDetailsPanel: React.FC = () => {
     setSelectedSubtitleId,
     setClipTransition,
     applyTransitionToAllClips,
+    applyFilterToAllClips,
     previewTransitionBoundary,
     setLeftTab,
     clearTimelineSelection,
@@ -171,6 +173,7 @@ export const RightDetailsPanel: React.FC = () => {
       setSelectedSubtitleId: s.setSelectedSubtitleId,
       setClipTransition: s.setClipTransition,
       applyTransitionToAllClips: s.applyTransitionToAllClips,
+      applyFilterToAllClips: s.applyFilterToAllClips,
       previewTransitionBoundary: s.previewTransitionBoundary,
       setLeftTab: s.setLeftTab,
       clearTimelineSelection: s.clearTimelineSelection,
@@ -643,23 +646,16 @@ export const RightDetailsPanel: React.FC = () => {
                 </div>
                 <div className="space-y-1">
                   <span className="text-[10px] text-zinc-400">Filter Warna Serentak</span>
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        { id: "none", label: "Original" },
-                        { id: "vibrant", label: "Vibrant" },
-                        { id: "warm", label: "Warm" },
-                        { id: "crisp", label: "Crisp" },
-                        { id: "cool", label: "Cool" },
-                      ] as { id: ColorPreset; label: string }[]
-                    ).map((f) => (
+                  <div className="grid grid-cols-3 gap-1 max-h-36 overflow-y-auto pr-0.5">
+                    {FILTER_CATALOG.map((f) => (
                       <button
                         key={f.id}
                         disabled={lockedTracks.video}
-                        onClick={() => bulkUpdateSelectedVideoClips({ colorPreset: f.id })}
-                        className="rounded border border-[#2c2c32] bg-[#1b1b1f] py-1 text-[10px] text-zinc-300 hover:border-[#74a8b3] hover:text-white disabled:opacity-40 transition"
+                        onClick={() => bulkUpdateSelectedVideoClips({ colorPreset: f.id, filterIntensity: 1 })}
+                        className="inline-flex items-center justify-center gap-1 rounded border border-[#2c2c32] bg-[#1b1b1f] py-1 px-1 text-[10px] text-zinc-300 hover:border-[#74a8b3] hover:text-white disabled:opacity-40 transition truncate"
                       >
-                        {f.label}
+                        <span className={`h-1.5 w-1.5 rounded-full bg-gradient-to-br ${f.swatchGradient} shrink-0`} />
+                        <span className="truncate">{f.name}</span>
                       </button>
                     ))}
                   </div>
@@ -1540,36 +1536,72 @@ export const RightDetailsPanel: React.FC = () => {
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-[#24242a] space-y-1.5">
-                <div className="flex items-center gap-1.5 text-zinc-300 font-medium">
-                  <Palette className="h-3.5 w-3.5 text-[#74a8b3]" />
-                  <span>Filter Warna</span>
+              <div className="pt-2 border-t border-[#24242a] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-zinc-300 font-medium">
+                    <Palette className="h-3.5 w-3.5 text-[#74a8b3]" />
+                    <span>Filter Warna</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      applyFilterToAllClips(
+                        (selectedClip.colorPreset ?? "none") as ColorPreset,
+                        selectedClip.filterIntensity ?? 1
+                      )
+                    }
+                    className="text-[10px] text-[#74a8b3] hover:text-[#9bd0da] transition"
+                  >
+                    Ke Semua Klip
+                  </button>
                 </div>
-                <div className="grid grid-cols-3 gap-1">
-                  {(
-                    [
-                      { id: "none", label: "Original" },
-                      { id: "vibrant", label: "Vibrant" },
-                      { id: "warm", label: "Warm" },
-                      { id: "crisp", label: "Crisp" },
-                      { id: "cool", label: "Cool" },
-                    ] as { id: ColorPreset; label: string }[]
-                  ).map((f) => (
+                <div className="grid grid-cols-3 gap-1 max-h-40 overflow-y-auto pr-0.5">
+                  {FILTER_CATALOG.map((f) => (
                     <button
                       key={f.id}
                       onClick={() =>
-                        updateClipProps(selectedClip.id, { colorPreset: f.id })
+                        updateClipProps(selectedClip.id, {
+                          colorPreset: f.id,
+                          filterIntensity:
+                            f.id === "none" ? 1 : selectedClip.filterIntensity ?? 1,
+                        })
                       }
-                      className={`rounded py-1 text-[10px] font-medium border transition ${
+                      className={`inline-flex items-center justify-center gap-1 rounded py-1 px-1 text-[10px] font-medium border transition truncate ${
                         (selectedClip.colorPreset ?? "none") === f.id
                           ? "border-[#74a8b3]/60 bg-[#5a9ca8]/15 text-[#74a8b3]"
                           : "border-[#2c2c32] bg-[#1b1b1f] text-zinc-400 hover:text-white"
                       }`}
                     >
-                      {f.label}
+                      <span className={`h-1.5 w-1.5 rounded-full bg-gradient-to-br ${f.swatchGradient} shrink-0`} />
+                      <span className="truncate">{f.name}</span>
                     </button>
                   ))}
                 </div>
+                {(selectedClip.colorPreset ?? "none") !== "none" && (
+                  <div className="space-y-1 pt-0.5">
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Intensitas Filter</span>
+                      <span className="font-mono text-[#74a8b3]">
+                        {Math.round((selectedClip.filterIntensity ?? 1) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={selectedClip.filterIntensity ?? 1}
+                      onChange={(e) =>
+                        updateClipProps(
+                          selectedClip.id,
+                          { filterIntensity: parseFloat(e.target.value) },
+                          false
+                        )
+                      }
+                      className="w-full accent-[#5a9ca8] cursor-pointer"
+                    />
+                  </div>
+                )}
               </div>
             </div>
           </div>

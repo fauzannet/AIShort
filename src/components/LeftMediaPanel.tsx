@@ -9,12 +9,15 @@ import {
   CheckCircle2,
   Download,
   Film,
+  Globe,
+  Headphones,
   Image as ImageIcon,
   LayoutGrid,
   List,
   Loader2,
   Mic,
   Music,
+  Palette,
   Pause,
   Play,
   Plus,
@@ -32,6 +35,11 @@ import {
   formatShortDuration,
   resolveWhisperEffectiveDeviceLabel,
 } from "../lib/formatters";
+import {
+  getSingleAudioPreviewStatus,
+  previewSingleAudioFile,
+  stopSingleAudioPreview,
+} from "../lib/tauriApi";
 import type {
   MasterAudioAsset,
   RawVideoAsset,
@@ -44,6 +52,12 @@ import {
   TRANSITION_CATEGORIES,
   type TransitionCategory,
 } from "../lib/transitions";
+import {
+  buildCssFilterString,
+  FILTER_CATALOG,
+  FILTER_CATEGORIES,
+  type FilterCategory,
+} from "../lib/filters";
 import { TransitionMiniPreview } from "./TransitionMiniPreview";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "webm", "m4v"]);
@@ -215,6 +229,18 @@ export const LeftMediaPanel: React.FC = () => {
     defaultBgmProgress,
     downloadDefaultBgm,
     deleteDefaultBgmTrackFromDisk,
+    ytAudioCatalog,
+    ytAudioOnlineResults,
+    ytAudioLoading,
+    ytAudioSearchingOnline,
+    downloadingYtAudioIds,
+    ytAudioError,
+    loadYtAudioLibrary,
+    searchYtAudioOnline,
+    clearYtAudioOnlineResults,
+    downloadYtAudioTrackItem,
+    addYtAudioToTimeline,
+    deleteYtAudioTrackItem,
     directorRules,
     storylineSummary,
     setDirectorRules,
@@ -279,6 +305,8 @@ export const LeftMediaPanel: React.FC = () => {
     transitionMode,
     setClipTransition,
     applyTransitionToAllClips,
+    applyFilterToAllClips,
+    updateClipProps,
     selectTransitionBoundary,
     setDraggedTransitionId,
   } = useEditorStore(
@@ -293,6 +321,18 @@ export const LeftMediaPanel: React.FC = () => {
       defaultBgmProgress: s.defaultBgmProgress,
       downloadDefaultBgm: s.downloadDefaultBgm,
       deleteDefaultBgmTrackFromDisk: s.deleteDefaultBgmTrackFromDisk,
+      ytAudioCatalog: s.ytAudioCatalog,
+      ytAudioOnlineResults: s.ytAudioOnlineResults,
+      ytAudioLoading: s.ytAudioLoading,
+      ytAudioSearchingOnline: s.ytAudioSearchingOnline,
+      downloadingYtAudioIds: s.downloadingYtAudioIds,
+      ytAudioError: s.ytAudioError,
+      loadYtAudioLibrary: s.loadYtAudioLibrary,
+      searchYtAudioOnline: s.searchYtAudioOnline,
+      clearYtAudioOnlineResults: s.clearYtAudioOnlineResults,
+      downloadYtAudioTrackItem: s.downloadYtAudioTrackItem,
+      addYtAudioToTimeline: s.addYtAudioToTimeline,
+      deleteYtAudioTrackItem: s.deleteYtAudioTrackItem,
       directorRules: s.directorRules,
       storylineSummary: s.storylineSummary,
       setDirectorRules: s.setDirectorRules,
@@ -357,6 +397,8 @@ export const LeftMediaPanel: React.FC = () => {
       transitionMode: s.transitionMode,
       setClipTransition: s.setClipTransition,
       applyTransitionToAllClips: s.applyTransitionToAllClips,
+      applyFilterToAllClips: s.applyFilterToAllClips,
+      updateClipProps: s.updateClipProps,
       selectTransitionBoundary: s.selectTransitionBoundary,
       setDraggedTransitionId: s.setDraggedTransitionId,
     }))
@@ -375,6 +417,100 @@ export const LeftMediaPanel: React.FC = () => {
   const [transitionSearch, setTransitionSearch] = useState("");
   const [hoveredTransitionId, setHoveredTransitionId] = useState<string | null>(null);
   const [transitionDefaultDur, setTransitionDefaultDur] = useState(0.35);
+  const [filterCategory, setFilterCategory] = useState<"Semua" | FilterCategory>("Semua");
+  const [filterSearch, setFilterSearch] = useState("");
+  const [filterDefaultIntensity, setFilterDefaultIntensity] = useState(1.0);
+  const [ytAudioSearch, setYtAudioSearch] = useState("");
+  const [ytAudioGenre, setYtAudioGenre] = useState<string>("Semua");
+
+  useEffect(() => {
+    if (leftTab === "yt_audio" && ytAudioCatalog.length === 0 && !ytAudioLoading) {
+      void loadYtAudioLibrary();
+    }
+  }, [leftTab, ytAudioCatalog.length, ytAudioLoading, loadYtAudioLibrary]);
+
+  const ytAudioDownloadedCount = useMemo(
+    () => ytAudioCatalog.filter((t) => t.downloaded).length,
+    [ytAudioCatalog]
+  );
+
+  const ytAudioGenres = useMemo(() => {
+    const base = [
+      "Semua",
+      "Terunduh",
+      "Lo-Fi & Chill",
+      "Upbeat & Vlog",
+      "Sinematik",
+      "Hip-Hop & Beat",
+      "Akustik & Retro",
+      "Emosional",
+    ];
+    return ytAudioOnlineResults.length > 0 ? [...base, "Hasil Online"] : base;
+  }, [ytAudioOnlineResults.length]);
+
+  const displayedYtAudioTracks = useMemo(() => {
+    const sourceList =
+      ytAudioGenre === "Hasil Online"
+        ? ytAudioOnlineResults
+        : ytAudioOnlineResults.length > 0 && ytAudioGenre === "Semua" && ytAudioSearch.trim().length > 0
+          ? [
+              ...ytAudioCatalog.filter((t) => {
+                const q = ytAudioSearch.trim().toLowerCase();
+                return (
+                  t.title.toLowerCase().includes(q) ||
+                  t.artist.toLowerCase().includes(q) ||
+                  t.genre.toLowerCase().includes(q) ||
+                  t.mood.toLowerCase().includes(q)
+                );
+              }),
+              ...ytAudioOnlineResults,
+            ]
+          : ytAudioCatalog;
+
+    const q = ytAudioSearch.trim().toLowerCase();
+    return sourceList.filter((item) => {
+      if (ytAudioGenre === "Terunduh") {
+        if (!item.downloaded) return false;
+      } else if (ytAudioGenre !== "Semua" && ytAudioGenre !== "Hasil Online") {
+        if (item.genre !== ytAudioGenre) return false;
+      }
+      if (!q || ytAudioGenre === "Hasil Online") return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.artist.toLowerCase().includes(q) ||
+        item.genre.toLowerCase().includes(q) ||
+        item.mood.toLowerCase().includes(q)
+      );
+    });
+  }, [ytAudioCatalog, ytAudioOnlineResults, ytAudioGenre, ytAudioSearch]);
+
+  const filteredFilters = useMemo(() => {
+    const q = filterSearch.trim().toLowerCase();
+    return FILTER_CATALOG.filter((item) => {
+      if (filterCategory !== "Semua" && item.category !== filterCategory) return false;
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q)
+      );
+    });
+  }, [filterCategory, filterSearch]);
+
+  const activeFilterCount = useMemo(
+    () => timelineClips.filter((c) => (c.colorPreset ?? "none") !== "none").length,
+    [timelineClips]
+  );
+
+  const targetFilterClip = useMemo(() => {
+    if (selectedClipId) {
+      const sel = timelineClips.find((c) => c.id === selectedClipId);
+      if (sel) return sel;
+    }
+    const t = useEditorStore.getState().currentTime;
+    const atPlayhead = timelineClips.find((c) => t >= c.timelineStart && t < c.timelineEnd);
+    return atPlayhead ?? timelineClips[0] ?? null;
+  }, [selectedClipId, timelineClips]);
 
   const filteredTransitions = useMemo(() => {
     const q = transitionSearch.trim().toLowerCase();
@@ -401,53 +537,54 @@ export const LeftMediaPanel: React.FC = () => {
     }
     return timelineClips.length >= 2 ? timelineClips[1].id : null;
   }, [selectedTransitionClipId, selectedClipId, timelineClips]);
-  const bgmPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
   const [playingBgmPath, setPlayingBgmPath] = useState<string | null>(null);
   const [bgmPreviewTime, setBgmPreviewTime] = useState(0);
 
   const stopBgmPreview = () => {
-    const cur = bgmPreviewAudioRef.current;
-    if (cur) {
-      cur.pause();
-      cur.src = "";
-      bgmPreviewAudioRef.current = null;
-    }
+    void stopSingleAudioPreview().catch(() => {});
     setPlayingBgmPath(null);
     setBgmPreviewTime(0);
   };
 
   const toggleBgmPreview = (filePath: string) => {
     if (!filePath) return;
-    if (playingBgmPath === filePath && bgmPreviewAudioRef.current) {
+    if (playingBgmPath === filePath) {
       stopBgmPreview();
       return;
     }
-    stopBgmPreview();
-    try {
-      const audio = new Audio(convertFileSrc(filePath));
-      audio.volume = 0.7;
-      audio.ontimeupdate = () => {
-        setBgmPreviewTime(audio.currentTime || 0);
-      };
-      audio.onended = () => {
-        stopBgmPreview();
-      };
-      audio.onerror = () => {
-        stopBgmPreview();
-      };
-      bgmPreviewAudioRef.current = audio;
-      setPlayingBgmPath(filePath);
-      void audio.play().catch(() => {
+    setPlayingBgmPath(filePath);
+    setBgmPreviewTime(0);
+    void previewSingleAudioFile(filePath, 0)
+      .then((st) => {
+        if (!st.playing) {
+          stopBgmPreview();
+        }
+      })
+      .catch(() => {
         stopBgmPreview();
       });
-    } catch {
-      stopBgmPreview();
-    }
   };
 
   useEffect(() => {
+    if (!playingBgmPath) return;
+    const timer = window.setInterval(() => {
+      void getSingleAudioPreviewStatus()
+        .then((st) => {
+          if (!st.playing || st.path !== playingBgmPath) {
+            setPlayingBgmPath(null);
+            setBgmPreviewTime(0);
+          } else {
+            setBgmPreviewTime(st.positionSec);
+          }
+        })
+        .catch(() => {});
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [playingBgmPath]);
+
+  useEffect(() => {
     return () => {
-      stopBgmPreview();
+      void stopSingleAudioPreview().catch(() => {});
     };
   }, []);
 
@@ -627,13 +764,15 @@ export const LeftMediaPanel: React.FC = () => {
         isDraggingFiles ? "border-[#74a8b3] ring-1 ring-[#74a8b3] inset-0" : "border-[#26262b]"
       }`}
     >
-      <nav className="flex w-14 shrink-0 flex-col items-center border-r border-[#26262b] bg-[#131316] py-2 gap-1.5 select-none">
+      <nav className="flex w-14 shrink-0 flex-col items-center overflow-y-auto border-r border-[#26262b] bg-[#131316] py-1.5 gap-1 select-none">
         {(
           [
             { id: "videos", label: "Media", icon: Film, badge: rawVideos.length > 0 ? String(rawVideos.length) : "" },
             { id: "audio", label: "Audio", icon: Music, badge: "" },
+            { id: "yt_audio", label: "YT Audio", icon: Headphones, badge: ytAudioDownloadedCount > 0 ? String(ytAudioDownloadedCount) : "" },
             { id: "captions", label: "Caption", icon: Captions, badge: subtitleCues.length > 0 ? String(subtitleCues.length) : "" },
             { id: "visuals", label: "Gambar", icon: ImageIcon, badge: visualCues.length > 0 ? String(visualCues.length) : "" },
+            { id: "filters", label: "Filter", icon: Palette, badge: activeFilterCount > 0 ? String(activeFilterCount) : "" },
             { id: "transitions", label: "Transisi", icon: ArrowLeftRight, badge: activeTransitionCount > 0 ? String(activeTransitionCount) : "" },
             { id: "rules", label: "AI Rules", icon: Sparkles, badge: "" },
           ] as const
@@ -1899,6 +2038,413 @@ export const LeftMediaPanel: React.FC = () => {
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {leftTab === "yt_audio" && (
+          <div className="space-y-2.5 p-0.5">
+            <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                  <Headphones className="h-3.5 w-3.5 text-[#74a8b3]" />
+                  <span>YouTube Audio Library</span>
+                </div>
+                <span className="rounded border border-[#2c3f45] bg-[#172428] px-1.5 py-0.5 font-mono text-[9px] text-[#8dbec7]">
+                  {ytAudioDownloadedCount} Unduh
+                </span>
+              </div>
+              <p className="text-[10px] text-zinc-400 leading-relaxed">
+                Musik bebas hak cipta YouTube Audio Library. Klik ikon unduh terlebih dahulu per lagu agar bisa langsung diputar preview dan dimasukkan ke timeline.
+              </p>
+
+              <div className="flex items-center gap-1">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={ytAudioSearch}
+                    onChange={(e) => setYtAudioSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && ytAudioSearch.trim()) {
+                        void searchYtAudioOnline(ytAudioSearch);
+                        setYtAudioGenre("Hasil Online");
+                      }
+                    }}
+                    placeholder="Cari judul, artis, mood..."
+                    className="w-full rounded border border-[#2c2c32] bg-[#111114] pl-6 pr-6 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 focus:border-[#74a8b3] focus:outline-none"
+                  />
+                  {ytAudioSearch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setYtAudioSearch("");
+                        if (ytAudioGenre === "Hasil Online") setYtAudioGenre("Semua");
+                        clearYtAudioOnlineResults();
+                      }}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={ytAudioSearchingOnline || !ytAudioSearch.trim()}
+                  onClick={() => {
+                    void searchYtAudioOnline(ytAudioSearch);
+                    setYtAudioGenre("Hasil Online");
+                  }}
+                  title="Cari lebih banyak musik YouTube Audio Library secara online"
+                  className="inline-flex items-center gap-1 rounded border border-[#34494f] bg-[#1b292e] px-2 py-1 text-[10px] font-medium text-[#8dbec7] hover:bg-[#23363d] disabled:opacity-40 shrink-0 transition"
+                >
+                  {ytAudioSearchingOnline ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Globe className="h-3 w-3" />
+                  )}
+                  <span>Online</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {ytAudioGenres.map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setYtAudioGenre(g)}
+                    className={`rounded px-2 py-0.5 text-[10px] font-medium border transition ${
+                      ytAudioGenre === g
+                        ? "border-[#5a9ca8]/70 bg-[#5a9ca8]/20 text-[#8dbec7]"
+                        : "border-[#2a2a31] bg-[#1b1b20] text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {g}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {ytAudioError && (
+              <div className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[10px] text-rose-300">
+                {ytAudioError}
+              </div>
+            )}
+
+            {ytAudioLoading || ytAudioSearchingOnline ? (
+              <div className="flex items-center justify-center gap-2 rounded-md border border-[#26262b] bg-[#141416] py-8 text-xs text-zinc-400">
+                <Loader2 className="h-4 w-4 animate-spin text-[#74a8b3]" />
+                <span>
+                  {ytAudioSearchingOnline
+                    ? "Mencari katalog YouTube Audio Library online..."
+                    : "Memuat katalog audio..."}
+                </span>
+              </div>
+            ) : displayedYtAudioTracks.length === 0 ? (
+              <div className="rounded-md border border-[#26262b] bg-[#141416] p-4 text-center space-y-1.5">
+                <div className="text-xs font-medium text-zinc-300">
+                  {ytAudioGenre === "Terunduh"
+                    ? "Belum ada musik yang diunduh"
+                    : "Tidak ada musik yang cocok"}
+                </div>
+                <div className="text-[10px] text-zinc-500">
+                  {ytAudioGenre === "Terunduh"
+                    ? "Klik ikon unduh pada salah satu lagu di katalog untuk mulai mendengarkan."
+                    : "Coba ubah kata kunci atau klik tombol Online untuk mencari dari arsip YouTube Audio Library."}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {displayedYtAudioTracks.map((track) => {
+                  const isDownloading = downloadingYtAudioIds.includes(track.id);
+                  const isPlayingThis = Boolean(
+                    track.downloaded && track.localPath && playingBgmPath === track.localPath
+                  );
+                  const progressPct =
+                    isPlayingThis && track.durationSec > 0
+                      ? Math.min(100, (bgmPreviewTime / track.durationSec) * 100)
+                      : 0;
+                  return (
+                    <div
+                      key={track.id}
+                      className={`group relative overflow-hidden flex items-center justify-between gap-2 rounded-md border px-2 py-2 transition ${
+                        isPlayingThis
+                          ? "border-[#5a9ca8] bg-[#152024]"
+                          : track.downloaded
+                            ? "border-[#2a3338] bg-[#14171a] hover:border-[#4b7c86]"
+                            : "border-[#26262b] bg-[#141416] hover:border-zinc-600"
+                      }`}
+                    >
+                      {track.downloaded && track.localPath ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleBgmPreview(track.localPath!)}
+                          title={isPlayingThis ? "Hentikan preview" : "Putar preview audio"}
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border transition ${
+                            isPlayingThis
+                              ? "border-[#74a8b3] bg-[#5a9ca8]/25 text-[#8dbec7]"
+                              : "border-[#365159] bg-[#1b292e] text-[#8dbec7] hover:border-[#74a8b3]"
+                          }`}
+                        >
+                          {isPlayingThis ? (
+                            <Pause className="h-3.5 w-3.5" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5 translate-x-[0.5px]" />
+                          )}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isDownloading}
+                          onClick={() => void downloadYtAudioTrackItem(track)}
+                          title="Unduh dulu untuk preview & pakai di timeline"
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[#324056] bg-[#1b2230] text-blue-300 hover:border-blue-400 hover:bg-blue-500/20 disabled:opacity-60 transition"
+                        >
+                          {isDownloading ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      )}
+
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[11px] font-medium text-zinc-100">
+                          {track.title}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[9px] text-zinc-400">
+                          <span className="truncate max-w-[110px]">{track.artist}</span>
+                          <span>•</span>
+                          <span className="font-mono shrink-0">
+                            {isPlayingThis
+                              ? `${formatShortDuration(bgmPreviewTime)} / ${formatShortDuration(track.durationSec)}`
+                              : formatShortDuration(track.durationSec)}
+                          </span>
+                          <span>•</span>
+                          <span className="font-mono shrink-0 text-zinc-500">{track.sizeLabel}</span>
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1">
+                          <span className="rounded bg-[#1e1e24] px-1 py-0.2 text-[8px] text-zinc-400">
+                            {track.genre}
+                          </span>
+                          <span className="rounded bg-[#1b2226] px-1 py-0.2 text-[8px] text-[#7cb0ba]">
+                            {track.mood}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {track.downloaded && track.localPath ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void addYtAudioToTimeline(track, "bgm")}
+                              title="Tambahkan ke track BGM di timeline"
+                              className="inline-flex items-center gap-0.5 rounded border border-[#324a52] bg-[#18262b] px-1.5 py-1 text-[10px] font-medium text-[#8dbec7] hover:bg-[#21353c] transition"
+                            >
+                              <Plus className="h-2.5 w-2.5" />
+                              <span>BGM</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (track.localPath && playingBgmPath === track.localPath) {
+                                  stopBgmPreview();
+                                }
+                                void deleteYtAudioTrackItem(track.id, track.localPath);
+                              }}
+                              title="Hapus file unduhan dari penyimpanan lokal"
+                              className="rounded p-1 text-zinc-500 hover:text-rose-400 transition"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isDownloading}
+                            onClick={() => void downloadYtAudioTrackItem(track)}
+                            className="inline-flex items-center gap-1 rounded border border-[#2f3b50] bg-[#1a2230] px-2 py-1 text-[10px] font-medium text-blue-300 hover:border-blue-400 disabled:opacity-50 transition"
+                          >
+                            {isDownloading ? (
+                              <span>Mengunduh...</span>
+                            ) : (
+                              <>
+                                <Download className="h-2.5 w-2.5" />
+                                <span>Unduh</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+
+                      {isPlayingThis && (
+                        <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-[2px] bg-[#222830]">
+                          <div
+                            className="h-full bg-[#74a8b3] transition-all duration-150"
+                            style={{ width: `${progressPct}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {leftTab === "filters" && (
+          <div className="space-y-2.5 p-0.5">
+            <div className="rounded-md border border-[#2c2c32] bg-[#141416] p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                  <Palette className="h-3.5 w-3.5 text-[#74a8b3]" />
+                  <span>Galeri Filter ({FILTER_CATALOG.length})</span>
+                </div>
+                <span className="rounded border border-[#2c2c32] bg-[#1a1a20] px-1.5 py-0.5 text-[9px] text-zinc-400">
+                  GPU Fast
+                </span>
+              </div>
+              <p className="text-[10px] text-zinc-400 leading-relaxed">
+                Klik filter untuk menerapkan langsung ke klip aktif di preview WebGL2 &amp; export cepat tanpa membebani render.
+              </p>
+
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-zinc-500" />
+                <input
+                  type="text"
+                  value={filterSearch}
+                  onChange={(e) => setFilterSearch(e.target.value)}
+                  placeholder="Cari filter (vintage, film, noir...)"
+                  className="w-full rounded border border-[#2c2c32] bg-[#111114] pl-6 pr-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-500 focus:border-[#74a8b3] focus:outline-none"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {FILTER_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    onClick={() => setFilterCategory(cat)}
+                    className={`rounded px-2 py-0.5 text-[10px] font-medium border transition ${
+                      filterCategory === cat
+                        ? "border-[#5a9ca8]/70 bg-[#5a9ca8]/20 text-[#8dbec7]"
+                        : "border-[#2a2a31] bg-[#1b1b20] text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#222228]">
+                <span className="text-[10px] text-zinc-400">
+                  Intensitas:{" "}
+                  <span className="font-mono text-[#8dbec7]">
+                    {Math.round(
+                      (targetFilterClip ? targetFilterClip.filterIntensity ?? filterDefaultIntensity : filterDefaultIntensity) *
+                        100
+                    )}
+                    %
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={
+                    targetFilterClip
+                      ? targetFilterClip.filterIntensity ?? filterDefaultIntensity
+                      : filterDefaultIntensity
+                  }
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    setFilterDefaultIntensity(val);
+                    if (targetFilterClip) {
+                      updateClipProps(targetFilterClip.id, { filterIntensity: val }, false);
+                    }
+                  }}
+                  className="w-28 accent-[#5a9ca8] cursor-pointer"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {filteredFilters.map((spec) => {
+                const isApplied =
+                  targetFilterClip && (targetFilterClip.colorPreset ?? "none") === spec.id;
+                const activeInt = targetFilterClip
+                  ? targetFilterClip.filterIntensity ?? filterDefaultIntensity
+                  : filterDefaultIntensity;
+                const thumbSrc = targetFilterClip?.thumbnailPath
+                  ? convertFileSrc(targetFilterClip.thumbnailPath)
+                  : "/transition-a.jpg";
+
+                return (
+                  <button
+                    key={spec.id}
+                    type="button"
+                    disabled={timelineClips.length === 0}
+                    onClick={() => {
+                      if (!targetFilterClip) return;
+                      updateClipProps(targetFilterClip.id, {
+                        colorPreset: spec.id,
+                        filterIntensity: spec.id === "none" ? 1 : activeInt,
+                      });
+                    }}
+                    className={`group rounded-md border p-1.5 text-left transition select-none disabled:opacity-40 ${
+                      isApplied
+                        ? "border-[#5a9ca8] bg-[#172328] ring-1 ring-[#5a9ca8]/50"
+                        : "border-[#282830] bg-[#141417] hover:border-[#5a9ca8]/60 hover:bg-[#191c22]"
+                    }`}
+                  >
+                    <div className="relative h-14 w-full overflow-hidden rounded border border-[#23262e] bg-black">
+                      <img
+                        src={thumbSrc}
+                        alt={spec.name}
+                        loading="lazy"
+                        style={{ filter: buildCssFilterString(spec.id, 1) }}
+                        className="h-full w-full object-cover"
+                      />
+                      <span
+                        className={`absolute right-1 top-1 h-2 w-2 rounded-full bg-gradient-to-br ${spec.swatchGradient} ring-1 ring-black/60`}
+                      />
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-1 px-0.5">
+                      <span className="truncate text-[10px] font-medium text-zinc-100">
+                        {spec.name}
+                      </span>
+                      <span className="shrink-0 text-[8px] font-mono text-zinc-500">
+                        {spec.category.split(" ")[0]}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {timelineClips.length > 0 && targetFilterClip && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const preset = targetFilterClip.colorPreset ?? "none";
+                    const intensity = targetFilterClip.filterIntensity ?? filterDefaultIntensity;
+                    applyFilterToAllClips(preset, intensity);
+                  }}
+                  className="flex-1 rounded border border-[#2f454a] bg-[#192629] py-1.5 text-[10px] font-medium text-[#8dbec7] hover:bg-[#213338] transition"
+                >
+                  Terapkan ke Semua Klip
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyFilterToAllClips("none", 1)}
+                  className="rounded border border-[#2c2c34] bg-[#1a1a20] px-2.5 py-1.5 text-[10px] text-zinc-400 hover:text-zinc-200 transition"
+                >
+                  Reset
+                </button>
               </div>
             )}
           </div>

@@ -12,10 +12,14 @@ import type {
   MasterAudioAsset,
   ModelBenchmarkResult,
   ModelsInventoryResponse,
+  NativeAudioClockState,
   OpenAiModelInfo,
   OpenAiProviderConfig,
+  PreviewDecoderInfo,
   RawVideoAsset,
+  RenderCacheStatus,
   SfxPackItem,
+  SinglePreviewStatus,
   SubtitleCue,
   SubtitleStyleSettings,
   TextOverlayClip,
@@ -25,6 +29,7 @@ import type {
   VisualStylePreset,
   WhisperComputeDevice,
   WhisperModelStatus,
+  YtAudioTrackItem,
 } from "../types/editor";
 
 export async function checkEnvironment(): Promise<EnvironmentStatus> {
@@ -146,8 +151,99 @@ export async function decodePreviewFrame(
   });
 }
 
+export async function getPreviewDecoderInfo(): Promise<PreviewDecoderInfo> {
+  return invoke<PreviewDecoderInfo>("get_preview_decoder_info");
+}
+
 export async function stopPreviewDecoders(): Promise<void> {
   return invoke<void>("stop_preview_decoders");
+}
+
+export async function syncNativeAudioScene(scene: {
+  clips: Array<{
+    track: string;
+    path: string;
+    sourceStart: number;
+    timelineStart: number;
+    timelineEnd: number;
+    volume: number;
+    muted: boolean;
+    fadeIn: number;
+    fadeOut: number;
+    speed: number;
+  }>;
+  masterVolume: number;
+  masterMuted: boolean;
+  bgmVolume: number;
+  bgmMuted: boolean;
+  sfxVolume: number;
+  sfxMuted: boolean;
+}): Promise<void> {
+  return invoke<void>("sync_native_audio_scene", { scene });
+}
+
+export async function setNativeAudioPlayback(
+  playing: boolean,
+  positionSec: number,
+  totalDuration: number
+): Promise<NativeAudioClockState> {
+  return invoke<NativeAudioClockState>("set_native_audio_playback", {
+    playing,
+    positionSec,
+    totalDuration,
+  });
+}
+
+export async function getNativeAudioClock(): Promise<NativeAudioClockState> {
+  return invoke<NativeAudioClockState>("get_native_audio_clock");
+}
+
+export async function previewSingleAudioFile(
+  path: string,
+  startSec?: number
+): Promise<SinglePreviewStatus> {
+  return invoke<SinglePreviewStatus>("preview_single_audio_file", {
+    path,
+    startSec,
+  });
+}
+
+export async function stopSingleAudioPreview(): Promise<void> {
+  return invoke<void>("stop_single_audio_preview");
+}
+
+export async function getSingleAudioPreviewStatus(): Promise<SinglePreviewStatus> {
+  return invoke<SinglePreviewStatus>("get_single_audio_preview_status");
+}
+
+export async function getRenderCacheStatus(request: {
+  clips: TimelineClip[];
+  scaleMode: "crop" | "fit";
+  aspectRatio?: AspectRatioMode;
+  targetFps: 30 | 60;
+  transitionMode: string;
+  totalDuration: number;
+}): Promise<RenderCacheStatus> {
+  return invoke<RenderCacheStatus>("get_render_cache_status", { request });
+}
+
+export async function prerenderTimelineCache(request: {
+  clips: TimelineClip[];
+  scaleMode: "crop" | "fit";
+  aspectRatio?: AspectRatioMode;
+  targetFps: 30 | 60;
+  transitionMode: string;
+  totalDuration: number;
+}): Promise<RenderCacheStatus> {
+  return invoke<RenderCacheStatus>("prerender_timeline_cache", { request });
+}
+
+export async function clearRenderCache(): Promise<number> {
+  return invoke<number>("clear_render_cache");
+}
+
+export async function cancelRenderCache(): Promise<void> {
+  return invoke<void>("cancel_render_cache");
 }
 
 export async function prioritizeVideoProxy(videoId: string): Promise<void> {
@@ -178,6 +274,52 @@ export async function deleteDefaultBgmTrack(
   id: string
 ): Promise<DefaultBgmCatalogItem[]> {
   return invoke<DefaultBgmCatalogItem[]>("delete_default_bgm_track", { id });
+}
+
+export async function listYtAudioLibrary(): Promise<YtAudioTrackItem[]> {
+  return invoke<YtAudioTrackItem[]>("list_yt_audio_library");
+}
+
+export async function searchYtAudioLibraryOnline(
+  query: string
+): Promise<YtAudioTrackItem[]> {
+  return invoke<YtAudioTrackItem[]>("search_yt_audio_library_online", { query });
+}
+
+export async function downloadYtAudioTrack(track: {
+  id: string;
+  title: string;
+  artist: string;
+  genre: string;
+  mood: string;
+  durationSec: number;
+  sizeLabel: string;
+  downloadUrl: string;
+}): Promise<MasterAudioAsset> {
+  return invoke<MasterAudioAsset>("download_yt_audio_track", {
+    id: track.id,
+    title: track.title,
+    artist: track.artist,
+    genre: track.genre,
+    mood: track.mood,
+    durationSec: track.durationSec,
+    sizeLabel: track.sizeLabel,
+    downloadUrl: track.downloadUrl,
+  });
+}
+
+export async function loadDownloadedYtAudioAsset(
+  localPath: string,
+  displayName: string
+): Promise<MasterAudioAsset> {
+  return invoke<MasterAudioAsset>("load_downloaded_yt_audio_asset", {
+    localPath,
+    displayName,
+  });
+}
+
+export async function deleteYtAudioTrack(id: string): Promise<void> {
+  return invoke<void>("delete_yt_audio_track", { id });
 }
 
 export async function autoGenerateCut(payload: {

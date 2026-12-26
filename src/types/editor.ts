@@ -175,8 +175,76 @@ export interface DefaultBgmProgressEvent {
   done: boolean;
 }
 
+export interface YtAudioTrackItem {
+  id: string;
+  title: string;
+  artist: string;
+  genre: string;
+  mood: string;
+  durationSec: number;
+  sizeLabel: string;
+  downloadUrl: string;
+  downloaded: boolean;
+  localPath: string | null;
+  source: string;
+}
+
+export interface PreviewDecoderInfo {
+  backend: string;
+  hardwareAccelerated: boolean;
+  seekCacheEntries: number;
+  activeStreams: number;
+}
+
+export interface NativeAudioClockState {
+  playing: boolean;
+  positionSec: number;
+  audioDeviceReady: boolean;
+  sampleRate: number;
+}
+
+export interface SinglePreviewStatus {
+  playing: boolean;
+  path: string | null;
+  positionSec: number;
+  durationSec: number;
+}
+
+export interface RenderCacheStatus {
+  baseCached: boolean;
+  cachedPath: string | null;
+  cachedBytes: number;
+  cachedClipCount: number;
+  totalClipCount: number;
+  totalCacheFiles: number;
+  totalCacheBytes: number;
+  hashKey: string;
+}
+
+export interface RenderCacheProgressEvent {
+  percent: number;
+  message: string;
+  done: boolean;
+  hashKey: string;
+}
+
 export type ClipRole = "HOOK" | "BODY" | "OUTRO";
-export type ColorPreset = "none" | "vibrant" | "warm" | "crisp" | "cool";
+export type ColorPreset =
+  | "none"
+  | "vibrant"
+  | "warm"
+  | "crisp"
+  | "cool"
+  | "vintage"
+  | "kodak"
+  | "vhs"
+  | "sepia"
+  | "cinematic"
+  | "moody"
+  | "noir"
+  | "golden"
+  | "pastel"
+  | "cyber";
 export type TextBgStyle = "pill" | "outline" | "clean";
 
 export interface TextOverlayClip {
@@ -280,6 +348,7 @@ export interface TimelineClip {
   panX?: number;
   panY?: number;
   colorPreset?: ColorPreset;
+  filterIntensity?: number;
   transitionIn?: string;
   transitionDuration?: number;
 }

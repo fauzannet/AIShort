@@ -1,6 +1,6 @@
 [package]
 name = "auto_short_editor"
-version = "1.4.8"
+version = "1.4.9"
 description = "Zero-Config Local AI Short-Form Video Auto-Editor"
 authors = ["AIShort"]
 edition = "2021"
@@ -24,6 +24,7 @@ futures-util = "0.3"
 ffmpeg-sidecar = { version = "2", features = ["download_ffmpeg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rayon = "1.10"
+cpal = "0.15"
 sysinfo = "0.33"
 base64 = "0.22"
 zip = "2"

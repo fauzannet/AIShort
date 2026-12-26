@@ -63,18 +63,41 @@ Semuanya berjalan **100% lokal di PC kamu** lewat **Ollama** dan **Whisper** tan
 
 ---
 
+## Persyaratan Sistem (Minimum & Rekomendasi)
+
+Karena AIShort menjalankan **FFmpeg**, **WebGL2 GPU Preview**, **Whisper**, dan **Ollama** secara lokal, kebutuhan spesifikasi bergantung pada mode AI yang kamu pilih (**Hybrid API** jauh lebih ringan dibanding **100% Lokal**).
+
+| Komponen | Minimum (Mode Hybrid API / CPU) | Standar (AI Lokal Ringan) | Rekomendasi (Lancar 1080p 60fps) | Pro (Produksi Berat) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Sistem Operasi** | Windows 10 64-bit (v1903+) | Windows 10/11 64-bit | Windows 11 64-bit | Windows 11 64-bit |
+| **Prosesor (CPU)** | Intel Core i3 Gen 10 / Ryzen 3 3100 (4 Core) | Intel Core i5 Gen 10 / Ryzen 5 3600 (6 Core) | Intel Core i5 Gen 12+ / Ryzen 5 5600+ (6–8 Core) | Intel Core i7 / Ryzen 7+ (8+ Core) |
+| **RAM** | 8 GB | 16 GB | 16–32 GB | 32 GB+ |
+| **GPU & VRAM** | Integrated GPU (Intel UHD / Vega) + WebView2 WebGL2 | NVIDIA GTX 1650 / RTX 2050 (**4 GB VRAM**) | NVIDIA RTX 3060 / 4060 (**6–8 GB VRAM**) | NVIDIA RTX 4070+ (**12 GB+ VRAM**) |
+| **Akselerasi Video** | CPU `libx264` / Intel QSV | NVIDIA NVENC / AMD AMF / Intel QSV | NVIDIA NVENC (CUDA + Hardware Decode/Encode) | NVIDIA NVENC Dual-Engine |
+| **Penyimpanan (SSD)** | 5 GB kosong (aplikasi + cache) | 15 GB kosong (NVMe SSD disarankan) | 25 GB kosong (NVMe SSD) | 50 GB+ kosong (NVMe SSD) |
+| **Rekomendasi Model** | Vision & Director via **OpenAI / 9router API**, Whisper `small-q5_1` (CPU) | Vision `qwen3-vl:2b`, Director `qwen3:4b` / `gemma3:4b`, Whisper `large-v3-turbo-q5_0` | Vision `qwen3-vl:4b`, Director `qwen3:4b` / `qwen2.5:7b`, Whisper `large-v3-turbo-q8_0` | Vision `qwen3-vl:8b`, Director `qwen3:8b`, Whisper `large-v3` |
+
+> **Catatan:**
+> * **Pengguna PC/Laptop tanpa GPU diskrit (VRAM < 4 GB)** tetap bisa menggunakan AIShort dengan sangat lancar melalui mode **Hybrid API** (pakai OpenAI / 9router / OpenRouter untuk Vision & Director) sementara Auto-Caption berjalan di CPU (`small-q5_1` / `base`).
+> * **GPU NVIDIA (CUDA)** memberikan kecepatan paling tinggi untuk kombinasi **Ollama + Whisper CUDA + Export NVENC**. GPU AMD & Intel tetap didukung lewat **Vulkan** (Whisper) dan **AMF / QSV** (FFmpeg).
+> * **Runtime Windows:** Memerlukan Microsoft Edge WebView2 Runtime (sudah terpasang otomatis di Windows 11 dan Windows 10 terbaru).
+
+---
+
 ## Tech Stack
 
 | Bagian | Teknologi | Keterangan |
 | :--- | :--- | :--- |
 | **Desktop & IPC** | Tauri `^2.2.0` | Ringan, ukuran *bundle* kecil, akses native OS |
-| **Backend Core** | Rust (`2021`) | `tokio`, `reqwest`, `serde`, `sysinfo`, `uuid` |
+| **Backend Core** | Rust (`2021`) | `tokio`, `reqwest`, `serde`, `image`, `rayon`, `cpal`, `sysinfo`, `uuid` |
 | **Frontend** | React `^18.3` + TypeScript | Vite `^6.0.3`, Tailwind CSS `^3.4`, Lucide Icons |
+| **Preview Engine** | WebGL2 Zero-Copy GPU + Rust Fallback | Tekstur video GPU 60fps langsung ke shader WebGL2 + fallback Hardware Decoder Rust (`D3D11VA`/`CUDA`/`DXVA2`) + Native `cpal` Audio Mixer |
+| **Smart Render Cache** | Content-Hashed Disk Cache | Pre-render timeline & transisi berbasis FNV-1a hash untuk preview instan & stream-copy export |
 | **State Management** | Zustand `^4.5.5` | Menggunakan `useShallow` + riwayat 40-step Undo/Redo |
-| **Video & Audio** | FFmpeg & FFprobe | `ffmpeg-sidecar ^2.0` (NVENC/AMF/QSV/libx264, `libass`, `amix`, `lavfi`) |
-| **Local LLM & Vision** | Ollama REST API | Terhubung ke daemon lokal `127.0.0.1:11434` |
-| **Speech-to-Text** | `whisper.cpp` | Binary `whisper-cli` dengan akselerasi Vulkan GPU / CPU |
-| **Image Scraper** | Keyless HTTP Client | Wikimedia, Wikipedia (EN/ID), Bing Images, DuckDuckGo |
+| **Video & Audio** | FFmpeg & FFprobe | `ffmpeg-sidecar ^2.0` (NVENC/AMF/QSV/libx264, Edge-Split `xfade`, `libass`, `amix`, `lavfi`) |
+| **Local LLM & Vision** | Ollama & OpenAI-Compatible API | Mendukung mode 100% lokal, full API, maupun Hybrid (Vision/Director terpisah) |
+| **Speech-to-Text** | `whisper.cpp` | Resident `whisper-server` / `whisper-cli` dengan akselerasi CUDA / Vulkan / CPU |
+| **Media & Audio** | Keyless HTTP + YT Audio Library | Wikimedia, Wikipedia, Bing, DuckDuckGo + katalog YouTube Audio Library (unduh on-demand) |
 
 ---
 

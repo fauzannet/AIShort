@@ -1,7 +1,8 @@
 use crate::env_manager::{
     create_std_command, create_tokio_command, get_ffmpeg_and_ffprobe, kill_pid_tree, AppState,
 };
-use std::collections::{HashMap, VecDeque};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -10,8 +11,17 @@ use tauri::{AppHandle, State};
 use tokio::io::AsyncReadExt;
 
 const STREAM_FPS: f64 = 30.0;
-const STREAM_RING_CAP: usize = 10;
-const SEEK_CACHE_CAP: usize = 48;
+const STREAM_RING_CAP: usize = 14;
+const SEEK_CACHE_CAP: usize = 160;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewDecoderInfo {
+    pub backend: String,
+    pub hardware_accelerated: bool,
+    pub seek_cache_entries: usize,
+    pub active_streams: usize,
+}
 
 #[derive(Clone)]
 struct CachedMediaDims {
@@ -44,6 +54,7 @@ struct ActiveSlotStream {
     out_h: u32,
     pid: u32,
     last_pts: f64,
+    last_packet: Option<Arc<Vec<u8>>>,
     ring: Arc<tokio::sync::Mutex<StreamRingState>>,
     reader_task: tokio::task::JoinHandle<()>,
 }
@@ -52,6 +63,8 @@ static MEDIA_DIMS_CACHE: OnceLock<Mutex<HashMap<String, CachedMediaDims>>> = Onc
 static SEEK_FRAME_CACHE: OnceLock<Mutex<Vec<SeekCacheEntry>>> = OnceLock::new();
 static SLOT_STREAMS: OnceLock<tokio::sync::Mutex<HashMap<String, ActiveSlotStream>>> =
     OnceLock::new();
+static HW_DECODE_BACKEND: OnceLock<String> = OnceLock::new();
+static HW_DECODE_SKIP_PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn dims_cache() -> &'static Mutex<HashMap<String, CachedMediaDims>> {
     MEDIA_DIMS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -63,6 +76,73 @@ fn seek_cache() -> &'static Mutex<Vec<SeekCacheEntry>> {
 
 fn slot_streams() -> &'static tokio::sync::Mutex<HashMap<String, ActiveSlotStream>> {
     SLOT_STREAMS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn hw_skip_paths() -> &'static Mutex<HashSet<String>> {
+    HW_DECODE_SKIP_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn detect_hw_decode_backend(ffmpeg_bin: &Path, selected_encoder: &str) -> &'static str {
+    HW_DECODE_BACKEND
+        .get_or_init(|| {
+            let out = create_std_command(ffmpeg_bin)
+                .args(["-hide_banner", "-hwaccels"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output();
+            let supported: HashSet<String> = match out {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_ascii_lowercase())
+                    .filter(|l| !l.is_empty() && !l.contains("hardware acceleration"))
+                    .collect(),
+                _ => HashSet::new(),
+            };
+
+            let preferred: &[&str] = if cfg!(target_os = "windows") {
+                if selected_encoder == "h264_nvenc" {
+                    &["d3d11va", "cuda", "dxva2"]
+                } else if selected_encoder == "h264_qsv" {
+                    &["d3d11va", "qsv", "dxva2"]
+                } else {
+                    &["d3d11va", "dxva2"]
+                }
+            } else if cfg!(target_os = "macos") {
+                &["videotoolbox"]
+            } else {
+                &["vaapi", "cuda", "vulkan"]
+            };
+
+            for candidate in preferred {
+                if supported.contains(*candidate) {
+                    return (*candidate).to_string();
+                }
+            }
+            "cpu".to_string()
+        })
+        .as_str()
+}
+
+fn should_use_hw_for_path(backend: &str, path: &str) -> bool {
+    if backend == "cpu" {
+        return false;
+    }
+    if let Ok(g) = hw_skip_paths().lock() {
+        if g.contains(path) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mark_hw_skip_path(path: &str) {
+    if let Ok(mut g) = hw_skip_paths().lock() {
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(path.to_string());
+    }
 }
 
 fn get_cached_dims(ffprobe_bin: &Path, path: &str) -> CachedMediaDims {
@@ -216,16 +296,33 @@ async fn spawn_slot_stream(
     start_t: f64,
     out_w: u32,
     out_h: u32,
+    hw_backend: Option<&str>,
 ) -> Result<ActiveSlotStream, String> {
     let frame_bytes = (out_w as usize) * (out_h as usize) * 3 / 2;
     let vf = format!("scale={out_w}:{out_h}:flags=fast_bilinear,fps={STREAM_FPS},format=yuv420p");
 
     let mut cmd = create_tokio_command(ffmpeg_bin);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-ss"])
+    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
+    if let Some(hw) = hw_backend {
+        cmd.args(["-hwaccel", hw]);
+    }
+    cmd.args(["-accurate_seek", "-ss"])
         .arg(format!("{start_t:.4}"))
         .args(["-i"])
         .arg(path)
-        .args(["-an", "-sn", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
+        .args([
+            "-an",
+            "-sn",
+            "-flags",
+            "low_delay",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "pipe:1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -251,6 +348,8 @@ async fn spawn_slot_stream(
 
     let ring_c = ring.clone();
     let preview_pids_c = state.preview_pids.clone();
+    let path_for_skip = path.to_string();
+    let used_hw = hw_backend.is_some();
     let reader_task = tokio::spawn(async move {
         let mut frame_idx: u64 = 0;
         loop {
@@ -259,10 +358,13 @@ async fn spawn_slot_stream(
                 if len < STREAM_RING_CAP {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(8)).await;
+                tokio::time::sleep(Duration::from_millis(6)).await;
             }
             let mut buf = vec![0u8; frame_bytes];
             if stdout.read_exact(&mut buf).await.is_err() {
+                if used_hw && frame_idx == 0 {
+                    mark_hw_skip_path(&path_for_skip);
+                }
                 let mut g = ring_c.lock().await;
                 g.eof = true;
                 g.notify.notify_waiters();
@@ -289,9 +391,67 @@ async fn spawn_slot_stream(
         out_h,
         pid,
         last_pts: start_t,
+        last_packet: None,
         ring,
         reader_task,
     })
+}
+
+async fn run_single_seek_attempt(
+    ffmpeg_bin: &Path,
+    path: &str,
+    try_t: f64,
+    out_w: u32,
+    out_h: u32,
+    hw_backend: Option<&str>,
+) -> Option<Vec<u8>> {
+    let frame_bytes = (out_w as usize) * (out_h as usize) * 3 / 2;
+    let vf = format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p");
+    let mut cmd = create_tokio_command(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
+    if let Some(hw) = hw_backend {
+        cmd.args(["-hwaccel", hw]);
+    }
+    if try_t > 1.5 {
+        let coarse = (try_t - 1.5).max(0.0);
+        let fine = try_t - coarse;
+        cmd.args(["-ss"])
+            .arg(format!("{coarse:.4}"))
+            .args(["-i"])
+            .arg(path)
+            .args(["-ss"])
+            .arg(format!("{fine:.4}"));
+    } else if try_t > 0.01 {
+        cmd.args(["-i"])
+            .arg(path)
+            .args(["-ss"])
+            .arg(format!("{try_t:.4}"));
+    } else {
+        cmd.args(["-i"]).arg(path);
+    }
+    cmd.args([
+        "-an",
+        "-sn",
+        "-frames:v",
+        "1",
+        "-vf",
+        &vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "pipe:1",
+    ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    if let Ok(out) = cmd.output().await {
+        if out.status.success() && out.stdout.len() >= frame_bytes {
+            return Some(out.stdout[..frame_bytes].to_vec());
+        }
+    }
+    None
 }
 
 async fn extract_single_seek_frame(
@@ -300,48 +460,60 @@ async fn extract_single_seek_frame(
     seek_t: f64,
     out_w: u32,
     out_h: u32,
+    hw_backend: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let frame_bytes = (out_w as usize) * (out_h as usize) * 3 / 2;
-    let vf = format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p");
     let attempts: [f64; 2] = if seek_t > 0.25 {
         [seek_t, (seek_t - 0.25).max(0.0)]
     } else {
         [seek_t, 0.0]
     };
 
+    if let Some(hw) = hw_backend {
+        if let Some(yuv) = run_single_seek_attempt(ffmpeg_bin, path, attempts[0], out_w, out_h, Some(hw)).await {
+            return Ok(yuv);
+        }
+        mark_hw_skip_path(path);
+    }
+
     for (idx, try_t) in attempts.iter().enumerate() {
         if idx > 0 && (*try_t - attempts[0]).abs() < 0.01 {
             break;
         }
-        let mut cmd = create_tokio_command(ffmpeg_bin);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-ss"])
-            .arg(format!("{try_t:.4}"))
-            .args(["-i"])
-            .arg(path)
-            .args([
-                "-an",
-                "-sn",
-                "-frames:v",
-                "1",
-                "-vf",
-                &vf,
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "yuv420p",
-                "pipe:1",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        if let Ok(out) = cmd.output().await {
-            if out.status.success() && out.stdout.len() >= frame_bytes {
-                return Ok(out.stdout[..frame_bytes].to_vec());
-            }
+        if let Some(yuv) = run_single_seek_attempt(ffmpeg_bin, path, *try_t, out_w, out_h, None).await {
+            return Ok(yuv);
         }
     }
     Err("Frame preview kosong dari FFmpeg.".to_string())
+}
+
+#[tauri::command]
+pub async fn get_preview_decoder_info(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PreviewDecoderInfo, String> {
+    let selected_encoder = state
+        .selected_encoder
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "libx264".to_string());
+    let backend = match get_ffmpeg_and_ffprobe(&app, &state) {
+        Ok((ffmpeg_bin, _)) => {
+            let ff_c = ffmpeg_bin.clone();
+            let enc_c = selected_encoder.clone();
+            tokio::task::spawn_blocking(move || detect_hw_decode_backend(&ff_c, &enc_c).to_string())
+                .await
+                .unwrap_or_else(|_| "cpu".to_string())
+        }
+        Err(_) => "cpu".to_string(),
+    };
+    let seek_cache_entries = seek_cache().lock().map(|g| g.len()).unwrap_or(0);
+    let active_streams = slot_streams().lock().await.len();
+    Ok(PreviewDecoderInfo {
+        hardware_accelerated: backend != "cpu",
+        backend,
+        seek_cache_entries,
+        active_streams,
+    })
 }
 
 #[tauri::command]
@@ -354,17 +526,41 @@ pub async fn decode_preview_frame(
     is_playing: Option<bool>,
     slot: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
-    if !Path::new(&path).is_file() {
-        return Err("File video tidak ditemukan.".to_string());
-    }
     let (ffmpeg_bin, ffprobe_bin) = get_ffmpeg_and_ffprobe(&app, &state)?;
-    let path_c = path.clone();
-    let fp_c = ffprobe_bin.clone();
-    let dims = tokio::task::spawn_blocking(move || get_cached_dims(&fp_c, &path_c))
-        .await
-        .map_err(|e| format!("Probe dimensi gagal: {e}"))?;
+    let cached_dims = dims_cache().lock().ok().and_then(|g| g.get(&path).cloned());
+    let cached_hw = HW_DECODE_BACKEND.get().map(|s| s.as_str());
 
-    let (out_w, out_h) = compute_even_scaled_size(dims.width, dims.height, max_dim.unwrap_or(640));
+    let (dims, hw_backend_str) = match (cached_dims, cached_hw) {
+        (Some(d), Some(b)) => (d, b),
+        _ => {
+            if !Path::new(&path).is_file() {
+                return Err("File video tidak ditemukan.".to_string());
+            }
+            let selected_encoder = state
+                .selected_encoder
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "libx264".to_string());
+            let path_c = path.clone();
+            let fp_c = ffprobe_bin.clone();
+            let ff_c = ffmpeg_bin.clone();
+            tokio::task::spawn_blocking(move || {
+                let d = get_cached_dims(&fp_c, &path_c);
+                let b = detect_hw_decode_backend(&ff_c, &selected_encoder);
+                (d, b)
+            })
+            .await
+            .map_err(|e| format!("Probe dimensi gagal: {e}"))?
+        }
+    };
+
+    let hw_opt = if should_use_hw_for_path(hw_backend_str, &path) {
+        Some(hw_backend_str)
+    } else {
+        None
+    };
+
+    let (out_w, out_h) = compute_even_scaled_size(dims.width, dims.height, max_dim.unwrap_or(480));
     let safe_t = time_sec.max(0.0).min((dims.duration - 0.04).max(0.0));
     let playing = is_playing.unwrap_or(false);
     let slot_key = slot.unwrap_or_else(|| "A".to_string());
@@ -384,8 +580,8 @@ pub async fn decode_preview_frame(
                 s.path != path
                     || s.out_w != out_w
                     || s.out_h != out_h
-                    || safe_t < s.last_pts - 0.12
-                    || safe_t > s.last_pts + 1.15
+                    || safe_t < s.last_pts - 0.14
+                    || safe_t > s.last_pts + 1.25
             }
             None => true,
         };
@@ -394,14 +590,19 @@ pub async fn decode_preview_frame(
             if let Some(old) = streams.remove(&slot_key) {
                 shutdown_slot_stream(&state, old);
             }
-            let stream = spawn_slot_stream(&state, &ffmpeg_bin, &path, safe_t, out_w, out_h).await?;
+            let stream =
+                spawn_slot_stream(&state, &ffmpeg_bin, &path, safe_t, out_w, out_h, hw_opt).await?;
             streams.insert(slot_key.clone(), stream);
         }
 
-        let ring = streams.get(&slot_key).unwrap().ring.clone();
+        let (ring, last_pkt_opt) = {
+            let s = streams.get(&slot_key).unwrap();
+            (s.ring.clone(), s.last_packet.clone())
+        };
         drop(streams);
 
-        let deadline = Instant::now() + Duration::from_millis(450);
+        let wait_ms = if last_pkt_opt.is_some() { 26 } else { 220 };
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let mut chosen: Option<StreamFrame> = None;
 
         loop {
@@ -409,16 +610,16 @@ pub async fn decode_preview_frame(
                 let mut g = ring.lock().await;
                 let mut picked = None;
                 while let Some(front) = g.frames.front() {
-                    if front.pts_sec + 0.022 < safe_t && g.frames.len() > 1 {
+                    if front.pts_sec + 0.025 < safe_t && g.frames.len() > 1 {
                         g.frames.pop_front();
                     } else {
                         break;
                     }
                 }
                 if let Some(front) = g.frames.front() {
-                    if front.pts_sec <= safe_t + 0.05 || g.eof {
+                    if front.pts_sec <= safe_t + 0.06 || g.eof {
                         picked = g.frames.pop_front();
-                    } else if (front.pts_sec - safe_t).abs() < 0.15 {
+                    } else if (front.pts_sec - safe_t).abs() < 0.2 {
                         picked = Some(StreamFrame {
                             pts_sec: front.pts_sec,
                             yuv: front.yuv.clone(),
@@ -435,20 +636,30 @@ pub async fn decode_preview_frame(
             if eof || Instant::now() >= deadline {
                 break;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(80), notify.notified()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(20), notify.notified()).await;
         }
 
         if let Some(frame) = chosen {
+            let pkt = Arc::new(build_frame_packet(out_w, out_h, frame.pts_sec, &frame.yuv));
             let mut streams = slot_streams().lock().await;
             if let Some(s) = streams.get_mut(&slot_key) {
                 s.last_pts = frame.pts_sec;
+                s.last_packet = Some(pkt.clone());
             }
-            let pkt = build_frame_packet(out_w, out_h, frame.pts_sec, &frame.yuv);
-            return Ok(tauri::ipc::Response::new(pkt));
+            return Ok(tauri::ipc::Response::new((*pkt).clone()));
+        }
+        if let Some(prev_pkt) = last_pkt_opt {
+            return Ok(tauri::ipc::Response::new((*prev_pkt).clone()));
         }
     }
 
-    let yuv = extract_single_seek_frame(&ffmpeg_bin, &path, safe_t, out_w, out_h).await?;
+    let hw_for_seek = if should_use_hw_for_path(hw_backend_str, &path) {
+        Some(hw_backend_str)
+    } else {
+        None
+    };
+    let yuv =
+        extract_single_seek_frame(&ffmpeg_bin, &path, safe_t, out_w, out_h, hw_for_seek).await?;
     let pkt = Arc::new(build_frame_packet(out_w, out_h, safe_t, &yuv));
     put_seek_cached(cache_key, pkt.clone());
     Ok(tauri::ipc::Response::new((*pkt).clone()))
