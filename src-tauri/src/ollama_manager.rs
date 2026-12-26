@@ -1,7 +1,7 @@
 use crate::clip_scorer::{content_word_set, count_focus_hits, extract_focus_terms, jaccard_similarity};
 use crate::env_manager::{
     create_cancel_token, get_storage_root, is_ollama_api_online, purge_ollama_partial_blobs,
-    AppState, CancelToken, OLLAMA_BASE_URL,
+    shared_local_http_client, shared_remote_http_client, AppState, CancelToken, OLLAMA_BASE_URL,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -709,14 +709,11 @@ pub async fn list_installed_models() -> Result<ModelsInventoryResponse, String> 
         });
     }
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client: {e}"))?;
+    let client = shared_local_http_client();
 
     let resp = client
         .get(format!("{OLLAMA_BASE_URL}/api/tags"))
+        .timeout(Duration::from_secs(10))
         .send()
         .await
         .map_err(|e| format!("Gagal mengambil daftar model Ollama: {e}"))?;
@@ -804,17 +801,7 @@ pub async fn pull_model(
         }
     };
 
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3600))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            cleanup_pull_map(&state, &trimmed);
-            return Err(format!("HTTP client error: {e}"));
-        }
-    };
+    let client = shared_local_http_client();
 
     let body = serde_json::json!({
         "name": trimmed,
@@ -838,6 +825,7 @@ pub async fn pull_model(
 
     let req_fut = client
         .post(format!("{OLLAMA_BASE_URL}/api/pull"))
+        .timeout(Duration::from_secs(3600))
         .json(&body)
         .send();
 
@@ -1053,11 +1041,7 @@ pub async fn delete_model(model_name: String) -> Result<(), String> {
         return Err("Nama model tidak valid.".to_string());
     }
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = shared_local_http_client();
 
     let body = serde_json::json!({
         "name": trimmed,
@@ -1066,6 +1050,7 @@ pub async fn delete_model(model_name: String) -> Result<(), String> {
 
     let resp = client
         .delete(format!("{OLLAMA_BASE_URL}/api/delete"))
+        .timeout(Duration::from_secs(30))
         .json(&body)
         .send()
         .await
@@ -1091,11 +1076,7 @@ pub async fn benchmark_ollama_model(model_name: String) -> Result<ModelBenchmark
 
     prepare_gpu_vram_for_model(&trimmed).await;
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = shared_local_http_client();
 
     let low = trimmed.to_lowercase();
     let is_thinking = low.contains("deepseek-r1") || low.contains("qwen3");
@@ -1705,15 +1686,10 @@ pub async fn unload_model(client: &reqwest::Client, model: &str) {
 
 pub async fn unload_all_loaded_models() {
     clear_ollama_model_warm(None);
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-    else {
-        return;
-    };
+    let client = shared_local_http_client();
     let Ok(resp) = client
         .get(format!("{OLLAMA_BASE_URL}/api/ps"))
+        .timeout(Duration::from_secs(3))
         .send()
         .await
     else {
@@ -1756,15 +1732,10 @@ pub async fn prepare_gpu_vram_for_model(target_model: &str) {
     if target_norm.is_empty() {
         return;
     }
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-    else {
-        return;
-    };
+    let client = shared_local_http_client();
     let Ok(resp) = client
         .get(format!("{OLLAMA_BASE_URL}/api/ps"))
+        .timeout(Duration::from_secs(3))
         .send()
         .await
     else {
@@ -1855,20 +1826,14 @@ pub async fn prewarm_ollama_model(target_model: &str, keep_alive: &str) {
     if is_ollama_model_warm(target_model) {
         return;
     }
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(120))
-        .build()
-    else {
-        return;
-    };
+    let client = shared_local_http_client();
     let payload = serde_json::json!({
         "model": target_model,
         "keep_alive": keep_alive
     });
     if let Ok(resp) = client
         .post(format!("{OLLAMA_BASE_URL}/api/generate"))
+        .timeout(Duration::from_secs(120))
         .json(&payload)
         .send()
         .await
@@ -1909,20 +1874,16 @@ pub fn normalize_openai_base_url(raw: &str) -> String {
     }
 }
 
-pub fn build_openai_http_client(base_url: &str, timeout_secs: u64) -> Result<reqwest::Client, String> {
+pub fn build_openai_http_client(base_url: &str, _timeout_secs: u64) -> Result<reqwest::Client, String> {
     let lower = base_url.to_lowercase();
     let is_local = lower.contains("://localhost")
         || lower.contains("://127.0.0.1")
         || lower.contains("://[::1]");
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(timeout_secs));
     if is_local {
-        builder = builder.no_proxy();
+        Ok(shared_local_http_client().clone())
+    } else {
+        Ok(shared_remote_http_client().clone())
     }
-    builder
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client OpenAI/Router: {e}"))
 }
 
 pub fn encode_image_data_url(image_path: &Path) -> Result<String, String> {
@@ -3554,15 +3515,7 @@ pub async fn proofread_subtitle_cues_with_ai(
             Err(_) => return updates,
         }
     } else {
-        match reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(45))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return updates,
-        }
+        shared_local_http_client().clone()
     };
 
     let rules_ctx = if director_rules.trim().is_empty() {

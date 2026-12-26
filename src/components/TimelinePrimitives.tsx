@@ -103,10 +103,28 @@ export function bindRafDrag(
 }
 
 export const LiveTimelineTimecode: React.FC = React.memo(() => {
-  const currentTime = useEditorStore((s) => s.currentTime);
+  const spanRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    const sync = (t: number) => {
+      if (spanRef.current) {
+        spanRef.current.textContent = formatTimecode(t);
+      }
+    };
+    sync(useEditorStore.getState().currentTime);
+    return useEditorStore.subscribe((state, prev) => {
+      if (state.currentTime !== prev.currentTime) {
+        sync(state.currentTime);
+      }
+    });
+  }, []);
+
   return (
-    <span className="font-mono text-[11px] font-semibold tracking-tight text-[#74a8b3]">
-      {formatTimecode(currentTime)}
+    <span
+      ref={spanRef}
+      className="font-mono text-[11px] font-semibold tracking-tight text-[#74a8b3]"
+    >
+      {formatTimecode(useEditorStore.getState().currentTime)}
     </span>
   );
 });
@@ -119,12 +137,30 @@ export interface TimelinePlayheadProps {
 
 export const TimelinePlayhead: React.FC<TimelinePlayheadProps> = React.memo(
   ({ pxPerSecond, onMouseDown, showHead = true }) => {
-    const currentTime = useEditorStore((s) => s.currentTime);
+    const headRef = useRef<HTMLDivElement | null>(null);
+    const pxRef = useRef(pxPerSecond);
+    pxRef.current = pxPerSecond;
+
+    useEffect(() => {
+      const sync = (t: number) => {
+        if (headRef.current) {
+          headRef.current.style.transform = `translate3d(${t * pxRef.current}px, 0, 0)`;
+        }
+      };
+      sync(useEditorStore.getState().currentTime);
+      return useEditorStore.subscribe((state, prev) => {
+        if (state.currentTime !== prev.currentTime) {
+          sync(state.currentTime);
+        }
+      });
+    }, [pxPerSecond]);
+
     return (
       <div
+        ref={headRef}
         onMouseDown={onMouseDown}
         style={{
-          transform: `translate3d(${currentTime * pxPerSecond}px, 0, 0)`,
+          transform: `translate3d(${useEditorStore.getState().currentTime * pxPerSecond}px, 0, 0)`,
         }}
         className="will-change-transform absolute left-0 top-0 bottom-0 z-30 w-4 -ml-2 cursor-ew-resize flex justify-center"
       >
@@ -145,22 +181,28 @@ export interface TimelineAutoFollowProps {
 
 export const TimelineAutoFollow: React.FC<TimelineAutoFollowProps> = React.memo(
   ({ pxPerSecond, scrollRef }) => {
-    const isPlaying = useEditorStore((s) => s.isPlaying);
-    const currentTime = useEditorStore((s) => s.currentTime);
+    const pxRef = useRef(pxPerSecond);
+    pxRef.current = pxPerSecond;
 
     useEffect(() => {
-      if (!isPlaying) return;
-      const el = scrollRef.current;
-      if (!el) return;
-      const x = currentTime * pxPerSecond;
-      const viewStart = el.scrollLeft;
-      const viewEnd = viewStart + el.clientWidth;
-      if (x > viewEnd - 32) {
-        el.scrollLeft = Math.max(0, x - 48);
-      } else if (x < viewStart) {
-        el.scrollLeft = Math.max(0, x - 48);
-      }
-    }, [isPlaying, currentTime, pxPerSecond, scrollRef]);
+      let lastCheckAt = 0;
+      return useEditorStore.subscribe((state, prev) => {
+        if (!state.isPlaying || state.currentTime === prev.currentTime) return;
+        const now = performance.now();
+        if (now - lastCheckAt < 120) return;
+        lastCheckAt = now;
+        const el = scrollRef.current;
+        if (!el) return;
+        const x = state.currentTime * pxRef.current;
+        const viewStart = el.scrollLeft;
+        const viewEnd = viewStart + el.clientWidth;
+        if (x > viewEnd - 32) {
+          el.scrollLeft = Math.max(0, x - 48);
+        } else if (x < viewStart) {
+          el.scrollLeft = Math.max(0, x - 48);
+        }
+      });
+    }, [scrollRef]);
 
     return null;
   }

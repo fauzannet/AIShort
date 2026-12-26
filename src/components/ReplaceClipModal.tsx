@@ -93,6 +93,8 @@ export const ReplaceClipModal: React.FC = () => {
                         <img
                           src={convertFileSrc(cand.thumbnailPath)}
                           alt={cand.shortTag}
+                          loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover"
                         />
                       ) : (

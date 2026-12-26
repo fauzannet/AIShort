@@ -1,6 +1,6 @@
 use crate::env_manager::{
     create_cancel_token, create_std_command, create_tokio_command, get_ffmpeg_and_ffprobe,
-    get_storage_root, kill_pid_tree, AppState, CancelToken,
+    get_storage_root, kill_pid_tree, shared_remote_http_client, AppState, CancelToken,
 };
 use crate::ollama_manager::{
     classify_ai_speed, emit_ai_loading_telemetry, emit_ai_speed_telemetry,
@@ -349,11 +349,7 @@ async fn ensure_whisper_model(
         },
     );
 
-    let client = reqwest::Client::builder()
-        .user_agent("AutoCutShorts/1.0")
-        .connect_timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = shared_remote_http_client();
 
     let send_fut = client.get(&url).send();
     let resp = if let Some(tok) = cancel {
@@ -591,11 +587,7 @@ async fn ensure_whisper_cuda_runtime(
         },
     );
 
-    let client = reqwest::Client::builder()
-        .user_agent("AutoCutShorts/1.0")
-        .connect_timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = shared_remote_http_client();
 
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err("Unduhan modul GPU CUDA dibatalkan.".to_string()),

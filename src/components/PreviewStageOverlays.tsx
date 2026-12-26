@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEditorStore } from "../store/useEditorStore";
 import { formatTimecode } from "../lib/formatters";
@@ -9,6 +9,102 @@ import type {
   TextOverlayClip,
   VisualOverlayCue,
 } from "../types/editor";
+
+const IMAGE_ASPECT_CACHE = new Map<string, number>();
+
+const CroppedVisualImage: React.FC<{
+  src: string;
+  alt: string;
+  cropTop?: number;
+  cropBottom?: number;
+  cropLeft?: number;
+  cropRight?: number;
+}> = React.memo(({ src, alt, cropTop = 0, cropBottom = 0, cropLeft = 0, cropRight = 0 }) => {
+  const [natAr, setNatAr] = useState<number | null>(
+    () => IMAGE_ASPECT_CACHE.get(src) ?? null
+  );
+
+  useEffect(() => {
+    setNatAr(IMAGE_ASPECT_CACHE.get(src) ?? null);
+  }, [src]);
+
+  const ct = Math.max(0, Math.min(45, cropTop)) / 100;
+  const cb = Math.max(0, Math.min(45, cropBottom)) / 100;
+  const cl = Math.max(0, Math.min(45, cropLeft)) / 100;
+  const cr = Math.max(0, Math.min(45, cropRight)) / 100;
+  const hasCrop = ct > 0.001 || cb > 0.001 || cl > 0.001 || cr > 0.001;
+
+  if (!hasCrop) {
+    return (
+      <img
+        src={src}
+        alt={alt}
+        draggable={false}
+        decoding="async"
+        onLoad={(e) => {
+          const nw = e.currentTarget.naturalWidth;
+          const nh = e.currentTarget.naturalHeight;
+          if (nw > 0 && nh > 0) {
+            const ar = nw / nh;
+            IMAGE_ASPECT_CACHE.set(src, ar);
+            setNatAr(ar);
+          }
+        }}
+        className="w-full h-full max-h-full object-contain pointer-events-none"
+      />
+    );
+  }
+
+  let l = cl;
+  let r = cr;
+  let t = ct;
+  let b = cb;
+  if (l + r > 0.85) {
+    const s = 0.85 / (l + r);
+    l *= s;
+    r *= s;
+  }
+  if (t + b > 0.85) {
+    const s = 0.85 / (t + b);
+    t *= s;
+    b *= s;
+  }
+  const visW = Math.max(0.15, 1 - l - r);
+  const visH = Math.max(0.15, 1 - t - b);
+  const croppedAr = (natAr ?? 1) * (visW / visH);
+
+  return (
+    <div
+      style={{ aspectRatio: `${croppedAr.toFixed(4)}` }}
+      className="relative mx-auto w-full max-h-full overflow-hidden pointer-events-none"
+    >
+      <img
+        src={src}
+        alt={alt}
+        draggable={false}
+        decoding="async"
+        onLoad={(e) => {
+          const nw = e.currentTarget.naturalWidth;
+          const nh = e.currentTarget.naturalHeight;
+          if (nw > 0 && nh > 0) {
+            const ar = nw / nh;
+            IMAGE_ASPECT_CACHE.set(src, ar);
+            setNatAr(ar);
+          }
+        }}
+        style={{
+          width: `${(100 / visW).toFixed(3)}%`,
+          height: `${(100 / visH).toFixed(3)}%`,
+          left: `${(-(l / visW) * 100).toFixed(3)}%`,
+          top: `${(-(t / visH) * 100).toFixed(3)}%`,
+          maxWidth: "none",
+          maxHeight: "none",
+        }}
+        className="absolute pointer-events-none"
+      />
+    </div>
+  );
+});
 
 export const ActiveClipStatusPill: React.FC = React.memo(() => {
   const activeClip = useEditorStore((s) => {
@@ -45,20 +141,46 @@ export const PreviewTransportScrubber: React.FC<{
   totalDuration: number;
   onSeek: (val: number) => void;
 }> = React.memo(({ totalDuration, onSeek }) => {
-  const currentTime = useEditorStore((s) => s.currentTime);
+  const timeTextRef = useRef<HTMLSpanElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const durRef = useRef(totalDuration);
+  durRef.current = totalDuration;
+
+  useEffect(() => {
+    const sync = (t: number) => {
+      if (timeTextRef.current) {
+        timeTextRef.current.textContent = formatTimecode(t);
+      }
+      if (inputRef.current) {
+        inputRef.current.value = String(Math.min(t, durRef.current || 1));
+      }
+    };
+    sync(useEditorStore.getState().currentTime);
+    return useEditorStore.subscribe((state, prev) => {
+      if (state.currentTime !== prev.currentTime) {
+        sync(state.currentTime);
+      }
+    });
+  }, [totalDuration]);
+
+  const initialT = useEditorStore.getState().currentTime;
+
   return (
     <>
       <span className="font-mono text-xs text-zinc-300 shrink-0 w-28">
-        <span className="text-[#8dbec7]">{formatTimecode(currentTime)}</span> /{" "}
-        {formatTimecode(totalDuration)}
+        <span ref={timeTextRef} className="text-[#8dbec7]">
+          {formatTimecode(initialT)}
+        </span>{" "}
+        / {formatTimecode(totalDuration)}
       </span>
 
       <input
+        ref={inputRef}
         type="range"
         min={0}
         max={totalDuration || 1}
         step={0.05}
-        value={Math.min(currentTime, totalDuration || 1)}
+        defaultValue={Math.min(initialT, totalDuration || 1)}
         onChange={(e) => onSeek(parseFloat(e.target.value))}
         disabled={totalDuration <= 0}
         className="flex-1 accent-[#5a9ca8] cursor-pointer"
@@ -80,6 +202,11 @@ export interface PreviewStageOverlaysProps {
   selectedSubtitleId: string | null;
   onVisualDrag: (e: React.MouseEvent, vc: VisualOverlayCue) => void;
   onVisualResize: (e: React.MouseEvent, vc: VisualOverlayCue) => void;
+  onVisualCropEdge: (
+    e: React.MouseEvent,
+    vc: VisualOverlayCue,
+    edge: "top" | "bottom" | "left" | "right"
+  ) => void;
   onTextDrag: (e: React.MouseEvent, tc: TextOverlayClip) => void;
   onTextResize: (e: React.MouseEvent, tc: TextOverlayClip) => void;
   onSubtitleDrag: (e: React.MouseEvent, cueId: string) => void;
@@ -99,6 +226,7 @@ export const PreviewStageOverlays: React.FC<PreviewStageOverlaysProps> = React.m
     selectedSubtitleId,
     onVisualDrag,
     onVisualResize,
+    onVisualCropEdge,
     onTextDrag,
     onTextResize,
     onSubtitleDrag,
@@ -187,11 +315,13 @@ export const PreviewStageOverlays: React.FC<PreviewStageOverlaysProps> = React.m
               }`}
             >
               {vc.activePath ? (
-                <img
+                <CroppedVisualImage
                   src={convertFileSrc(vc.activePath)}
                   alt={vc.keyword}
-                  draggable={false}
-                  className="w-full h-full max-h-full object-contain pointer-events-none"
+                  cropTop={vc.cropTop}
+                  cropBottom={vc.cropBottom}
+                  cropLeft={vc.cropLeft}
+                  cropRight={vc.cropRight}
                 />
               ) : (
                 <div className="flex flex-col items-center justify-center rounded border border-dashed border-[#5a9ca8]/70 bg-black/75 px-3 py-4 text-center text-[11px] text-[#8dbec7] pointer-events-none">
@@ -202,6 +332,30 @@ export const PreviewStageOverlays: React.FC<PreviewStageOverlaysProps> = React.m
                     Cari / pilih gambar di panel kanan
                   </span>
                 </div>
+              )}
+              {isVisSel && vc.activePath && (
+                <>
+                  <div
+                    onMouseDown={(e) => onVisualCropEdge(e, vc, "top")}
+                    title="Seret untuk crop sisi atas"
+                    className="absolute -top-1 left-1/2 -translate-x-1/2 h-1.5 w-7 rounded-full border border-[#0b0d0e] bg-[#8dbec7] cursor-ns-resize shadow"
+                  />
+                  <div
+                    onMouseDown={(e) => onVisualCropEdge(e, vc, "bottom")}
+                    title="Seret untuk crop sisi bawah"
+                    className="absolute -bottom-1 left-1/2 -translate-x-1/2 h-1.5 w-7 rounded-full border border-[#0b0d0e] bg-[#8dbec7] cursor-ns-resize shadow"
+                  />
+                  <div
+                    onMouseDown={(e) => onVisualCropEdge(e, vc, "left")}
+                    title="Seret untuk crop sisi kiri"
+                    className="absolute top-1/2 -left-1 -translate-y-1/2 w-1.5 h-7 rounded-full border border-[#0b0d0e] bg-[#8dbec7] cursor-ew-resize shadow"
+                  />
+                  <div
+                    onMouseDown={(e) => onVisualCropEdge(e, vc, "right")}
+                    title="Seret untuk crop sisi kanan"
+                    className="absolute top-1/2 -right-1 -translate-y-1/2 w-1.5 h-7 rounded-full border border-[#0b0d0e] bg-[#8dbec7] cursor-ew-resize shadow"
+                  />
+                </>
               )}
               {isVisSel && (
                 <div

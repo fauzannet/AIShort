@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Emitter, State};
@@ -103,9 +103,11 @@ pub fn compute_clip_segment_hash(
     aspect_ratio: Option<&str>,
     target_fps: u32,
     next_fade_dur: f64,
+    encoder: &str,
 ) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    fnv1a_str(&mut h, "v2_clip_seg");
+    fnv1a_str(&mut h, "v3_clip_seg");
+    fnv1a_str(&mut h, encoder);
     fnv1a_str(&mut h, scale_mode);
     fnv1a_str(&mut h, aspect_ratio.unwrap_or("9:16"));
     fnv1a_update(&mut h, &target_fps.to_le_bytes());
@@ -234,6 +236,7 @@ fn count_cached_clips(
     aspect_ratio: Option<&str>,
     target_fps: u32,
     transition_mode: Option<&str>,
+    encoder: &str,
 ) -> usize {
     let transitions = resolve_boundary_transitions(clips, transition_mode);
     let mut hits = 0usize;
@@ -243,7 +246,14 @@ fn count_cached_clips(
         } else {
             0.0
         };
-        let ch = compute_clip_segment_hash(clip, scale_mode, aspect_ratio, target_fps, next_fade);
+        let ch = compute_clip_segment_hash(
+            clip,
+            scale_mode,
+            aspect_ratio,
+            target_fps,
+            next_fade,
+            encoder,
+        );
         if is_valid_cached_mp4(&dir.join(format!("clip_{ch}.mp4"))) {
             hits += 1;
         }
@@ -329,6 +339,11 @@ pub async fn get_render_cache_status(
     let file_path = dir.join(format!("base_{hash_key}.mp4"));
     let cached_bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
     let base_cached = is_valid_cached_mp4(&file_path);
+    let primary_encoder = state
+        .selected_encoder
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "libx264".to_string());
     let cached_clip_count = if base_cached {
         request.clips.len()
     } else {
@@ -339,6 +354,7 @@ pub async fn get_render_cache_status(
             request.aspect_ratio.as_deref(),
             target_fps,
             request.transition_mode.as_deref(),
+            &primary_encoder,
         )
     };
     let (total_cache_files, total_cache_bytes) = scan_render_cache_totals(&dir);
@@ -589,13 +605,14 @@ async fn stitch_cached_segments(
     total_duration: f64,
     target_fps: u32,
     encoder: &str,
+    allow_stream_copy: bool,
     out_file: &Path,
     cancel: &CancelToken,
     hash_key: &str,
 ) -> Result<(), String> {
     let has_any_xfade = boundary_transitions.iter().any(|t| t.is_some());
 
-    if !has_any_xfade {
+    if !has_any_xfade && allow_stream_copy {
         let list_path = dir.join(format!("concat_{hash_key}.txt"));
         let mut lines = String::new();
         for p in clip_paths {
@@ -833,6 +850,7 @@ pub async fn prerender_timeline_cache(
 
     let sem = Arc::new(Semaphore::new(2));
     let completed = Arc::new(AtomicUsize::new(0));
+    let had_mixed_encoder = Arc::new(AtomicBool::new(false));
     let mut keep_set: HashSet<PathBuf> = HashSet::new();
 
     let clip_jobs = request.clips.iter().enumerate().map(|(i, clip)| {
@@ -847,6 +865,7 @@ pub async fn prerender_timeline_cache(
         let hash_c = hash_key.clone();
         let sem_c = sem.clone();
         let done_c = completed.clone();
+        let mixed_c = had_mixed_encoder.clone();
         let next_fade = if i + 1 < n_clips {
             boundary_transitions[i + 1].map(|(_, d)| d).unwrap_or(0.0)
         } else {
@@ -863,6 +882,7 @@ pub async fn prerender_timeline_cache(
                 aspect_c.as_deref(),
                 target_fps,
                 next_fade,
+                &enc_c,
             );
             let seg_path = dir_c.join(format!("clip_{seg_hash}.mp4"));
             if is_valid_cached_mp4(&seg_path) {
@@ -910,7 +930,18 @@ pub async fn prerender_timeline_cache(
             )
             .await;
 
+            let mut final_seg_path = seg_path;
             if seg_res.is_err() && !cancel_c.is_cancelled() && enc_c != "libx264" {
+                mixed_c.store(true, Ordering::SeqCst);
+                let cpu_hash = compute_clip_segment_hash(
+                    &clip_c,
+                    &scale_c,
+                    aspect_c.as_deref(),
+                    target_fps,
+                    next_fade,
+                    "libx264",
+                );
+                final_seg_path = dir_c.join(format!("clip_{cpu_hash}.mp4"));
                 render_single_clip_segment(
                     &app_c,
                     &ff_c,
@@ -933,10 +964,10 @@ pub async fn prerender_timeline_cache(
                 seg_res?;
             }
 
-            if seg_path.exists() {
-                let _ = fs::remove_file(&seg_path);
+            if final_seg_path.exists() {
+                let _ = fs::remove_file(&final_seg_path);
             }
-            fs::rename(&tmp_seg, &seg_path)
+            fs::rename(&tmp_seg, &final_seg_path)
                 .map_err(|e| format!("Gagal menyimpan segmen cache klip {}: {e}", i + 1))?;
             let c_done = done_c.fetch_add(1, Ordering::SeqCst) + 1;
             let pct = ((c_done as f64) / (n_clips.max(1) as f64) * 80.0).clamp(0.0, 80.0);
@@ -949,7 +980,7 @@ pub async fn prerender_timeline_cache(
                     hash_key: hash_c,
                 },
             );
-            Ok((i, seg_path))
+            Ok((i, final_seg_path))
         }
     });
 
@@ -965,6 +996,7 @@ pub async fn prerender_timeline_cache(
         clip_paths.push(p);
     }
     let active_encoder = primary_encoder.clone();
+    let allow_stream_copy = !had_mixed_encoder.load(Ordering::SeqCst);
 
     let tmp_base = dir.join(format!("base_{hash_key}.part.mp4"));
     let stitch_res = stitch_cached_segments(
@@ -977,6 +1009,7 @@ pub async fn prerender_timeline_cache(
         request.total_duration,
         target_fps,
         &active_encoder,
+        allow_stream_copy,
         &tmp_base,
         &cancel,
         &hash_key,
@@ -994,6 +1027,7 @@ pub async fn prerender_timeline_cache(
             request.total_duration,
             target_fps,
             "libx264",
+            false,
             &tmp_base,
             &cancel,
             &hash_key,

@@ -442,6 +442,10 @@ export interface VisualOverlayCue {
   xPct: number;
   yPct: number;
   widthPct: number;
+  cropTop?: number;
+  cropBottom?: number;
+  cropLeft?: number;
+  cropRight?: number;
   animMode: VisualAnimMode;
   sfxType: SfxKind;
   sfxClipId?: string | null;

@@ -59,6 +59,7 @@ import {
   type FilterCategory,
 } from "../lib/filters";
 import { TransitionMiniPreview } from "./TransitionMiniPreview";
+import filterPreviewFallbackImg from "../assets/transition-a.jpg";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "webm", "m4v"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "aac", "m4a", "ogg", "flac"]);
@@ -83,14 +84,27 @@ function getExt(filePath: string): string {
   return parts.length > 1 ? parts[parts.length - 1].toLowerCase() : "";
 }
 
-const LivePlayheadBadge: React.FC = () => {
-  const t = useEditorStore((s) => s.currentTime);
+const LivePlayheadBadge: React.FC = React.memo(() => {
+  const spanRef = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    const sync = (t: number) => {
+      if (spanRef.current) {
+        spanRef.current.textContent = `@${t.toFixed(1)}s`;
+      }
+    };
+    sync(useEditorStore.getState().currentTime);
+    return useEditorStore.subscribe((state, prev) => {
+      if (state.currentTime !== prev.currentTime) {
+        sync(state.currentTime);
+      }
+    });
+  }, []);
   return (
-    <span className="font-mono text-[10px] text-[#8dbec7]">
-      @{t.toFixed(1)}s
+    <span ref={spanRef} className="font-mono text-[10px] text-[#8dbec7]">
+      @{useEditorStore.getState().currentTime.toFixed(1)}s
     </span>
   );
-};
+});
 
 function foldAccentsLower(raw: string): string {
   return raw
@@ -970,6 +984,8 @@ export const LeftMediaPanel: React.FC = () => {
                           <img
                             src={convertFileSrc(video.thumbnailPath)}
                             alt={video.name}
+                            loading="lazy"
+                            decoding="async"
                             onError={(e) => {
                               e.currentTarget.style.display = "none";
                             }}
@@ -1095,6 +1111,8 @@ export const LeftMediaPanel: React.FC = () => {
                           <img
                             src={convertFileSrc(video.thumbnailPath)}
                             alt={video.name}
+                            loading="lazy"
+                            decoding="async"
                             onError={(e) => {
                               e.currentTarget.style.display = "none";
                             }}
@@ -2020,6 +2038,8 @@ export const LeftMediaPanel: React.FC = () => {
                         <img
                           src={convertFileSrc(vc.activePath)}
                           alt={vc.keyword}
+                          loading="lazy"
+                          decoding="async"
                           className="h-9 w-9 rounded object-cover shrink-0 bg-black"
                         />
                       ) : (
@@ -2380,7 +2400,7 @@ export const LeftMediaPanel: React.FC = () => {
                   : filterDefaultIntensity;
                 const thumbSrc = targetFilterClip?.thumbnailPath
                   ? convertFileSrc(targetFilterClip.thumbnailPath)
-                  : "/transition-a.jpg";
+                  : filterPreviewFallbackImg;
 
                 return (
                   <button
@@ -2405,6 +2425,12 @@ export const LeftMediaPanel: React.FC = () => {
                         src={thumbSrc}
                         alt={spec.name}
                         loading="lazy"
+                        decoding="async"
+                        onError={(e) => {
+                          if (e.currentTarget.src !== filterPreviewFallbackImg) {
+                            e.currentTarget.src = filterPreviewFallbackImg;
+                          }
+                        }}
                         style={{ filter: buildCssFilterString(spec.id, 1) }}
                         className="h-full w-full object-cover"
                       />

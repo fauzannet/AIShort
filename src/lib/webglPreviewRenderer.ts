@@ -235,15 +235,30 @@ void main() {
   float extraZoomA = 1.0;
   float extraZoomB = 1.0;
 
-  if (u_transMode == 6 && u_hasB == 1 && p > 0.001) {
+  if (u_transMode == 9 && u_hasB == 1 && p > 0.001) {
     shiftA = vec2(p, 0.0);
     shiftB = vec2(p - 1.0, 0.0);
-  } else if (u_transMode == 7 && u_hasB == 1 && p > 0.001) {
-    extraZoomA = 1.0 + p * 0.35;
-    extraZoomB = 1.35 - p * 0.35;
+  } else if (u_transMode == 10 && u_hasB == 1 && p > 0.001) {
+    shiftA = vec2(-p, 0.0);
+    shiftB = vec2(1.0 - p, 0.0);
+  } else if (u_transMode == 11 && u_hasB == 1 && p > 0.001) {
+    shiftA = vec2(0.0, p);
+    shiftB = vec2(0.0, p - 1.0);
+  } else if (u_transMode == 12 && u_hasB == 1 && p > 0.001) {
+    shiftA = vec2(0.0, -p);
+    shiftB = vec2(0.0, 1.0 - p);
+  } else if (u_transMode == 13 && u_hasB == 1 && p > 0.001) {
+    extraZoomA = 1.0 + p * 0.38;
+    extraZoomB = 1.38 - p * 0.38;
   }
 
-  vec2 uvA = computeMediaUv(uv, u_srcResA, u_zoomA * extraZoomA, u_panA, u_flipA, u_rotA, shiftA);
+  vec2 uvSample = uv;
+  if (u_transMode == 17 && u_hasB == 1 && p > 0.001) {
+    float blocks = max(6.0, 48.0 * (1.0 - sin(p * 3.14159265) * 0.85));
+    uvSample = floor(uv * blocks) / blocks;
+  }
+
+  vec2 uvA = computeMediaUv(uvSample, u_srcResA, u_zoomA * extraZoomA, u_panA, u_flipA, u_rotA, shiftA);
   vec3 colA = applyColorPreset(sampleSlot(u_modeA, u_rgbaA, u_yA, u_uA, u_vA, uvA), u_presetA, u_intensityA);
 
   if (u_hasB == 0 || p <= 0.001 || u_transMode == 0) {
@@ -251,11 +266,11 @@ void main() {
     return;
   }
 
-  vec2 uvB = computeMediaUv(uv, u_srcResB, u_zoomB * extraZoomB, u_panB, u_flipB, u_rotB, shiftB);
+  vec2 uvB = computeMediaUv(uvSample, u_srcResB, u_zoomB * extraZoomB, u_panB, u_flipB, u_rotB, shiftB);
   vec3 colB = applyColorPreset(sampleSlot(u_modeB, u_rgbaB, u_yB, u_uB, u_vB, uvB), u_presetB, u_intensityB);
 
   vec3 finalCol = colA;
-  if (u_transMode == 1 || u_transMode == 7) {
+  if (u_transMode == 1 || u_transMode == 13 || u_transMode == 17) {
     finalCol = mix(colA, colB, p);
   } else if (u_transMode == 2) {
     if (p < 0.5) {
@@ -273,9 +288,30 @@ void main() {
     float bwAmt = sin(p * 3.14159265);
     finalCol = mix(mixed, vec3(g), bwAmt * 0.9);
   } else if (u_transMode == 5) {
-    finalCol = uv.x < p ? colB : colA;
+    finalCol = uv.x > (1.0 - p) ? colB : colA;
   } else if (u_transMode == 6) {
+    finalCol = uv.x < p ? colB : colA;
+  } else if (u_transMode == 7) {
+    finalCol = uv.y > (1.0 - p) ? colB : colA;
+  } else if (u_transMode == 8) {
+    finalCol = uv.y < p ? colB : colA;
+  } else if (u_transMode == 9) {
     finalCol = uv.x < (1.0 - p) ? colA : colB;
+  } else if (u_transMode == 10) {
+    finalCol = uv.x > p ? colA : colB;
+  } else if (u_transMode == 11) {
+    finalCol = uv.y < (1.0 - p) ? colA : colB;
+  } else if (u_transMode == 12) {
+    finalCol = uv.y > p ? colA : colB;
+  } else if (u_transMode == 14) {
+    float d = length(uv - vec2(0.5)) * 1.4142;
+    finalCol = d < p ? colB : colA;
+  } else if (u_transMode == 15) {
+    float d = length(uv - vec2(0.5)) * 1.4142;
+    finalCol = d < (1.0 - p) ? colA : colB;
+  } else if (u_transMode == 16) {
+    float diag = (uv.x + uv.y) * 0.5;
+    finalCol = diag < p ? colB : colA;
   } else {
     finalCol = mix(colA, colB, p);
   }
@@ -288,26 +324,73 @@ function presetToIndex(p: ColorPreset): number {
 }
 
 function transitionToIndex(id: string): number {
-  switch (id) {
+  switch (id.trim().toLowerCase()) {
     case "cut":
       return 0;
+    case "fadeblack":
     case "fade_black":
     case "dip_black":
       return 2;
+    case "fadewhite":
     case "flash_white":
     case "white_flash":
       return 3;
+    case "fadegrays":
     case "bw_fade":
       return 4;
+    case "wipeleft":
     case "wipe_left":
-    case "wipe_right":
+    case "hlslice":
+    case "hlwind":
       return 5;
-    case "slide_left":
-    case "slide_right":
+    case "wiperight":
+    case "wipe_right":
       return 6;
+    case "wipeup":
+    case "vuslice":
+      return 7;
+    case "wipedown":
+      return 8;
+    case "slide":
+    case "slideleft":
+    case "slide_left":
+    case "smoothleft":
+    case "coverleft":
+    case "revealleft":
+    case "squeezeh":
+      return 9;
+    case "slideright":
+    case "slide_right":
+    case "smoothright":
+    case "coverright":
+    case "revealright":
+      return 10;
+    case "slideup":
+    case "smoothup":
+    case "squeezev":
+      return 11;
+    case "slidedown":
+    case "smoothdown":
+      return 12;
+    case "zoom":
+    case "zoomin":
     case "zoom_in":
     case "zoom_out":
-      return 7;
+    case "hblur":
+      return 13;
+    case "circleopen":
+    case "circlecrop":
+    case "horzopen":
+    case "vertopen":
+      return 14;
+    case "circleclose":
+    case "radial":
+      return 15;
+    case "diagtl":
+    case "diagbr":
+      return 16;
+    case "pixelize":
+      return 17;
     default:
       return 1;
   }
@@ -333,9 +416,49 @@ export class WebglPreviewRenderer {
   private hasB = false;
   private fallback2dPacketA: DecodedPreviewPacket | null = null;
   private fallback2dPacketB: DecodedPreviewPacket | null = null;
+  private contextLost = false;
+  private onContextLostCb: (() => void) | null = null;
+  private onContextRestoredCb: (() => void) | null = null;
+  private handleLostBound: (e: Event) => void;
+  private handleRestoredBound: () => void;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    callbacks?: {
+      onContextLost?: () => void;
+      onContextRestored?: () => void;
+    }
+  ) {
     this.canvas = canvas;
+    this.onContextLostCb = callbacks?.onContextLost ?? null;
+    this.onContextRestoredCb = callbacks?.onContextRestored ?? null;
+    this.handleLostBound = (e: Event) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this.hasA = false;
+      this.hasB = false;
+      this.texAllocA = [0, 0];
+      this.texAllocB = [0, 0];
+      this.onContextLostCb?.();
+    };
+    this.handleRestoredBound = () => {
+      this.contextLost = false;
+      this.gl = null;
+      this.program = null;
+      this.vao = null;
+      this.texA = null;
+      this.texB = null;
+      this.texRgbaA = null;
+      this.texRgbaB = null;
+      this.texAllocA = [0, 0];
+      this.texAllocB = [0, 0];
+      this.hasA = false;
+      this.hasB = false;
+      this.initGl();
+      this.onContextRestoredCb?.();
+    };
+    this.canvas.addEventListener("webglcontextlost", this.handleLostBound);
+    this.canvas.addEventListener("webglcontextrestored", this.handleRestoredBound);
     this.initGl();
   }
 
@@ -347,6 +470,17 @@ export class WebglPreviewRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([0, 0, 0, 255])
+    );
     return tex;
   }
 
@@ -465,7 +599,19 @@ export class WebglPreviewRenderer {
   }
 
   public isWebGL2(): boolean {
-    return this.gl !== null && this.program !== null;
+    return !this.contextLost && this.gl !== null && !this.gl.isContextLost() && this.program !== null;
+  }
+
+  public isContextLost(): boolean {
+    return this.contextLost || (this.gl !== null && this.gl.isContextLost());
+  }
+
+  public hasActiveFrame(): boolean {
+    return this.hasA;
+  }
+
+  public isUsingYuvSlotA(): boolean {
+    return this.hasA && this.modeA === 0;
   }
 
   public uploadFrame(slot: "A" | "B", pkt: DecodedPreviewPacket): void {
@@ -475,7 +621,10 @@ export class WebglPreviewRenderer {
       this.fallback2dPacketB = pkt;
     }
     const gl = this.gl;
-    if (!gl) return;
+    if (!gl || this.contextLost || gl.isContextLost()) {
+      this.contextLost = true;
+      return;
+    }
     const textures = slot === "A" ? this.texA : this.texB;
     if (!textures) return;
 
@@ -552,7 +701,10 @@ export class WebglPreviewRenderer {
       return "pending";
     }
     const gl = this.gl;
-    if (!gl) return "error";
+    if (!gl || this.contextLost || gl.isContextLost()) {
+      this.contextLost = true;
+      return "error";
+    }
     const tex = slot === "A" ? this.texRgbaA : this.texRgbaB;
     if (!tex) return "error";
 
@@ -566,6 +718,12 @@ export class WebglPreviewRenderer {
         gl.UNSIGNED_BYTE,
         video
       );
+      if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) {
+        if (gl.isContextLost()) {
+          this.contextLost = true;
+        }
+        return "error";
+      }
     } catch {
       return "error";
     }
@@ -624,8 +782,23 @@ export class WebglPreviewRenderer {
   ): void {
     const gl = this.gl;
     const prog = this.program;
-    if (!gl || !prog || !this.vao || !this.texA || !this.texB || !this.texRgbaA || !this.texRgbaB) {
-      this.renderFallback2d();
+    if (
+      !gl ||
+      this.contextLost ||
+      gl.isContextLost() ||
+      !prog ||
+      !this.vao ||
+      !this.texA ||
+      !this.texB ||
+      !this.texRgbaA ||
+      !this.texRgbaB
+    ) {
+      if (gl && gl.isContextLost()) {
+        this.contextLost = true;
+      }
+      if (!this.gl) {
+        this.renderFallback2d();
+      }
       return;
     }
 
@@ -725,18 +898,24 @@ export class WebglPreviewRenderer {
   }
 
   public dispose(): void {
+    this.canvas.removeEventListener("webglcontextlost", this.handleLostBound);
+    this.canvas.removeEventListener("webglcontextrestored", this.handleRestoredBound);
     const gl = this.gl;
     if (!gl) return;
-    for (const tex of [
-      ...(this.texA ?? []),
-      ...(this.texB ?? []),
-      ...(this.texRgbaA ? [this.texRgbaA] : []),
-      ...(this.texRgbaB ? [this.texRgbaB] : []),
-    ]) {
-      gl.deleteTexture(tex);
+    if (!gl.isContextLost()) {
+      for (const tex of [
+        ...(this.texA ?? []),
+        ...(this.texB ?? []),
+        ...(this.texRgbaA ? [this.texRgbaA] : []),
+        ...(this.texRgbaB ? [this.texRgbaB] : []),
+      ]) {
+        gl.deleteTexture(tex);
+      }
+      if (this.vao) gl.deleteVertexArray(this.vao);
+      if (this.program) gl.deleteProgram(this.program);
     }
-    if (this.vao) gl.deleteVertexArray(this.vao);
-    if (this.program) gl.deleteProgram(this.program);
     this.gl = null;
+    this.program = null;
+    this.vao = null;
   }
 }

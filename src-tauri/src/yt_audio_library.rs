@@ -1,5 +1,8 @@
 use crate::audio_dsp::extract_audio_waveform_and_beats;
-use crate::env_manager::{create_std_command, get_ffmpeg_and_ffprobe, get_storage_root, AppState};
+use crate::env_manager::{
+    create_std_command, get_ffmpeg_and_ffprobe, get_storage_root, shared_remote_http_client,
+    AppState,
+};
 use crate::video_engine::MasterAudioAsset;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -636,13 +639,7 @@ pub async fn search_yt_audio_library_online(
     let storage_root = get_storage_root(&app, &state)?;
     let dir = yt_audio_dir(&storage_root);
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .tcp_nodelay(true)
-        .user_agent("AIShort-AudioLibrary/1.4")
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client: {e}"))?;
+    let client = shared_remote_http_client().clone();
 
     let search_expr = format!(
         "({}) AND (\"YouTube Audio Library\" OR \"Audio Library\" OR \"No Copyright Music\" OR \"Royalty Free\") AND mediatype:audio",
@@ -655,6 +652,7 @@ pub async fn search_yt_audio_library_online(
 
     let resp = client
         .get(&url)
+        .timeout(Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| format!("Gagal mencari Audio Library online: {e}"))?;
@@ -801,16 +799,11 @@ pub async fn download_yt_audio_track(
     let dest = track_file_path(&dir, &safe_id);
 
     if !dest.is_file() || fs::metadata(&dest).map(|m| m.len() <= 10_000).unwrap_or(true) {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(12))
-            .timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .user_agent("AIShort-AudioLibrary/1.4")
-            .build()
-            .map_err(|e| format!("Gagal membuat HTTP client: {e}"))?;
+        let client = shared_remote_http_client();
 
         let resp = client
             .get(&download_url)
+            .timeout(Duration::from_secs(90))
             .send()
             .await
             .map_err(|e| format!("Gagal mengunduh \"{}\": {e}", title))?;

@@ -19,6 +19,65 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
 
+static SHARED_LOCAL_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_REMOTE_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_BROWSER_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_HTTP1_DOWNLOAD: OnceLock<reqwest::Client> = OnceLock::new();
+
+pub fn shared_local_http_client() -> &'static reqwest::Client {
+    SHARED_LOCAL_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub fn shared_remote_http_client() -> &'static reqwest::Client {
+    SHARED_REMOTE_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("AIShort/1.4")
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub fn shared_browser_http_client() -> &'static reqwest::Client {
+    SHARED_BROWSER_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(8)
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub fn shared_http1_download_client() -> &'static reqwest::Client {
+    SHARED_HTTP1_DOWNLOAD.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("AIShort-Updater/1.4")
+            .http1_only()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(8)
+            .connect_timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 pub struct AppState {
     pub ollama_child: Mutex<Option<Child>>,
     pub ffmpeg_path: Mutex<Option<PathBuf>>,
@@ -572,7 +631,7 @@ pub fn get_ffmpeg_and_ffprobe(
 }
 
 #[cfg(unix)]
-fn make_executable(path: &Path) {
+pub fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = fs::metadata(path) {
         let mut perms = meta.permissions();
@@ -582,7 +641,7 @@ fn make_executable(path: &Path) {
 }
 
 #[cfg(not(unix))]
-fn make_executable(_path: &Path) {}
+pub fn make_executable(_path: &Path) {}
 
 async fn download_file_with_progress(
     app: &AppHandle,
@@ -599,13 +658,12 @@ async fn download_file_with_progress(
         fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat direktori: {e}"))?;
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent("AutoCut-AI-Shorts/0.1")
-        .timeout(Duration::from_secs(900))
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client: {e}"))?;
+    let client = shared_remote_http_client();
 
-    let send_fut = client.get(url).send();
+    let send_fut = client
+        .get(url)
+        .timeout(Duration::from_secs(900))
+        .send();
     let response = if let Some(tok) = cancel {
         tokio::select! {
             _ = tok.cancelled() => return Err(format!("Unduhan {label} dibatalkan.")),
@@ -785,14 +843,13 @@ async fn install_ffmpeg_to_appdata(
 }
 
 pub async fn is_ollama_api_online() -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
+    let client = shared_local_http_client();
+    match client
+        .get(format!("{OLLAMA_BASE_URL}/api/version"))
         .timeout(Duration::from_millis(1500))
-        .build()
-    else {
-        return false;
-    };
-    match client.get(format!("{OLLAMA_BASE_URL}/api/version")).send().await {
+        .send()
+        .await
+    {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
     }
@@ -961,11 +1018,7 @@ pub async fn ensure_ollama_daemon_running(
 }
 
 async fn resolve_ollama_download_url() -> Result<(String, String), String> {
-    let client = reqwest::Client::builder()
-        .user_agent("AutoCut-AI-Shorts/0.1")
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = shared_remote_http_client();
 
     let target_candidates: Vec<&str> = if cfg!(target_os = "windows") {
         if cfg!(target_arch = "aarch64") {
@@ -983,6 +1036,7 @@ async fn resolve_ollama_download_url() -> Result<(String, String), String> {
 
     if let Ok(resp) = client
         .get("https://api.github.com/repos/ollama/ollama/releases/latest")
+        .timeout(Duration::from_secs(15))
         .send()
         .await
     {

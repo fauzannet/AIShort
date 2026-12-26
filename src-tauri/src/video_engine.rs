@@ -6,7 +6,8 @@ use crate::clip_scorer::{
 use crate::env_manager::{
     create_cancel_token, create_std_command, create_tokio_command, ensure_ollama_daemon_running,
     ffmpeg_fps_mode_flag, get_ffmpeg_and_ffprobe, get_storage_root, is_ollama_api_online,
-    kill_pid_tree, resolve_ollama_binary, shutdown_whisper_daemon, AppState, CancelToken,
+    kill_pid_tree, resolve_ollama_binary, shared_local_http_client, shutdown_whisper_daemon,
+    AppState, CancelToken,
 };
 use crate::export_filters::{
     build_timeline_base_video_filters, encoder_args_for, escape_drawtext_text,
@@ -2375,14 +2376,7 @@ pub async fn auto_generate_cut(
     }
 
     let ollama_http_client = if !use_vision_openai || !use_director_openai {
-        Some(
-            reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(600))
-                .build()
-                .map_err(|e| format!("HTTP client error: {e}"))?,
-        )
+        Some(shared_local_http_client().clone())
     } else {
         None
     };
@@ -3123,14 +3117,37 @@ async fn run_ffmpeg_export_attempt(
             let fade_out_st = (vis_dur - fade_d).max(fade_d);
             let scaled_label = format!("[vis_s{vi}]");
             let anim = vc.anim_mode.as_str();
+            let mut ct = vc.crop_top.unwrap_or(0.0).clamp(0.0, 45.0) / 100.0;
+            let mut cb = vc.crop_bottom.unwrap_or(0.0).clamp(0.0, 45.0) / 100.0;
+            let mut cl = vc.crop_left.unwrap_or(0.0).clamp(0.0, 45.0) / 100.0;
+            let mut cr = vc.crop_right.unwrap_or(0.0).clamp(0.0, 45.0) / 100.0;
+            if cl + cr > 0.85 {
+                let s = 0.85 / (cl + cr);
+                cl *= s;
+                cr *= s;
+            }
+            if ct + cb > 0.85 {
+                let s = 0.85 / (ct + cb);
+                ct *= s;
+                cb *= s;
+            }
+            let crop_prefix = if ct > 0.001 || cb > 0.001 || cl > 0.001 || cr > 0.001 {
+                let vw = (1.0 - cl - cr).clamp(0.15, 1.0);
+                let vh = (1.0 - ct - cb).clamp(0.15, 1.0);
+                format!(
+                    "crop=max(2\\,trunc(iw*{vw:.4}/2)*2):max(2\\,trunc(ih*{vh:.4}/2)*2):trunc(iw*{cl:.4}):trunc(ih*{ct:.4}),"
+                )
+            } else {
+                String::new()
+            };
 
             if anim == "none" {
                 filter_parts.push(format!(
-                    "[{in_idx}:v]scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba{scaled_label}"
+                    "[{in_idx}:v]{crop_prefix}scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba{scaled_label}"
                 ));
             } else {
                 filter_parts.push(format!(
-                    "[{in_idx}:v]scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba,loop=loop=-1:size=1:start=0,fps={target_fps},trim=duration={vis_dur:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d={fade_d:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}:alpha=1,setpts=PTS+{ts:.4}/TB{scaled_label}"
+                    "[{in_idx}:v]{crop_prefix}scale={target_w}:{max_vis_h}:force_original_aspect_ratio=decrease:flags=bicubic,format=rgba,loop=loop=-1:size=1:start=0,fps={target_fps},trim=duration={vis_dur:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d={fade_d:.3}:alpha=1,fade=t=out:st={fade_out_st:.3}:d={fade_d:.3}:alpha=1,setpts=PTS+{ts:.4}/TB{scaled_label}"
                 ));
             }
 

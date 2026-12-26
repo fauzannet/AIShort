@@ -2455,6 +2455,8 @@ export const RightDetailsPanel: React.FC = () => {
                         <img
                           src={convertFileSrc(cand.localPath)}
                           alt={cand.title}
+                          loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover"
                         />
                         <span className="absolute left-1 top-1 rounded bg-black/75 px-1 text-[8px] font-semibold text-zinc-200">
@@ -2481,7 +2483,13 @@ export const RightDetailsPanel: React.FC = () => {
                     ],
                   });
                   if (typeof picked === "string" && picked) {
-                    updateVisualCue(selectedVisual.id, { activePath: picked });
+                    updateVisualCue(selectedVisual.id, {
+                      activePath: picked,
+                      cropTop: 0,
+                      cropBottom: 0,
+                      cropLeft: 0,
+                      cropRight: 0,
+                    });
                   }
                 }}
                 className="w-full inline-flex items-center justify-center gap-1.5 rounded border border-[#2c2c32] bg-[#1b1b1f] py-1 text-[10px] font-medium text-zinc-300 hover:border-zinc-500 hover:text-white transition"
@@ -2615,6 +2623,209 @@ export const RightDetailsPanel: React.FC = () => {
                     }
                     className="w-full accent-[#5a9ca8] cursor-pointer"
                   />
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1.5 border-t border-[#24242a]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium text-zinc-300">
+                    Crop Gambar
+                  </span>
+                  {(selectedVisual.cropTop ||
+                    selectedVisual.cropBottom ||
+                    selectedVisual.cropLeft ||
+                    selectedVisual.cropRight) ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateVisualCue(selectedVisual.id, {
+                          cropTop: 0,
+                          cropBottom: 0,
+                          cropLeft: 0,
+                          cropRight: 0,
+                        })
+                      }
+                      className="rounded px-1.5 py-0.5 text-[9px] font-medium text-[#8dbec7] bg-[#1a282c] border border-[#32515a] hover:bg-[#23373d] transition"
+                    >
+                      Reset Crop
+                    </button>
+                  ) : (
+                    <span className="text-[9px] text-zinc-500">
+                      Seret tepi di preview
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateVisualCue(selectedVisual.id, {
+                        cropLeft: 18,
+                        cropRight: 18,
+                        cropTop: 0,
+                        cropBottom: 0,
+                      })
+                    }
+                    className="rounded border border-[#2c2c32] bg-[#18181c] py-1 text-[9px] font-medium text-zinc-300 hover:border-[#5a9ca8] hover:text-white transition"
+                  >
+                    Potong Samping
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateVisualCue(selectedVisual.id, {
+                        cropTop: 15,
+                        cropBottom: 15,
+                        cropLeft: 0,
+                        cropRight: 0,
+                      })
+                    }
+                    className="rounded border border-[#2c2c32] bg-[#18181c] py-1 text-[9px] font-medium text-zinc-300 hover:border-[#5a9ca8] hover:text-white transition"
+                  >
+                    Potong Atas/Bawah
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateVisualCue(selectedVisual.id, {
+                        cropLeft: 24,
+                        cropRight: 24,
+                        cropTop: 10,
+                        cropBottom: 10,
+                      })
+                    }
+                    className="rounded border border-[#2c2c32] bg-[#18181c] py-1 text-[9px] font-medium text-zinc-300 hover:border-[#5a9ca8] hover:text-white transition"
+                  >
+                    Fokus Tengah
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1.5">
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Kiri</span>
+                      <EditableNumber
+                        value={selectedVisual.cropLeft ?? 0}
+                        min={0}
+                        max={45}
+                        suffix="%"
+                        onCommit={(v) =>
+                          updateVisualCue(selectedVisual.id, {
+                            cropLeft: Math.round(v),
+                          })
+                        }
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={45}
+                      step={1}
+                      value={selectedVisual.cropLeft ?? 0}
+                      onChange={(e) =>
+                        updateVisualCue(
+                          selectedVisual.id,
+                          { cropLeft: parseInt(e.target.value, 10) },
+                          false
+                        )
+                      }
+                      className="w-full accent-[#5a9ca8] cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Kanan</span>
+                      <EditableNumber
+                        value={selectedVisual.cropRight ?? 0}
+                        min={0}
+                        max={45}
+                        suffix="%"
+                        onCommit={(v) =>
+                          updateVisualCue(selectedVisual.id, {
+                            cropRight: Math.round(v),
+                          })
+                        }
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={45}
+                      step={1}
+                      value={selectedVisual.cropRight ?? 0}
+                      onChange={(e) =>
+                        updateVisualCue(
+                          selectedVisual.id,
+                          { cropRight: parseInt(e.target.value, 10) },
+                          false
+                        )
+                      }
+                      className="w-full accent-[#5a9ca8] cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Atas</span>
+                      <EditableNumber
+                        value={selectedVisual.cropTop ?? 0}
+                        min={0}
+                        max={45}
+                        suffix="%"
+                        onCommit={(v) =>
+                          updateVisualCue(selectedVisual.id, {
+                            cropTop: Math.round(v),
+                          })
+                        }
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={45}
+                      step={1}
+                      value={selectedVisual.cropTop ?? 0}
+                      onChange={(e) =>
+                        updateVisualCue(
+                          selectedVisual.id,
+                          { cropTop: parseInt(e.target.value, 10) },
+                          false
+                        )
+                      }
+                      className="w-full accent-[#5a9ca8] cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span>Bawah</span>
+                      <EditableNumber
+                        value={selectedVisual.cropBottom ?? 0}
+                        min={0}
+                        max={45}
+                        suffix="%"
+                        onCommit={(v) =>
+                          updateVisualCue(selectedVisual.id, {
+                            cropBottom: Math.round(v),
+                          })
+                        }
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={45}
+                      step={1}
+                      value={selectedVisual.cropBottom ?? 0}
+                      onChange={(e) =>
+                        updateVisualCue(
+                          selectedVisual.id,
+                          { cropBottom: parseInt(e.target.value, 10) },
+                          false
+                        )
+                      }
+                      className="w-full accent-[#5a9ca8] cursor-pointer"
+                    />
+                  </div>
                 </div>
               </div>
 

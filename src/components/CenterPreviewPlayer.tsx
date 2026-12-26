@@ -41,6 +41,7 @@ import {
   parsePreviewFramePacket,
   WebglPreviewRenderer,
 } from "../lib/webglPreviewRenderer";
+import { buildCssFilterString } from "../lib/filters";
 import { TRANSITION_CATALOG } from "../lib/transitions";
 import {
   buildLayerShaderParams,
@@ -210,9 +211,16 @@ export const CenterPreviewPlayer: React.FC = () => {
   const lastFrameRef = useRef<number>(0);
   const lastClockSyncRef = useRef<number>(0);
   const lastExternalTimeRef = useRef<number>(0);
+  const expectedTickTimeRef = useRef<number>(0);
   const wasNativePlayingRef = useRef<boolean>(false);
+  const prevGeneratingCutRef = useRef<boolean>(false);
+  const stallTimersRef = useRef<{ A: number | null; B: number | null }>({
+    A: null,
+    B: null,
+  });
 
   const [decoderInfo, setDecoderInfo] = useState<PreviewDecoderInfo | null>(null);
+  const [canvasKey, setCanvasKey] = useState(0);
   const [smartCacheStatus, setSmartCacheStatus] = useState<RenderCacheStatus | null>(null);
   const [isPrerenderingCache, setIsPrerenderingCache] = useState(false);
   const [prerenderPercent, setPrerenderPercent] = useState(0);
@@ -378,12 +386,12 @@ export const CenterPreviewPlayer: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    setSmartCacheStatus(null);
     if (
       previewMode !== "timeline" ||
       timelineClips.length === 0 ||
       totalDuration <= 0.1
     ) {
-      setSmartCacheStatus(null);
       return;
     }
     const timer = window.setTimeout(() => {
@@ -591,6 +599,7 @@ export const CenterPreviewPlayer: React.FC = () => {
   useEffect(() => {
     const pos = Math.max(0, useEditorStore.getState().currentTime);
     lastExternalTimeRef.current = pos;
+    expectedTickTimeRef.current = pos;
     void setNativeAudioPlayback(isPlaying, pos, totalDuration).catch(() => {});
   }, [isPlaying, previewMode, totalDuration]);
 
@@ -667,6 +676,122 @@ export const CenterPreviewPlayer: React.FC = () => {
     pumpFrameAtTimeRef.current(useEditorStore.getState().currentTime);
   };
 
+  const applyDirectVideoStyle = (
+    el: HTMLVideoElement | null,
+    clip: TimelineClip | null,
+    scale: "crop" | "fit"
+  ) => {
+    if (!el) return;
+    el.style.objectFit = scale === "fit" ? "contain" : "cover";
+    if (!clip) {
+      el.style.transform = "";
+      el.style.filter = "";
+      return;
+    }
+    const zoom = Math.max(1, Math.min(2, clip.zoom ?? 1));
+    const panX = Math.max(-1, Math.min(1, clip.panX ?? 0));
+    const panY = Math.max(-1, Math.min(1, clip.panY ?? 0));
+    const flip = clip.flipH ? -1 : 1;
+    const rot = clip.rotation ?? 0;
+    const tx = (-panX * 18).toFixed(2);
+    const ty = (-panY * 18).toFixed(2);
+    el.style.transform = `translate(${tx}%, ${ty}%) scale(${(zoom * flip).toFixed(3)}, ${zoom.toFixed(3)}) rotate(${rot}deg)`;
+    el.style.filter =
+      buildCssFilterString(clip.colorPreset ?? "none", clip.filterIntensity ?? 1) ?? "";
+  };
+
+  const syncSurfaceVisibility = (
+    useRustForActive = false,
+    useWebglForTransition = false,
+    cssCrossfadeProgress = 0
+  ) => {
+    const canvas = nativeCanvasRef.current;
+    const vidA = feederARef.current;
+    const vidB = feederBRef.current;
+    const renderer = webglRendererRef.current;
+    const actSlot = activeFeederSlotRef.current;
+    const activeEl = actSlot === "A" ? vidA : vidB;
+    const standbyEl = actSlot === "A" ? vidB : vidA;
+
+    const showCanvas =
+      Boolean(renderer) &&
+      (useRustForActive
+        ? Boolean(renderer!.hasActiveFrame())
+        : useWebglForTransition &&
+          renderer!.isWebGL2() &&
+          renderer!.hasActiveFrame());
+
+    if (canvas) {
+      canvas.style.opacity = showCanvas ? "1" : "0";
+      canvas.style.pointerEvents = showCanvas ? "auto" : "none";
+    }
+    if (activeEl) {
+      activeEl.style.zIndex = "1";
+      activeEl.style.pointerEvents = showCanvas ? "none" : "auto";
+      if (useRustForActive) {
+        activeEl.style.opacity = "0";
+      } else if (showCanvas) {
+        activeEl.style.opacity = "0.002";
+      } else if (cssCrossfadeProgress > 0.001) {
+        activeEl.style.opacity = String(
+          Math.max(0, Math.min(1, 1 - cssCrossfadeProgress))
+        );
+      } else {
+        activeEl.style.opacity = "1";
+      }
+    }
+    if (standbyEl) {
+      standbyEl.style.zIndex = cssCrossfadeProgress > 0.001 && !showCanvas ? "1" : "0";
+      standbyEl.style.pointerEvents = "none";
+      if (useRustForActive) {
+        standbyEl.style.opacity = "0";
+      } else if (!showCanvas && cssCrossfadeProgress > 0.001) {
+        standbyEl.style.opacity = String(
+          Math.max(0, Math.min(1, cssCrossfadeProgress))
+        );
+      } else {
+        standbyEl.style.opacity = "0.002";
+      }
+    }
+  };
+
+  const clearFeederStallTimer = (slot: "A" | "B") => {
+    const id = stallTimersRef.current[slot];
+    if (id !== null) {
+      window.clearTimeout(id);
+      stallTimersRef.current[slot] = null;
+    }
+  };
+
+  const scheduleFeederStallWatchdog = (
+    el: HTMLVideoElement,
+    mediaPath: string,
+    slot: "A" | "B"
+  ) => {
+    clearFeederStallTimer(slot);
+    stallTimersRef.current[slot] = window.setTimeout(() => {
+      stallTimersRef.current[slot] = null;
+      if (el.getAttribute("data-src") !== mediaPath) return;
+      if (el.readyState >= 2 && el.videoWidth >= 2 && el.videoHeight >= 2) {
+        uploadFeederAndRender(el);
+        return;
+      }
+      if (el.getAttribute("data-cors-retried") !== "1" && el.crossOrigin) {
+        el.setAttribute("data-cors-retried", "1");
+        el.removeAttribute("crossorigin");
+        el.src = convertFileSrc(mediaPath);
+        el.load();
+        scheduleFeederStallWatchdog(el, mediaPath, slot);
+        syncSurfaceVisibility(false, false, 0);
+        return;
+      }
+      const match = configRef.current.rawVideos.find(
+        (v) => v.path === mediaPath || v.proxyPath === mediaPath
+      );
+      triggerRustFallbackForPath(mediaPath, match?.id, match?.path);
+    }, 750);
+  };
+
   const syncFeederElement = (
     el: HTMLVideoElement,
     mediaPath: string,
@@ -686,8 +811,11 @@ export const CenterPreviewPlayer: React.FC = () => {
 
     if (el.getAttribute("data-src") !== mediaPath) {
       el.setAttribute("data-src", mediaPath);
+      el.setAttribute("data-cors-retried", "0");
+      el.crossOrigin = "anonymous";
       el.src = convertFileSrc(mediaPath);
       el.load();
+      scheduleFeederStallWatchdog(el, mediaPath, uploadSlot);
       return;
     }
 
@@ -712,26 +840,43 @@ export const CenterPreviewPlayer: React.FC = () => {
   };
 
   const uploadFeederAndRender = (el: HTMLVideoElement) => {
-    const renderer = webglRendererRef.current;
-    if (!renderer) return;
     const slotAttr = el.getAttribute("data-upload-slot");
     const slot: "A" | "B" = slotAttr === "B" ? "B" : "A";
+    if (el.readyState >= 2 && el.videoWidth >= 2 && el.videoHeight >= 2) {
+      clearFeederStallTimer(slot);
+    }
+    const cfg = configRef.current;
+    const curT = useEditorStore.getState().currentTime;
+    const inTransition =
+      cfg.previewMode === "timeline" &&
+      !cfg.usingSmartCachePath &&
+      resolveTimelineFrameContext(cfg.timelineClips, cfg.transitionMode, curT)
+        .boundaryTransition.progress > 0;
+    if (!inTransition) {
+      syncSurfaceVisibility(false, false, 0);
+      return;
+    }
+    const renderer = webglRendererRef.current;
+    if (!renderer || renderer.isContextLost() || !renderer.isWebGL2()) {
+      syncSurfaceVisibility(false, false, 0);
+      return;
+    }
     const status = renderer.uploadVideoElement(slot, el);
     if (status === "ok") {
-      renderCanvasAtTimeRef.current(useEditorStore.getState().currentTime);
-    } else if (status === "error") {
-      const loadedPath = el.getAttribute("data-src") ?? "";
-      const match = configRef.current.rawVideos.find(
-        (v) => v.path === loadedPath || v.proxyPath === loadedPath
-      );
-      triggerRustFallbackForPath(loadedPath, match?.id, match?.path);
+      renderCanvasAtTimeRef.current(curT);
+      syncSurfaceVisibility(false, true, 0);
+    } else {
+      syncSurfaceVisibility(false, false, 0);
     }
   };
 
   const handleFeederLoadedMetadata = (el: HTMLVideoElement) => {
     const loadedPath = el.getAttribute("data-src") ?? "";
     if (!loadedPath) return;
+    const slotAttr = el.getAttribute("data-upload-slot");
+    const slot: "A" | "B" = slotAttr === "B" ? "B" : "A";
     if (el.videoWidth < 2 || el.videoHeight < 2) {
+      clearFeederStallTimer(slot);
       const match = configRef.current.rawVideos.find(
         (v) => v.path === loadedPath || v.proxyPath === loadedPath
       );
@@ -739,24 +884,43 @@ export const CenterPreviewPlayer: React.FC = () => {
       return;
     }
     const savedSeek = Number(el.getAttribute("data-target-seek") ?? "0");
-    const target =
+    const shouldPlay =
+      el.getAttribute("data-should-play") === "1" &&
+      useEditorStore.getState().isPlaying;
+    const rawTarget =
       Number.isFinite(el.duration) && el.duration > 0.08
         ? Math.min(Math.max(0, savedSeek), el.duration - 0.04)
         : Math.max(0, savedSeek);
-    if (!el.seeking && Math.abs(el.currentTime - target) > 0.03) {
+    const target =
+      !shouldPlay && rawTarget < 0.02 && Number.isFinite(el.duration) && el.duration > 0.1
+        ? 0.02
+        : rawTarget;
+    if (!el.seeking && Math.abs(el.currentTime - target) > 0.015) {
       el.currentTime = target;
     }
-    if (
-      el.getAttribute("data-should-play") === "1" &&
-      useEditorStore.getState().isPlaying
-    ) {
+    if (shouldPlay) {
       void el.play().catch(() => {});
+    }
+    if (el.readyState >= 2) {
+      uploadFeederAndRender(el);
     }
   };
 
   const handleFeederError = (el: HTMLVideoElement) => {
     const loadedPath = el.getAttribute("data-src") ?? "";
     if (!loadedPath) return;
+    const slotAttr = el.getAttribute("data-upload-slot");
+    const slot: "A" | "B" = slotAttr === "B" ? "B" : "A";
+    if (el.getAttribute("data-cors-retried") !== "1" && el.crossOrigin) {
+      el.setAttribute("data-cors-retried", "1");
+      el.removeAttribute("crossorigin");
+      el.src = convertFileSrc(loadedPath);
+      el.load();
+      scheduleFeederStallWatchdog(el, loadedPath, slot);
+      syncSurfaceVisibility(false);
+      return;
+    }
+    clearFeederStallTimer(slot);
     const match = configRef.current.rawVideos.find(
       (v) => v.path === loadedPath || v.proxyPath === loadedPath
     );
@@ -883,6 +1047,7 @@ export const CenterPreviewPlayer: React.FC = () => {
             nativeSlotClipIdRef.current.B = clipId;
           }
           renderCanvasAtTime(curT);
+          syncSurfaceVisibility(true);
         }
       })
       .catch(() => {})
@@ -917,22 +1082,16 @@ export const CenterPreviewPlayer: React.FC = () => {
       if (rustFallbackPathsRef.current.has(cfg.rawTargetPath) || !vidA) {
         vidA?.pause();
         vidB?.pause();
+        syncSurfaceVisibility(true);
         pumpSlotFrame("A", cfg.rawTargetPath, t, maxDim, cfg.isPlaying, null);
         return;
       }
       vidB?.pause();
       activeFeederSlotRef.current = "A";
       feederClipIdRef.current = { A: "__raw__", B: null };
+      applyDirectVideoStyle(vidA, null, cfg.scaleMode);
       syncFeederElement(vidA, cfg.rawTargetPath, t, 1, cfg.isPlaying, "A");
-      const resA = renderer.uploadVideoElement("A", vidA);
-      if (resA === "error") {
-        const match = cfg.rawVideos.find(
-          (v) => v.path === cfg.rawTargetPath || v.proxyPath === cfg.rawTargetPath
-        );
-        triggerRustFallbackForPath(cfg.rawTargetPath, match?.id, match?.path);
-        return;
-      }
-      renderCanvasAtTime(t);
+      syncSurfaceVisibility(false, false, 0);
       return;
     }
 
@@ -943,6 +1102,7 @@ export const CenterPreviewPlayer: React.FC = () => {
       if (rustFallbackPathsRef.current.has(cfg.usingSmartCachePath) || !vidA) {
         vidA?.pause();
         vidB?.pause();
+        syncSurfaceVisibility(true, false, 0);
         pumpSlotFrame(
           "A",
           cfg.usingSmartCachePath,
@@ -956,6 +1116,7 @@ export const CenterPreviewPlayer: React.FC = () => {
       vidB?.pause();
       activeFeederSlotRef.current = "A";
       feederClipIdRef.current = { A: "__smart_cache__", B: null };
+      applyDirectVideoStyle(vidA, null, "fit");
       syncFeederElement(
         vidA,
         cfg.usingSmartCachePath,
@@ -964,12 +1125,7 @@ export const CenterPreviewPlayer: React.FC = () => {
         cfg.isPlaying,
         "A"
       );
-      const resA = renderer.uploadVideoElement("A", vidA);
-      if (resA === "error") {
-        triggerRustFallbackForPath(cfg.usingSmartCachePath);
-        return;
-      }
-      renderCanvasAtTime(t);
+      syncSurfaceVisibility(false, false, 0);
       return;
     }
 
@@ -1012,10 +1168,14 @@ export const CenterPreviewPlayer: React.FC = () => {
         cfg.rawVideos
       );
 
+      const inTransition =
+        Boolean(ctx.nextClip) && ctx.boundaryTransition.progress > 0;
       let slotARust = false;
+      let uploadedAOk = false;
       if (rustFallbackPathsRef.current.has(pathA) || !activeEl) {
         slotARust = true;
         activeEl?.pause();
+        syncSurfaceVisibility(true, false, 0);
         pumpSlotFrame(
           "A",
           pathA,
@@ -1027,6 +1187,7 @@ export const CenterPreviewPlayer: React.FC = () => {
       } else {
         feederClipIdRef.current[actSlot] = ctx.activeClip.id;
         const pastClipEnd = t >= ctx.activeClip.timelineEnd;
+        applyDirectVideoStyle(activeEl, ctx.activeClip, cfg.scaleMode);
         syncFeederElement(
           activeEl,
           pathA,
@@ -1035,21 +1196,18 @@ export const CenterPreviewPlayer: React.FC = () => {
           cfg.isPlaying && !pastClipEnd,
           "A"
         );
-        const resA = renderer.uploadVideoElement("A", activeEl);
-        if (resA === "ok") {
-          nativeSlotClipIdRef.current.A = ctx.activeClip.id;
-        } else if (resA === "error") {
-          triggerRustFallbackForPath(
-            pathA,
-            ctx.activeClip.videoId,
-            ctx.activeClip.sourcePath
-          );
-          return;
+        if (inTransition && renderer.isWebGL2() && !renderer.isContextLost()) {
+          const resA = renderer.uploadVideoElement("A", activeEl);
+          if (resA === "ok") {
+            uploadedAOk = true;
+            nativeSlotClipIdRef.current.A = ctx.activeClip.id;
+          }
         }
       }
 
       const rem = ctx.activeClip.timelineEnd - t;
       const prewarmWindow = Math.max(0.8, ctx.nextBoundaryMeta.dur + 0.35);
+      let uploadedBOk = false;
       if (ctx.nextClip && rem <= prewarmWindow) {
         const nextSpd = ctx.nextClip.speed ?? 1;
         const rawOffsetB =
@@ -1075,6 +1233,7 @@ export const CenterPreviewPlayer: React.FC = () => {
           );
         } else {
           feederClipIdRef.current[stdSlot] = ctx.nextClip.id;
+          applyDirectVideoStyle(standbyEl, ctx.nextClip, cfg.scaleMode);
           const wakeWindow =
             ctx.nextBoundaryMeta.preRollTimeline > 0
               ? ctx.nextBoundaryMeta.preRollTimeline + 0.025
@@ -1088,15 +1247,12 @@ export const CenterPreviewPlayer: React.FC = () => {
             wakeStandby,
             "B"
           );
-          const resB = renderer.uploadVideoElement("B", standbyEl);
-          if (resB === "ok") {
-            nativeSlotClipIdRef.current.B = ctx.nextClip.id;
-          } else if (resB === "error") {
-            triggerRustFallbackForPath(
-              pathB,
-              ctx.nextClip.videoId,
-              ctx.nextClip.sourcePath
-            );
+          if (inTransition && renderer.isWebGL2() && !renderer.isContextLost()) {
+            const resB = renderer.uploadVideoElement("B", standbyEl);
+            if (resB === "ok") {
+              uploadedBOk = true;
+              nativeSlotClipIdRef.current.B = ctx.nextClip.id;
+            }
           }
         }
       } else {
@@ -1106,9 +1262,16 @@ export const CenterPreviewPlayer: React.FC = () => {
         slotBReqRef.current.lastKey = "";
       }
 
-      if (!slotARust || ctx.boundaryTransition.progress > 0) {
+      const useWebglTrans =
+        !slotARust && inTransition && uploadedAOk && uploadedBOk;
+      if (slotARust || useWebglTrans) {
         renderCanvasAtTime(t);
       }
+      const cssFadeP =
+        !slotARust && inTransition && !useWebglTrans
+          ? ctx.boundaryTransition.progress
+          : 0;
+      syncSurfaceVisibility(slotARust, useWebglTrans, cssFadeP);
     }
   };
 
@@ -1122,9 +1285,20 @@ export const CenterPreviewPlayer: React.FC = () => {
       webglRendererRef.current = null;
       nativeSlotClipIdRef.current = { A: null, B: null };
       nativeActiveDecoderSlotRef.current = "A";
+      clearFeederStallTimer("A");
+      clearFeederStallTimer("B");
       return;
     }
-    const renderer = new WebglPreviewRenderer(canvas);
+    const renderer = new WebglPreviewRenderer(canvas, {
+      onContextLost: () => {
+        syncSurfaceVisibility(false);
+      },
+      onContextRestored: () => {
+        slotAReqRef.current.lastKey = "";
+        slotBReqRef.current.lastKey = "";
+        pumpFrameAtTimeRef.current(useEditorStore.getState().currentTime);
+      },
+    });
     webglRendererRef.current = renderer;
     slotAReqRef.current.lastKey = "";
     slotBReqRef.current.lastKey = "";
@@ -1133,6 +1307,8 @@ export const CenterPreviewPlayer: React.FC = () => {
     const curT = useEditorStore.getState().currentTime;
     pumpFrameAtTimeRef.current(curT);
     return () => {
+      clearFeederStallTimer("A");
+      clearFeederStallTimer("B");
       renderer.dispose();
       if (webglRendererRef.current === renderer) {
         webglRendererRef.current = null;
@@ -1140,7 +1316,22 @@ export const CenterPreviewPlayer: React.FC = () => {
       nativeSlotClipIdRef.current = { A: null, B: null };
       void stopPreviewDecoders().catch(() => {});
     };
-  }, [hasActiveVideoEl]);
+  }, [hasActiveVideoEl, canvasKey]);
+
+  useEffect(() => {
+    if (prevGeneratingCutRef.current && !isGeneratingCut && hasActiveVideoEl) {
+      rustFallbackPathsRef.current.clear();
+      slotAReqRef.current.lastKey = "";
+      slotBReqRef.current.lastKey = "";
+      const r = webglRendererRef.current;
+      if (!r || r.isContextLost() || !r.isWebGL2()) {
+        setCanvasKey((k) => k + 1);
+      } else {
+        pumpFrameAtTimeRef.current(useEditorStore.getState().currentTime);
+      }
+    }
+    prevGeneratingCutRef.current = isGeneratingCut;
+  }, [isGeneratingCut, hasActiveVideoEl]);
 
   useEffect(() => {
     if (isPlaying) {
@@ -1159,11 +1350,21 @@ export const CenterPreviewPlayer: React.FC = () => {
     const unsub = useEditorStore.subscribe((state, prev) => {
       if (state.currentTime !== prev.currentTime) {
         pumpFrameAtTimeRef.current(state.currentTime);
-        if (
-          !state.isPlaying &&
+        if (state.isPlaying) {
+          if (Math.abs(state.currentTime - expectedTickTimeRef.current) > 0.14) {
+            expectedTickTimeRef.current = state.currentTime;
+            lastExternalTimeRef.current = state.currentTime;
+            void setNativeAudioPlayback(
+              true,
+              state.currentTime,
+              configRef.current.totalDuration
+            ).catch(() => {});
+          }
+        } else if (
           Math.abs(state.currentTime - lastExternalTimeRef.current) > 0.02
         ) {
           lastExternalTimeRef.current = state.currentTime;
+          expectedTickTimeRef.current = state.currentTime;
           void setNativeAudioPlayback(
             false,
             state.currentTime,
@@ -1210,11 +1411,13 @@ export const CenterPreviewPlayer: React.FC = () => {
       const nextTime = state.currentTime + dt;
 
       if (totalDuration > 0 && nextTime >= totalDuration) {
+        expectedTickTimeRef.current = totalDuration;
         state.setCurrentTime(totalDuration);
         state.setIsPlaying(false);
         return;
       }
 
+      expectedTickTimeRef.current = nextTime;
       state.setCurrentTime(nextTime);
 
       if (now - lastClockSyncRef.current >= 140) {
@@ -1226,12 +1429,12 @@ export const CenterPreviewPlayer: React.FC = () => {
             if (!cur.isPlaying) return;
             const drift = clk.positionSec - cur.currentTime;
             if (Math.abs(drift) > 0.045 && Math.abs(drift) < 0.6) {
-              cur.setCurrentTime(
-                Math.max(
-                  0,
-                  Math.min(totalDuration, cur.currentTime + drift * 0.5)
-                )
+              const corrected = Math.max(
+                0,
+                Math.min(totalDuration, cur.currentTime + drift * 0.5)
               );
+              expectedTickTimeRef.current = corrected;
+              cur.setCurrentTime(corrected);
             }
           })
           .catch(() => {});
@@ -1250,6 +1453,7 @@ export const CenterPreviewPlayer: React.FC = () => {
   const handleSeek = (val: number) => {
     const clamped = Math.max(0, Math.min(totalDuration, val));
     lastExternalTimeRef.current = clamped;
+    expectedTickTimeRef.current = clamped;
     setCurrentTime(clamped);
     void setNativeAudioPlayback(isPlaying, clamped, totalDuration).catch(
       () => {}
@@ -1377,6 +1581,57 @@ export const CenterPreviewPlayer: React.FC = () => {
         ((moveEvt.clientX - startX) / Math.max(120, rect.width)) * 180;
       const nextW = Math.round(Math.max(16, Math.min(88, startW + dxPct)));
       updateVisualCue(vc.id, { widthPct: nextW }, false);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const handleVisualCropEdgeDrag = (
+    e: React.MouseEvent,
+    vc: VisualOverlayCue,
+    edge: "top" | "bottom" | "left" | "right"
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedVisualId(vc.id);
+    if (lockedTracks.visual) return;
+    pushUndoSnapshot();
+    const box = (e.currentTarget.parentElement as HTMLElement | null)?.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const refW = Math.max(80, box?.width ?? 220);
+    const refH = Math.max(80, box?.height ?? 220);
+    const baseTop = vc.cropTop ?? 0;
+    const baseBottom = vc.cropBottom ?? 0;
+    const baseLeft = vc.cropLeft ?? 0;
+    const baseRight = vc.cropRight ?? 0;
+
+    const onMove = (moveEvt: MouseEvent) => {
+      if (edge === "left") {
+        const deltaPct = ((moveEvt.clientX - startX) / refW) * 100;
+        const maxVal = Math.min(45, 85 - baseRight);
+        const next = Math.round(Math.max(0, Math.min(maxVal, baseLeft + deltaPct)));
+        updateVisualCue(vc.id, { cropLeft: next }, false);
+      } else if (edge === "right") {
+        const deltaPct = ((startX - moveEvt.clientX) / refW) * 100;
+        const maxVal = Math.min(45, 85 - baseLeft);
+        const next = Math.round(Math.max(0, Math.min(maxVal, baseRight + deltaPct)));
+        updateVisualCue(vc.id, { cropRight: next }, false);
+      } else if (edge === "top") {
+        const deltaPct = ((moveEvt.clientY - startY) / refH) * 100;
+        const maxVal = Math.min(45, 85 - baseBottom);
+        const next = Math.round(Math.max(0, Math.min(maxVal, baseTop + deltaPct)));
+        updateVisualCue(vc.id, { cropTop: next }, false);
+      } else {
+        const deltaPct = ((startY - moveEvt.clientY) / refH) * 100;
+        const maxVal = Math.min(45, 85 - baseTop);
+        const next = Math.round(Math.max(0, Math.min(maxVal, baseBottom + deltaPct)));
+        updateVisualCue(vc.id, { cropBottom: next }, false);
+      }
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
@@ -1728,6 +1983,7 @@ export const CenterPreviewPlayer: React.FC = () => {
                 playsInline
                 preload="auto"
                 crossOrigin="anonymous"
+                onClick={() => clearTimelineSelection()}
                 onLoadedMetadata={(e) =>
                   handleFeederLoadedMetadata(e.currentTarget)
                 }
@@ -1735,7 +1991,7 @@ export const CenterPreviewPlayer: React.FC = () => {
                 onSeeked={(e) => uploadFeederAndRender(e.currentTarget)}
                 onCanPlay={(e) => uploadFeederAndRender(e.currentTarget)}
                 onError={(e) => handleFeederError(e.currentTarget)}
-                className="pointer-events-none absolute inset-0 -z-10 h-full w-full opacity-0"
+                className="absolute inset-0 z-[1] h-full w-full"
               />
               <video
                 ref={feederBRef}
@@ -1743,6 +1999,7 @@ export const CenterPreviewPlayer: React.FC = () => {
                 playsInline
                 preload="auto"
                 crossOrigin="anonymous"
+                onClick={() => clearTimelineSelection()}
                 onLoadedMetadata={(e) =>
                   handleFeederLoadedMetadata(e.currentTarget)
                 }
@@ -1750,9 +2007,10 @@ export const CenterPreviewPlayer: React.FC = () => {
                 onSeeked={(e) => uploadFeederAndRender(e.currentTarget)}
                 onCanPlay={(e) => uploadFeederAndRender(e.currentTarget)}
                 onError={(e) => handleFeederError(e.currentTarget)}
-                className="pointer-events-none absolute inset-0 -z-10 h-full w-full opacity-0"
+                className="pointer-events-none absolute inset-0 z-[0] h-full w-full opacity-[0.002]"
               />
               <canvas
+                key={canvasKey}
                 ref={nativeCanvasRef}
                 onClick={() => clearTimelineSelection()}
                 className="absolute inset-0 z-[2] h-full w-full"
@@ -1811,6 +2069,7 @@ export const CenterPreviewPlayer: React.FC = () => {
             selectedSubtitleId={selectedSubtitleId}
             onVisualDrag={handleVisualOverlayDrag}
             onVisualResize={handleVisualResizeDrag}
+            onVisualCropEdge={handleVisualCropEdgeDrag}
             onTextDrag={handleTextOverlayDrag}
             onTextResize={handleTextResizeDrag}
             onSubtitleDrag={handleSubtitleOverlayDrag}

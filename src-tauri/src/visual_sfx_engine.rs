@@ -1,7 +1,7 @@
 use crate::env_manager::{
     create_cancel_token, create_tokio_command, ensure_ollama_daemon_running, get_ffmpeg_and_ffprobe,
-    get_storage_root, is_ollama_api_online, resolve_ollama_binary, shutdown_whisper_daemon,
-    AppState, CancelToken,
+    get_storage_root, is_ollama_api_online, resolve_ollama_binary, shared_browser_http_client,
+    shared_local_http_client, shutdown_whisper_daemon, AppState, CancelToken,
 };
 use crate::ollama_manager::{
     build_openai_http_client, call_openai_chat_completion, call_openai_chat_completion_with_schema,
@@ -49,6 +49,14 @@ pub struct VisualOverlayCue {
     pub x_pct: f64,
     pub y_pct: f64,
     pub width_pct: f64,
+    #[serde(default)]
+    pub crop_top: Option<f64>,
+    #[serde(default)]
+    pub crop_bottom: Option<f64>,
+    #[serde(default)]
+    pub crop_left: Option<f64>,
+    #[serde(default)]
+    pub crop_right: Option<f64>,
     pub anim_mode: String,
     pub sfx_type: String,
     pub sfx_clip_id: Option<String>,
@@ -212,21 +220,11 @@ fn encode_uri_component(input: &str) -> String {
 }
 
 fn build_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(5))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client: {e}"))
+    Ok(shared_browser_http_client().clone())
 }
 
 fn build_ollama_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| format!("Gagal membuat Ollama HTTP client: {e}"))
+    Ok(shared_local_http_client().clone())
 }
 
 fn is_thinking_model_name(name: &str) -> bool {
@@ -3967,6 +3965,10 @@ fn append_visual_cue_with_sfx(
         x_pct: 50.0,
         y_pct: adaptive_y,
         width_pct: adaptive_width,
+        crop_top: None,
+        crop_bottom: None,
+        crop_left: None,
+        crop_right: None,
         anim_mode: adaptive_anim.to_string(),
         sfx_type: plan.sfx_type.clone(),
         sfx_clip_id: linked_sfx_id,

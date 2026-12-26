@@ -1,5 +1,7 @@
 use crate::audio_dsp::extract_audio_waveform_and_beats;
-use crate::env_manager::{get_ffmpeg_and_ffprobe, get_storage_root, AppState};
+use crate::env_manager::{
+    get_ffmpeg_and_ffprobe, get_storage_root, shared_remote_http_client, AppState,
+};
 use crate::video_engine::{probe_media, MasterAudioAsset};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -343,13 +345,7 @@ pub async fn download_default_bgm_tracks(
         return Ok(load_bgm_dir_assets(&target_dir, &storage_root, &ffmpeg_bin, &ffprobe_bin).await);
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .tcp_nodelay(true)
-        .user_agent("AIShort-BgmFetcher/1.4")
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client BGM: {e}"))?;
+    let client = shared_remote_http_client();
 
     let total = targets.len();
     for (idx, spec) in targets.iter().enumerate() {
@@ -376,7 +372,12 @@ pub async fn download_default_bgm_tracks(
 
         let mut downloaded_bytes: Option<Vec<u8>> = None;
         for u in &urls {
-            if let Ok(resp) = client.get(u).send().await {
+            if let Ok(resp) = client
+                .get(u)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     if let Ok(b) = resp.bytes().await {
                         if b.len() > 10_000 {

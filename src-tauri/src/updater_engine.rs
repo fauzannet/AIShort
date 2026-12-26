@@ -1,4 +1,6 @@
-use crate::env_manager::{shutdown_ollama_daemon, AppState};
+use crate::env_manager::{
+    shared_http1_download_client, shared_remote_http_client, shutdown_ollama_daemon, AppState,
+};
 #[cfg(target_os = "windows")]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 #[cfg(target_os = "windows")]
@@ -90,26 +92,12 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     parse_semver_tuple(latest) > parse_semver_tuple(current)
 }
 
-fn build_github_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent("AIShort-Updater/1.3")
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP client updater: {e}"))
+fn build_github_client(_timeout_secs: u64) -> Result<reqwest::Client, String> {
+    Ok(shared_remote_http_client().clone())
 }
 
-fn build_github_download_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent("AIShort-Updater/1.3")
-        .http1_only()
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(8)
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("Gagal membuat HTTP download client updater: {e}"))
+fn build_github_download_client(_timeout_secs: u64) -> Result<reqwest::Client, String> {
+    Ok(shared_http1_download_client().clone())
 }
 
 fn is_allowed_github_url(url: &str) -> bool {

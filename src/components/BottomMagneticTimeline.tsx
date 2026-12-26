@@ -2461,6 +2461,8 @@ export const BottomMagneticTimeline: React.FC = () => {
                       <img
                         src={convertFileSrc(vc.activePath)}
                         alt={vc.keyword}
+                        loading="lazy"
+                        decoding="async"
                         className="h-5 w-5 rounded-[2px] object-cover shrink-0 pointer-events-none"
                       />
                     )}

@@ -1,5 +1,6 @@
 use crate::env_manager::{
-    create_std_command, kill_pid_tree, shutdown_whisper_daemon, AppState, CancelToken,
+    create_std_command, kill_pid_tree, shared_local_http_client, shutdown_whisper_daemon, AppState,
+    CancelToken,
 };
 use crate::ollama_manager::emit_ai_loading_telemetry;
 use crate::subtitle_engine::SubtitleProgressEvent;
@@ -57,12 +58,7 @@ pub async fn run_whisper_resident_inference(
     let model_str = model_path.to_string_lossy().to_string();
     let full_key = format!("{base_key}|{model_str}");
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(600))
-        .build()
-        .ok()?;
+    let client = shared_local_http_client();
 
     let existing_match = {
         let pid_opt = state.whisper_server_pid.lock().ok().and_then(|g| *g);
